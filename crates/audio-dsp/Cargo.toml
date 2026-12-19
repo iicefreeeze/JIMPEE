@@ -1,0 +1,10 @@
+[package]
+name = "audio-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust real-time DSP engine (10-band Parametric EQ, RNNoise AI NC, Gate, Compressor, De-esser, Limiter, Spatial HRTF)"
+
+[dependencies]
+serde.workspace = true
+nnnoiseless.workspace = true

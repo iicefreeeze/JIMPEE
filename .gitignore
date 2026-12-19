@@ -1,0 +1,14 @@
+/target/
+/dist/
+/release/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.zip
+*.sha256
+*.log
+cookies.txt
+.DS_Store
+Thumbs.db

@@ -1,0 +1,569 @@
+use crate::theme::*;
+use crate::widgets::*;
+use audio_core::{
+    AudioDeviceInfo, ChannelId, DeviceFlow, DriverStatus, JimpeeConfig, MicApoStatus,
+};
+use audio_windows::{UpdateInfo, CURRENT_VERSION, GITHUB_REPO};
+use egui::{vec2, Align, Color32, CornerRadius, Layout, Rect, RichText, Sense, Stroke};
+
+#[derive(Debug, Clone)]
+pub struct UpdaterUiState {
+    pub checking: bool,
+    pub applying: bool,
+    pub progress: f32,
+    pub status_text: String,
+    pub error_text: String,
+    pub available: Option<UpdateInfo>,
+    pub start_with_windows: bool,
+}
+
+impl Default for UpdaterUiState {
+    fn default() -> Self {
+        Self {
+            checking: false,
+            applying: false,
+            progress: 0.0,
+            status_text: format!("v{CURRENT_VERSION} — Ready to check GitHub Releases"),
+            error_text: String::new(),
+            available: None,
+            start_with_windows: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsAction {
+    ConfigChanged { restart_engine: bool },
+    HotkeysChanged,
+    InstallDrivers,
+    InstallMicApo,
+    UninstallMicApo,
+    RefreshDevices,
+    CheckForUpdates,
+    InstallUpdate,
+    OpenReleasesPage,
+    ToggleStartWithWindows(bool),
+}
+
+pub fn render_settings_modal(
+    ctx: &egui::Context,
+    open: &mut bool,
+    config: &mut JimpeeConfig,
+    devices: &[AudioDeviceInfo],
+    driver_status: &DriverStatus,
+    apo_status: &MicApoStatus,
+    driver_feedback: &str,
+    updater: &mut UpdaterUiState,
+) -> Vec<SettingsAction> {
+    let mut actions = Vec::new();
+    if !*open {
+        return actions;
+    }
+
+    let render_devs: Vec<&AudioDeviceInfo> = devices
+        .iter()
+        .filter(|d| d.flow == DeviceFlow::Render)
+        .collect();
+
+    let screen = ctx.screen_rect();
+    let win_w = (screen.width() - 48.0).clamp(380.0, 560.0);
+    let win_h = (screen.height() - 64.0).clamp(360.0, 540.0);
+
+    egui::Window::new("Settings")
+        .open(open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .fixed_size([win_w, win_h])
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .fill(BG_PANEL)
+                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(egui::Margin::same(16)),
+        )
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                // 0. Automatic Software Updates (GitHub Releases)
+                apple_card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Software Updates  ·  v{CURRENT_VERSION}"))
+                                .strong()
+                                .size(13.0)
+                                .color(TEXT_PRIMARY),
+                        );
+                        help_tip(
+                            ui,
+                            "JIMPEE checks github.com/iicefreeeze/JIMPEE Releases automatically on startup. Updates verify SHA-256 checksums, replace binaries cleanly, and preserve all your settings & Soundboard clips.",
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (badge_txt, badge_col) = if updater.applying {
+                                ("Updating...", ACCENT_BLUE)
+                            } else if updater.checking {
+                                ("Checking...", ACCENT_CYAN)
+                            } else if let Some(info) = &updater.available {
+                                (
+                                    if info.is_newer { "Update Available" } else { "Up to Date" },
+                                    if info.is_newer { ACCENT_BLUE } else { ACCENT_GREEN },
+                                )
+                            } else if !updater.error_text.is_empty() {
+                                ("Check Failed", ACCENT_AMBER)
+                            } else {
+                                ("Connected", ACCENT_GREEN)
+                            };
+                            ui.label(RichText::new(badge_txt).size(11.0).color(badge_col));
+                            status_dot(ui, badge_col, true);
+                        });
+                    });
+
+                    ui.label(
+                        RichText::new(format!("Source: github.com/{GITHUB_REPO}"))
+                            .size(10.8)
+                            .color(TEXT_MUTED),
+                    );
+                    if !updater.error_text.is_empty() {
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(&updater.error_text)
+                                .size(11.0)
+                                .color(DANGER_RED),
+                        );
+                    } else if !updater.status_text.is_empty() {
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(&updater.status_text)
+                                .size(11.2)
+                                .color(if updater.available.is_some() {
+                                    ACCENT_CYAN
+                                } else {
+                                    TEXT_SECONDARY
+                                }),
+                        );
+                    }
+
+                    if updater.applying {
+                        ui.add_space(5.0);
+                        let bar_w = ui.available_width();
+                        let (bar_r, _) = ui.allocate_exact_size(vec2(bar_w, 6.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(bar_r, CornerRadius::same(3), BG_TRACK);
+                        let fill = (bar_r.width() * updater.progress.clamp(0.05, 1.0)).max(14.0);
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(bar_r.min, vec2(fill, bar_r.height())),
+                            CornerRadius::same(3),
+                            ACCENT_BLUE,
+                        );
+                    }
+
+                    if let Some(info) = &updater.available {
+                        if !info.notes.is_empty() {
+                            ui.add_space(5.0);
+                            egui::Frame::new()
+                                .fill(BG_WELL)
+                                .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let preview_notes: String =
+                                        info.notes.chars().take(280).collect();
+                                    ui.label(
+                                        RichText::new(preview_notes)
+                                            .size(10.8)
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                });
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let busy = updater.checking || updater.applying;
+                        if let Some(info) = &updater.available {
+                            if info.is_newer {
+                                let btn = egui::Button::new(
+                                    RichText::new(format!(
+                                        "Download & Install v{}",
+                                        info.latest_version
+                                    ))
+                                    .color(Color32::WHITE),
+                                )
+                                .fill(ACCENT_BLUE)
+                                .corner_radius(CornerRadius::same(7));
+                                if ui.add_enabled(!busy, btn).clicked() {
+                                    actions.push(SettingsAction::InstallUpdate);
+                                }
+                            }
+                        }
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Check for Updates"))
+                            .clicked()
+                        {
+                            actions.push(SettingsAction::CheckForUpdates);
+                        }
+                        if ui.button("Open GitHub Releases").clicked() {
+                            actions.push(SettingsAction::OpenReleasesPage);
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                // 1. Virtual Audio Drivers
+                apple_card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Audio Routing & Drivers")
+                                .strong()
+                                .size(13.0)
+                                .color(TEXT_PRIMARY),
+                        );
+                        help_tip(
+                            ui,
+                            "Shows detected virtual audio channels used for per-app EQ and AI Noise Cancellation. JIMPEE automatically binds existing virtual endpoints without creating extra clutter.",
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let ok = driver_status.virtual_drivers_detected;
+                            let col = if ok { ACCENT_GREEN } else { ACCENT_AMBER };
+                            ui.label(
+                                RichText::new(if ok { "Ready" } else { "Setup Needed" })
+                                    .size(11.0)
+                                    .color(col),
+                            );
+                            status_dot(ui, col, true);
+                        });
+                    });
+                    ui.label(
+                        RichText::new(&driver_status.message)
+                            .size(11.2)
+                            .color(TEXT_SECONDARY),
+                    );
+
+                    if !driver_status.mapped_endpoints.is_empty() {
+                        ui.add_space(4.0);
+                        egui::Frame::new()
+                            .fill(BG_WELL)
+                            .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                for ch in [
+                                    ChannelId::Game,
+                                    ChannelId::Chat,
+                                    ChannelId::Media,
+                                    ChannelId::Aux,
+                                    ChannelId::Mic,
+                                ] {
+                                    if let Some(name) = driver_status.mapped_endpoints.get(&ch) {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("{:<6}", channel_title(ch)))
+                                                    .strong()
+                                                    .size(11.0)
+                                                    .color(channel_color(ch)),
+                                            );
+                                            ui.label(
+                                                RichText::new(name)
+                                                    .size(11.0)
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                        });
+                                    }
+                                }
+                            });
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if apo_status.installed {
+                            if ui.button("Uninstall Direct Mic APO").clicked() {
+                                actions.push(SettingsAction::UninstallMicApo);
+                            }
+                        } else if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Enable Direct Mic APO (No Cable)")
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(ACCENT_BLUE),
+                            )
+                            .clicked()
+                        {
+                            actions.push(SettingsAction::InstallMicApo);
+                        }
+                        if !driver_status.missing_channels.is_empty() {
+                            if ui.button("Install Virtual Cable").clicked() {
+                                actions.push(SettingsAction::InstallDrivers);
+                            }
+                        }
+                        if ui.button("Refresh Devices").clicked() {
+                            actions.push(SettingsAction::RefreshDevices);
+                        }
+                    });
+
+                    if !driver_feedback.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(driver_feedback).size(11.0).color(ACCENT_CYAN));
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                // 2. Streamer Mode
+                apple_card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Streamer Mode")
+                                .strong()
+                                .size(13.0)
+                                .color(TEXT_PRIMARY),
+                        );
+                        help_tip(
+                            ui,
+                            "Splits every channel strip into two independent volume faders: Personal Mix (your headphones) and Stream Mix (sent to OBS or Discord).",
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if apple_toggle(ui, &mut config.streamer_mode.enabled, true).changed() {
+                                actions.push(SettingsAction::ConfigChanged {
+                                    restart_engine: true,
+                                });
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new("Dual faders for Personal Mix (headset) and Stream Mix (OBS).")
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Stream Output")
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                        let current_name = config
+                            .streamer_mode
+                            .stream_device_id
+                            .as_deref()
+                            .and_then(|id| render_devs.iter().find(|d| d.id == id))
+                            .map(|d| d.name.as_str())
+                            .unwrap_or("None");
+
+                        egui::ComboBox::from_id_salt("stream_out_dev_combo")
+                            .selected_text(current_name)
+                            .width((ui.available_width() - 16.0).max(160.0))
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        config.streamer_mode.stream_device_id.is_none(),
+                                        "None",
+                                    )
+                                    .clicked()
+                                {
+                                    config.streamer_mode.stream_device_id = None;
+                                    actions.push(SettingsAction::ConfigChanged {
+                                        restart_engine: true,
+                                    });
+                                }
+                                for d in &render_devs {
+                                    let label = if d.is_virtual {
+                                        format!("{} (Virtual)", d.name)
+                                    } else {
+                                        d.name.clone()
+                                    };
+                                    if ui
+                                        .selectable_label(
+                                            config.streamer_mode.stream_device_id.as_deref()
+                                                == Some(d.id.as_str()),
+                                            label,
+                                        )
+                                        .clicked()
+                                    {
+                                        config.streamer_mode.stream_device_id = Some(d.id.clone());
+                                        actions.push(SettingsAction::ConfigChanged {
+                                            restart_engine: true,
+                                        });
+                                    }
+                                }
+                            });
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                // 3. Global Shortcuts
+                apple_card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Global Shortcuts")
+                                .strong()
+                                .size(13.0)
+                                .color(TEXT_PRIMARY),
+                        );
+                        help_tip(
+                            ui,
+                            "System-wide keyboard shortcuts that work even while in-game or minimized to the System Tray.",
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if apple_toggle(ui, &mut config.hotkeys.enabled, true).changed() {
+                                actions.push(SettingsAction::HotkeysChanged);
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    egui::Grid::new("hotkeys_grid")
+                        .num_columns(2)
+                        .spacing([14.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("ChatMix -> Game")
+                                    .size(11.5)
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut config.hotkeys.chatmix_game)
+                                    .desired_width(170.0),
+                            );
+                            ui.end_row();
+
+                            ui.label(
+                                RichText::new("ChatMix -> Chat")
+                                    .size(11.5)
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut config.hotkeys.chatmix_chat)
+                                    .desired_width(170.0),
+                            );
+                            ui.end_row();
+
+                            ui.label(
+                                RichText::new("Toggle Mic Mute")
+                                    .size(11.5)
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut config.hotkeys.mic_mute)
+                                    .desired_width(170.0),
+                            );
+                            ui.end_row();
+
+                            ui.label(
+                                RichText::new("Toggle Master Mute")
+                                    .size(11.5)
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut config.hotkeys.master_mute)
+                                    .desired_width(170.0),
+                            );
+                            ui.end_row();
+
+                            ui.label(
+                                RichText::new("Toggle Streamer Mode")
+                                    .size(11.5)
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut config.hotkeys.streamer_mode)
+                                    .desired_width(170.0),
+                            );
+                            ui.end_row();
+
+                            ui.label(
+                                RichText::new("Stop Soundboard")
+                                    .size(11.5)
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut config.soundboard.stop_hotkey)
+                                    .desired_width(170.0),
+                            );
+                            ui.end_row();
+
+                            ui.label(
+                                RichText::new("Save Instant Replay Clip")
+                                    .size(11.5)
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut config.clips.save_hotkey)
+                                    .desired_width(170.0),
+                            );
+                            ui.end_row();
+                        });
+
+                    ui.add_space(6.0);
+                    if ui.button("Apply Shortcuts").clicked() {
+                        actions.push(SettingsAction::HotkeysChanged);
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                // 4. Background System Tray & Startup
+                apple_card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Keep Running in System Tray")
+                                .strong()
+                                .size(13.0)
+                                .color(TEXT_PRIMARY),
+                        );
+                        help_tip(
+                            ui,
+                            "When enabled, clicking the window close button hides JIMPEE to the Windows System Tray and stops GPU rendering while keeping audio processing active.",
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if apple_toggle(ui, &mut config.minimize_to_tray, true).changed() {
+                                actions.push(SettingsAction::ConfigChanged {
+                                    restart_engine: false,
+                                });
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Closing the window hides it to the System Tray and pauses GPU rendering while keeping audio & shortcuts running.",
+                        )
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                    );
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Start with Windows")
+                                .strong()
+                                .size(13.0)
+                                .color(TEXT_PRIMARY),
+                        );
+                        help_tip(
+                            ui,
+                            "Launches JIMPEE automatically when you sign into Windows (per-user startup entry, no admin rights required).",
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if apple_toggle(ui, &mut updater.start_with_windows, true).changed() {
+                                actions.push(SettingsAction::ToggleStartWithWindows(
+                                    updater.start_with_windows,
+                                ));
+                            }
+                        });
+                    });
+                });
+            });
+        });
+
+    actions
+}

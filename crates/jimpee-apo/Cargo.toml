@@ -1,0 +1,25 @@
+[package]
+name = "jimpee-apo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Windows 11 Audio Processing Object (jimpee_apo.dll) for zero-cable Mic AI Noise Cancellation, Noise Gate, EQ & Dynamics"
+
+[lib]
+name = "jimpee_apo"
+crate-type = ["cdylib"]
+
+[dependencies]
+audio-dsp = { path = "../audio-dsp" }
+audio-ipc = { path = "../audio-ipc" }
+parking_lot.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.58"
+windows = { version = "0.58", features = [
+    "implement",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Apo",
+    "Win32_System_Com",
+] }

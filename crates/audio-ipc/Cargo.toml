@@ -1,0 +1,19 @@
+[package]
+name = "audio-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lock-free cross-session shared-memory IPC between JIMPEE UI and jimpee_apo.dll"
+
+[dependencies]
+audio-dsp = { path = "../audio-dsp" }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Memory",
+] }

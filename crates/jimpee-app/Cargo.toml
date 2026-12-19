@@ -1,0 +1,21 @@
+[package]
+name = "jimpee"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "JIMPEE — 100% Native Rust real-time audio mixer, ChatMix, and AI Noise Cancellation for Windows 11 (Zero WebView)"
+
+[dependencies]
+audio-core = { path = "../audio-core" }
+audio-dsp = { path = "../audio-dsp" }
+audio-windows = { path = "../audio-windows" }
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.31"
+tray-icon = "0.20"
+muda = "0.16"
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+env_logger.workspace = true
+parking_lot.workspace = true
+png = "0.17"
