@@ -234,6 +234,17 @@ pub struct JimpeeConfig {
     #[serde(default)]
     pub clips: ClipsConfig,
     pub minimize_to_tray: bool,
+    /// Automatically re-attach the Direct Mic APO to the current microphone at every Windows boot
+    /// (only when the APO was previously installed). Shows one UAC prompt.
+    #[serde(default = "default_true_bool")]
+    pub auto_reattach_mic_apo: bool,
+    /// Unix timestamp (secs) of the Windows boot during which the last auto re-attach ran.
+    #[serde(default)]
+    pub apo_last_auto_boot: u64,
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 impl Default for JimpeeConfig {
@@ -264,6 +275,8 @@ impl Default for JimpeeConfig {
             soundboard: SoundboardConfig::default(),
             clips: ClipsConfig::default(),
             minimize_to_tray: true,
+            auto_reattach_mic_apo: true,
+            apo_last_auto_boot: 0,
         }
     }
 }

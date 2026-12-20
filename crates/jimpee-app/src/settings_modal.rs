@@ -305,6 +305,30 @@ pub fn render_settings_modal(
                         }
                     });
 
+                    if apo_status.installed {
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Re-attach at every startup")
+                                    .size(12.0)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            help_tip(
+                                ui,
+                                "At every Windows boot, JIMPEE automatically re-attaches the Direct Mic APO to your current microphone in the background (no console window). Windows shows one UAC prompt: just accept it.",
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if apple_toggle(ui, &mut config.auto_reattach_mic_apo, true)
+                                    .changed()
+                                {
+                                    actions.push(SettingsAction::ConfigChanged {
+                                        restart_engine: false,
+                                    });
+                                }
+                            });
+                        });
+                    }
+
                     if !driver_feedback.is_empty() {
                         ui.add_space(4.0);
                         ui.label(RichText::new(driver_feedback).size(11.0).color(ACCENT_CYAN));

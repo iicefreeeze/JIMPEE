@@ -28,7 +28,7 @@ use audio_windows::{
     pick_cookies_txt_file, pick_sound_files, pick_studio_media_file, post_close_window,
     restore_and_focus_window, reveal_clip_in_explorer, saved_cookies_txt_path,
     set_process_audio_endpoint, set_start_with_windows, start_native_file_drag,
-    sync_session_volumes, uninstall_mic_apo, AudioEngine, ClipEditorMedia, ClipRecorder,
+    sync_session_volumes, uninstall_mic_apo, windows_boot_unix_secs, AudioEngine, ClipEditorMedia, ClipRecorder,
     ClipVideoPlayer, ClipsRuntimeState, DiscordTier, GlobalHotkeyManager, HotkeyAction,
     LoadedStudioMedia, RgbFrame, SavedClipInfo, SingleInstanceGuard, SingleInstanceStatus,
     SoundboardPlayer, SoundboardRuntimeState, StudioEditParams, StudioLoopbackRecorder,
@@ -124,6 +124,106 @@ struct BgTaskResult {
     devices: Option<Vec<AudioDeviceInfo>>,
     driver_status: Option<DriverStatus>,
     apo_status: Option<MicApoStatus>,
+}
+
+/// Attaches the Direct Mic APO to `dev_id` (elevated, hidden window, single UAC prompt), then
+/// restarts the engine and refreshes status. Shared by the manual button and the boot auto-reattach.
+fn apo_attach_job(
+    dev_id: &str,
+    cfg_arc: &Arc<Mutex<JimpeeConfig>>,
+    eng_arc: &Arc<Mutex<AudioEngine>>,
+) -> BgTaskResult {
+    match install_mic_apo(dev_id) {
+        Ok(msg) => {
+            let devices = list_audio_devices();
+            let driver_status = check_driver_status();
+            let cfg = cfg_arc.lock().clone();
+            let mut eng = eng_arc.lock();
+            eng.update_config(cfg.clone());
+            eng.start();
+            let vmap = eng.virtual_endpoint_map();
+            let live = eng.meter_snapshot().mic_apo_active;
+            drop(eng);
+            sync_session_volumes(&cfg, &vmap);
+            let apo_status = check_mic_apo_status(live);
+            BgTaskResult {
+                feedback: Some(msg),
+                devices: Some(devices),
+                driver_status: Some(driver_status),
+                apo_status: Some(apo_status),
+            }
+        }
+        Err(e) => BgTaskResult {
+            feedback: Some(format!("APO setup: {e}")),
+            devices: None,
+            driver_status: None,
+            apo_status: None,
+        },
+    }
+}
+
+/// At every Windows boot (once), silently re-attaches the Direct Mic APO to the current microphone
+/// if it was previously installed and is not already live. Runs fully in the background (no console
+/// window); the only thing shown is the Windows UAC prompt.
+fn spawn_auto_reattach_apo(
+    cfg_arc: Arc<Mutex<JimpeeConfig>>,
+    eng_arc: Arc<Mutex<AudioEngine>>,
+    busy: Arc<AtomicBool>,
+    result_slot: Arc<Mutex<Option<BgTaskResult>>>,
+    req_sess: Arc<AtomicBool>,
+    ctx: egui::Context,
+) {
+    let _ = std::thread::Builder::new()
+        .name("jimpee-apo-auto".into())
+        .spawn(move || {
+            if !cfg_arc.lock().auto_reattach_mic_apo {
+                return;
+            }
+            // Let the engine, Focusrite/USB drivers & Windows audio stack settle after login.
+            std::thread::sleep(Duration::from_secs(5));
+            for _ in 0..4 {
+                if eng_arc.lock().meter_snapshot().mic_apo_active {
+                    return; // already live, no UAC needed
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            // Only for people who already enabled Direct Mic APO once (never nag new users).
+            if !check_mic_apo_status(false).installed {
+                return;
+            }
+            // Only once per Windows boot (relaunching JIMPEE or updating must not re-prompt).
+            let boot = windows_boot_unix_secs();
+            {
+                let last = cfg_arc.lock().apo_last_auto_boot;
+                if last != 0 && boot.abs_diff(last) <= 120 {
+                    return;
+                }
+            }
+            let devices = list_audio_devices();
+            let target = cfg_arc
+                .lock()
+                .channels
+                .get(&ChannelId::Mic)
+                .and_then(|c| c.device_id.clone())
+                .or_else(|| default_physical_capture_device(&devices).map(|d| d.id));
+            let Some(dev_id) = target else {
+                return;
+            };
+            if busy.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            {
+                let mut cfg = cfg_arc.lock();
+                cfg.apo_last_auto_boot = boot;
+                let _ = save_config(&cfg);
+            }
+            log::info!("[apo-auto] re-attaching Direct Mic APO to current microphone");
+            let res = apo_attach_job(&dev_id, &cfg_arc, &eng_arc);
+            *result_slot.lock() = Some(res);
+            req_sess.store(true, Ordering::Release);
+            busy.store(false, Ordering::Release);
+            ctx.request_repaint();
+        });
 }
 
 struct CaptureSequence {
@@ -304,6 +404,16 @@ impl JimpeeApp {
         let vol_sync_pending = Arc::new(AtomicBool::new(false));
         let bg_busy = Arc::new(AtomicBool::new(false));
         let bg_result: Arc<Mutex<Option<BgTaskResult>>> = Arc::new(Mutex::new(None));
+        if !preview_mode {
+            spawn_auto_reattach_apo(
+                config_arc.clone(),
+                engine_arc.clone(),
+                bg_busy.clone(),
+                bg_result.clone(),
+                session_refresh_req.clone(),
+                cc.egui_ctx.clone(),
+            );
+        }
         let picked_sound_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let studio_bg_queue: Arc<Mutex<Vec<StudioBgMsg>>> = Arc::new(Mutex::new(Vec::new()));
         let update_bg_queue: Arc<Mutex<Vec<UpdateBgMsg>>> = Arc::new(Mutex::new(Vec::new()));
@@ -802,33 +912,7 @@ impl JimpeeApp {
         self.spawn_bg_task(
             ctx,
             "Installing Direct Mic APO (accept UAC prompt, please wait)...",
-            move |cfg_arc, eng_arc| match install_mic_apo(&dev_id) {
-                Ok(msg) => {
-                    let devices = list_audio_devices();
-                    let driver_status = check_driver_status();
-                    let cfg = cfg_arc.lock().clone();
-                    let mut eng = eng_arc.lock();
-                    eng.update_config(cfg.clone());
-                    eng.start();
-                    let vmap = eng.virtual_endpoint_map();
-                    let live = eng.meter_snapshot().mic_apo_active;
-                    drop(eng);
-                    sync_session_volumes(&cfg, &vmap);
-                    let apo_status = check_mic_apo_status(live);
-                    BgTaskResult {
-                        feedback: Some(msg),
-                        devices: Some(devices),
-                        driver_status: Some(driver_status),
-                        apo_status: Some(apo_status),
-                    }
-                }
-                Err(e) => BgTaskResult {
-                    feedback: Some(format!("APO setup: {e}")),
-                    devices: None,
-                    driver_status: None,
-                    apo_status: None,
-                },
-            },
+            move |cfg_arc, eng_arc| apo_attach_job(&dev_id, &cfg_arc, &eng_arc),
         );
     }
 

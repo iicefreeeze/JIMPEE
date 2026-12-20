@@ -1,4 +1,4 @@
-﻿param(
+param(
     [Parameter(Mandatory = $true)]
     [string]$DeviceId,
     [Parameter(Mandatory = $true)]
@@ -18,7 +18,7 @@ if (-not $isAdmin) {
         "-DeviceId", "`"$DeviceId`"",
         "-DllSourcePath", "`"$DllSourcePath`""
     )
-    $proc = Start-Process -FilePath "powershell.exe" -ArgumentList $argsList -Verb RunAs -Wait -PassThru
+    $proc = Start-Process -FilePath "powershell.exe" -ArgumentList $argsList -Verb RunAs -WindowStyle Hidden -Wait -PassThru
     exit $proc.ExitCode
 }
 
@@ -335,7 +335,7 @@ function Apply-Mode([string]$mode) {
     )
     switch ($mode) {
         "LFX" {
-            # Equalizer APO's classic LFX mode — best for WDM USB interfaces like Focusrite
+            # Equalizer APO's classic LFX mode � best for WDM USB interfaces like Focusrite
             Set-ItemProperty -Path $fxRegPath -Name "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},1" -Value $CLSID -Type String
         }
         "LFX_Minimal" {

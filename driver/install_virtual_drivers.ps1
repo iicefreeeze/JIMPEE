@@ -30,7 +30,7 @@ if (-not (Test-Path $setupExe)) {
 }
 
 Write-Output "Launching signed virtual audio driver installation (requires UAC confirmation)..."
-$proc = Start-Process -FilePath $setupExe -ArgumentList "-i", "-h" -Verb RunAs -Wait -PassThru
+$proc = Start-Process -FilePath $setupExe -ArgumentList "-i", "-h" -Verb RunAs -WindowStyle Hidden -Wait -PassThru
 if ($proc.ExitCode -ne 0) {
     throw "Driver installer exited with code $($proc.ExitCode)"
 }

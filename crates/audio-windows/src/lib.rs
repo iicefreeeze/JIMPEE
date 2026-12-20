@@ -26,7 +26,7 @@ pub use devices::{
 };
 pub use driver_setup::{
     check_driver_status, check_mic_apo_status, install_mic_apo, install_virtual_drivers,
-    uninstall_mic_apo,
+    uninstall_mic_apo, windows_boot_unix_secs,
 };
 pub use engine::AudioEngine;
 pub use hotkeys::{GlobalHotkeyManager, HotkeyAction};

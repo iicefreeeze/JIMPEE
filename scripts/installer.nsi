@@ -18,8 +18,21 @@ OutFile "${OUT_FILE}"
 InstallDir "$LOCALAPPDATA\JIMPEE\app"
 InstallDirRegKey HKCU "Software\JIMPEE" "InstallDir"
 RequestExecutionLevel user
-SetCompressor /SOLID lzma
+; Standard (non-solid) compression: less "packed payload" entropy for AV heuristics
+SetCompressor zlib
 Unicode true
+BrandingText "JIMPEE v${APP_VERSION} - Open-Source Audio"
+
+; Publisher metadata embedded in the setup .exe (visible in Properties > Details)
+VIProductVersion "${APP_VERSION}.0"
+VIFileVersion "${APP_VERSION}.0"
+VIAddVersionKey /LANG=1036 "ProductName" "JIMPEE"
+VIAddVersionKey /LANG=1036 "CompanyName" "JIMPEE Open-Source Audio"
+VIAddVersionKey /LANG=1036 "FileDescription" "JIMPEE Audio Mixer Setup"
+VIAddVersionKey /LANG=1036 "FileVersion" "${APP_VERSION}"
+VIAddVersionKey /LANG=1036 "ProductVersion" "${APP_VERSION}"
+VIAddVersionKey /LANG=1036 "LegalCopyright" "Open-source - github.com/iicefreeeze/JIMPEE"
+VIAddVersionKey /LANG=1036 "Comments" "Installs JIMPEE per-user (no admin rights)."
 
 !define MUI_ICON "${ICON_PATH}"
 !define MUI_UNICON "${ICON_PATH}"
@@ -37,12 +50,26 @@ Unicode true
 
 !insertmacro MUI_LANGUAGE "French"
 
+; Politely ask the user to quit JIMPEE if its files are in use (no forced process killing)
+!macro WAIT_JIMPEE_CLOSED
+  !define _ID ${__LINE__}
+  retry_${_ID}:
+  IfFileExists "$INSTDIR\jimpee.exe" 0 done_${_ID}
+  ClearErrors
+  FileOpen $0 "$INSTDIR\jimpee.exe" a
+  IfErrors 0 ok_${_ID}
+  MessageBox MB_RETRYCANCEL|MB_ICONINFORMATION "JIMPEE est en cours d'execution.$\n$\nFerme-le (clic droit sur l'icone JIMPEE en bas a droite > Quitter), puis clique sur Reessayer." IDRETRY retry_${_ID}
+  Abort
+  ok_${_ID}:
+  FileClose $0
+  done_${_ID}:
+  !undef _ID
+!macroend
+
 Section "JIMPEE" SecMain
   SectionIn RO
 
-  ; Close any running instance before replacing binaries
-  nsExec::Exec 'taskkill /F /IM jimpee.exe'
-  Sleep 400
+  !insertmacro WAIT_JIMPEE_CLOSED
 
   SetOutPath "$INSTDIR"
   File "${STAGE_DIR}\jimpee.exe"
@@ -53,7 +80,7 @@ Section "JIMPEE" SecMain
 
   ; Registry metadata for Add/Remove Programs, auto-start & upgrades
   WriteRegStr HKCU "Software\JIMPEE" "InstallDir" "$INSTDIR"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "JIMPEE" "$\"$INSTDIR\jimpee.exe$\""
+  ; (Start with Windows is registered by JIMPEE itself on first launch, toggle in Settings)
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\JIMPEE" "DisplayName" "JIMPEE"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\JIMPEE" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\JIMPEE" "Publisher" "JIMPEE"
@@ -71,8 +98,7 @@ Section "JIMPEE" SecMain
 SectionEnd
 
 Section "Uninstall"
-  nsExec::Exec 'taskkill /F /IM jimpee.exe'
-  Sleep 300
+  !insertmacro WAIT_JIMPEE_CLOSED
 
   Delete "$DESKTOP\JIMPEE.lnk"
   Delete "$SMPROGRAMS\JIMPEE.lnk"

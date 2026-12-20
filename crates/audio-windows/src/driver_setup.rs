@@ -4,6 +4,34 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 
+/// Spawns `powershell.exe` with no console window (CREATE_NO_WINDOW) so nothing flashes on screen.
+#[cfg(windows)]
+fn hidden_powershell() -> Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = Command::new("powershell.exe");
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+/// Approximate Unix timestamp (seconds) of the current Windows boot, used to run the
+/// automatic Direct Mic APO re-attach only once per boot.
+pub fn windows_boot_unix_secs() -> u64 {
+    #[cfg(windows)]
+    {
+        let uptime_ms = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        now.saturating_sub(uptime_ms / 1000)
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 /// Checks currently installed Windows virtual audio endpoints and reports readiness.
 pub fn check_driver_status() -> DriverStatus {
     let devices = list_audio_devices();
@@ -88,9 +116,11 @@ pub fn install_virtual_drivers() -> Result<String, String> {
         ];
 
         if let Some(script) = candidates.into_iter().find(|p| p.exists()) {
-            let output = Command::new("powershell.exe")
+            let output = hidden_powershell()
                 .args([
                     "-NoProfile",
+                    "-WindowStyle",
+                    "Hidden",
                     "-ExecutionPolicy",
                     "Bypass",
                     "-File",
@@ -181,9 +211,11 @@ pub fn install_mic_apo(device_id: &str) -> Result<String, String> {
         .find(|p| p.exists())
         .ok_or_else(|| "jimpee_apo.dll not found next to jimpee.exe.".to_string())?;
 
-        let output = Command::new("powershell.exe")
+        let output = hidden_powershell()
             .args([
                 "-NoProfile",
+                    "-WindowStyle",
+                    "Hidden",
                 "-ExecutionPolicy",
                 "Bypass",
                 "-File",
@@ -232,9 +264,11 @@ pub fn uninstall_mic_apo() -> Result<String, String> {
         .find(|p| p.exists())
         .ok_or_else(|| "APO uninstaller script not found.".to_string())?;
 
-        let output = Command::new("powershell.exe")
+        let output = hidden_powershell()
             .args([
                 "-NoProfile",
+                    "-WindowStyle",
+                    "Hidden",
                 "-ExecutionPolicy",
                 "Bypass",
                 "-File",
