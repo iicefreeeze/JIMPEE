@@ -45,6 +45,10 @@ $sc2.IconLocation = "$exePath,0"
 $sc2.Description = 'JIMPEE — Audio Mixer, AI Noise Cancellation, Soundboard & Studio'
 $sc2.Save()
 
+# Always enable launch on Windows startup (per-user, no admin required)
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+New-ItemProperty -Path $runKey -Name 'JIMPEE' -Value "`"$exePath`"" -PropertyType String -Force | Out-Null
+
 Write-Host "[3/3] Lancement de JIMPEE ..." -ForegroundColor Green
 Start-Process explorer.exe -ArgumentList $exePath
 

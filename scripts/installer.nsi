@@ -51,8 +51,9 @@ Section "JIMPEE" SecMain
   SetOutPath "$INSTDIR\driver"
   File "${STAGE_DIR}\driver\*.ps1"
 
-  ; Registry metadata for Add/Remove Programs & upgrades
+  ; Registry metadata for Add/Remove Programs, auto-start & upgrades
   WriteRegStr HKCU "Software\JIMPEE" "InstallDir" "$INSTDIR"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "JIMPEE" "$\"$INSTDIR\jimpee.exe$\""
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\JIMPEE" "DisplayName" "JIMPEE"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\JIMPEE" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\JIMPEE" "Publisher" "JIMPEE"
@@ -82,6 +83,7 @@ Section "Uninstall"
   RMDir /r "$INSTDIR\driver"
   RMDir "$INSTDIR"
 
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "JIMPEE"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\JIMPEE"
   DeleteRegKey HKCU "Software\JIMPEE"
 SectionEnd

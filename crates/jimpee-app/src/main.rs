@@ -313,6 +313,11 @@ impl JimpeeApp {
             studio_ui.cookies_browser = "file".into();
         }
         let mut updater_ui = UpdaterUiState::default();
+        if !preview_mode {
+            if let Err(e) = set_start_with_windows(true) {
+                log::warn!("Could not ensure Start with Windows: {e}");
+            }
+        }
         updater_ui.start_with_windows = is_start_with_windows_enabled();
 
         // Silent background GitHub update check 2s after startup (zero startup latency)

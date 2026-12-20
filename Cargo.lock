@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "audio-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "audio-dsp",
  "directories",
@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "audio-dsp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nnnoiseless",
  "serde",
@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "audio-ipc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "audio-dsp",
  "serde",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "audio-windows"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "audio-core",
  "audio-dsp",
@@ -1692,7 +1692,7 @@ dependencies = [
 
 [[package]]
 name = "jimpee"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "audio-core",
  "audio-dsp",
@@ -1711,7 +1711,7 @@ dependencies = [
 
 [[package]]
 name = "jimpee-apo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "audio-dsp",
  "audio-ipc",
