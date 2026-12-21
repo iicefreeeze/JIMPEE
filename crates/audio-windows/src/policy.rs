@@ -104,3 +104,84 @@ pub fn set_process_audio_endpoint(pid: u32, endpoint_id: &str) -> Result<bool, S
         Ok(false)
     }
 }
+
+#[cfg(windows)]
+const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+#[cfg(windows)]
+const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+
+/// Switches the Windows default playback/recording endpoint for Console, Multimedia, and Communications roles.
+pub fn set_default_audio_endpoint(endpoint_id: &str) -> Result<bool, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = endpoint_id;
+        Ok(false)
+    }
+
+    #[cfg(windows)]
+    {
+        if endpoint_id.is_empty() {
+            return Ok(false);
+        }
+        use windows::{
+            core::PCWSTR,
+            Win32::Media::Audio::{eCommunications, eMultimedia},
+            Win32::System::Com::{CoCreateInstance, CLSCTX_ALL},
+        };
+
+        let _com = ComGuard::init_mta();
+        let wide: Vec<u16> = endpoint_id.encode_utf16().chain(std::iter::once(0)).collect();
+
+        unsafe {
+            let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hr = CoCreateInstance::<_, windows::core::IUnknown>(
+                &CLSID_POLICY_CONFIG_CLIENT,
+                None,
+                CLSCTX_ALL,
+            )
+            .and_then(|unk| {
+                let hr = (windows::core::Interface::vtable(&unk).QueryInterface)(
+                    windows::core::Interface::as_raw(&unk),
+                    &IID_IPOLICY_CONFIG,
+                    &mut ptr,
+                );
+                if hr.is_ok() {
+                    Ok(())
+                } else {
+                    Err(windows::core::Error::from_hresult(hr))
+                }
+            });
+
+            if hr.is_err() || ptr.is_null() {
+                log::warn!("IPolicyConfig unavailable: {hr:?}");
+                return Ok(false);
+            }
+
+            type SetDefaultEndpointFn = unsafe extern "system" fn(
+                this: *mut std::ffi::c_void,
+                device_id: PCWSTR,
+                role: ERole,
+            ) -> HRESULT;
+            type ReleaseFn = unsafe extern "system" fn(this: *mut std::ffi::c_void) -> u32;
+
+            let vtable = *(ptr as *const *const *const std::ffi::c_void);
+            let set_fn: SetDefaultEndpointFn = std::mem::transmute(*vtable.add(13));
+
+            let mut any_ok = false;
+            for role in [eConsole, eMultimedia, eCommunications] {
+                let call_hr = set_fn(ptr, PCWSTR(wide.as_ptr()), role);
+                if call_hr.is_ok() {
+                    any_ok = true;
+                }
+            }
+
+            let release_fn: ReleaseFn = std::mem::transmute(*vtable.add(2));
+            let _ = release_fn(ptr);
+
+            if any_ok {
+                log::info!("Switched Windows default audio endpoint to {endpoint_id}");
+            }
+            Ok(any_ok)
+        }
+    }
+}

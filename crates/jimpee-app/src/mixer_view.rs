@@ -11,6 +11,7 @@ pub enum MixerEvent {
     ApplyPreset(ChannelId, String),
     RouteApp { pid: u32, process_name: String, channel: Option<ChannelId> },
     OpenChannel(ChannelId),
+    SetDefaultOutput(String),
 }
 
 #[derive(Default)]
@@ -197,7 +198,10 @@ pub fn render_mixer_view(
                                 }
                             }
                             if is_master {
-                                config.streamer_mode.personal_device_id = new_dev;
+                                config.streamer_mode.personal_device_id = new_dev.clone();
+                                if let Some(dev_id) = new_dev {
+                                    events.push(MixerEvent::SetDefaultOutput(dev_id));
+                                }
                             }
                             events.push(MixerEvent::ConfigChanged {
                                 restart_engine: true,

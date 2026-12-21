@@ -2486,6 +2486,13 @@ impl eframe::App for JimpeeApp {
                             MixerEvent::ConfigChanged { restart_engine } => {
                                 self.sync_audio(ctx, restart_engine);
                             }
+                            MixerEvent::SetDefaultOutput(dev_id) => {
+                                let _ = std::thread::spawn(move || {
+                                    if let Err(e) = audio_windows::set_default_audio_endpoint(&dev_id) {
+                                        log::warn!("Failed to switch Windows default output: {e}");
+                                    }
+                                });
+                            }
                             MixerEvent::ApplyPreset(ch, id) => self.apply_preset_by_id(ctx, ch, &id),
                             MixerEvent::RouteApp {
                                 pid,
