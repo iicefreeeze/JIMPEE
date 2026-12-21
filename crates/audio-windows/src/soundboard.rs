@@ -44,6 +44,7 @@ struct SharedState {
     monitor_volume: f32,
     monitor_enabled: bool,
     overlap_sounds: bool,
+    normalize_volume: bool,
     monitor_device_id: Option<String>,
     last_error: String,
     clear_ipc_requested: bool,
@@ -66,6 +67,7 @@ impl SoundboardPlayer {
             monitor_volume: initial_cfg.monitor_volume,
             monitor_enabled: initial_cfg.monitor_enabled,
             overlap_sounds: initial_cfg.overlap_sounds,
+            normalize_volume: initial_cfg.normalize_volume,
             monitor_device_id,
             last_error: String::new(),
             clear_ipc_requested: false,
@@ -97,6 +99,10 @@ impl SoundboardPlayer {
         st.monitor_volume = cfg.monitor_volume.clamp(0.0, 1.0);
         st.monitor_enabled = cfg.monitor_enabled;
         st.overlap_sounds = cfg.overlap_sounds;
+        if st.normalize_volume != cfg.normalize_volume {
+            st.normalize_volume = cfg.normalize_volume;
+            st.cache.clear();
+        }
         st.monitor_device_id = monitor_device_id;
     }
 
@@ -106,7 +112,10 @@ impl SoundboardPlayer {
         let ipc_arc = self.sb_ipc.clone();
 
         // Fast path if already cached in RAM
-        let cached = { state_arc.lock().cache.get(&clip.path).cloned() };
+        let (cached, normalize) = {
+            let st = state_arc.lock();
+            (st.cache.get(&clip.path).cloned(), st.normalize_volume)
+        };
         if let Some(samples) = cached {
             enqueue_voice(&state_arc, &ipc_arc, clip, samples);
             return;
@@ -116,7 +125,10 @@ impl SoundboardPlayer {
         let _ = thread::Builder::new()
             .name("jimpee-sb-decode".into())
             .spawn(move || match decode_audio_to_48k_mono(&clip.path) {
-                Ok(pcm) => {
+                Ok(mut pcm) => {
+                    if normalize {
+                        normalize_clip_loudness(&mut pcm);
+                    }
                     let samples = Arc::new(pcm);
                     {
                         let mut st = state_arc.lock();
@@ -285,6 +297,76 @@ pub fn decode_audio_to_48k_mono(path: &str) -> Result<Vec<f32>, String> {
     }
 
     Ok(resample_linear(&mono_src, src_sr, TARGET_SAMPLE_RATE))
+}
+
+/// Normalizes a decoded mono clip to a consistent target loudness (-14 dBFS active RMS)
+/// with peak protection (-1.0 dBFS ceiling) so downloaded MP3s and clips play at balanced volume
+/// without ear-blasting spikes or digital clipping.
+pub fn normalize_clip_loudness(samples: &mut [f32]) {
+    if samples.is_empty() {
+        return;
+    }
+
+    // Measure active RMS across 10 ms blocks (ignore near-silence < -50 dBFS so silent intros/outros don't skew gain)
+    let mut active_sum_sq = 0.0_f64;
+    let mut active_count = 0usize;
+    let mut overall_sum_sq = 0.0_f64;
+    let mut peak = 0.0_f32;
+
+    for chunk in samples.chunks(BLOCK_FRAMES) {
+        let mut c_sq = 0.0_f64;
+        for &s in chunk {
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+            let sq = (s as f64) * (s as f64);
+            c_sq += sq;
+            overall_sum_sq += sq;
+        }
+        let block_rms = (c_sq / chunk.len() as f64).sqrt();
+        if block_rms > 0.00316 {
+            // > -50 dBFS
+            active_sum_sq += c_sq;
+            active_count += chunk.len();
+        }
+    }
+
+    if peak < 1e-5 {
+        return; // pure silence
+    }
+
+    let rms = if active_count > 0 {
+        (active_sum_sq / active_count as f64).sqrt() as f32
+    } else {
+        (overall_sum_sq / samples.len() as f64).sqrt() as f32
+    };
+    if rms < 1e-5 {
+        return;
+    }
+
+    // Target -14 dBFS RMS (~0.1995), clamped to [-24 dB, +18 dB] gain range
+    const TARGET_RMS: f32 = 0.1995;
+    const MAX_CEILING: f32 = 0.891; // -1.0 dBFS
+    let mut gain = (TARGET_RMS / rms).clamp(0.063, 7.943);
+
+    // Prevent harsh clipping if peaks would overshoot -1 dBFS significantly
+    if peak * gain > 1.25 {
+        gain = (1.25 / peak).min(gain);
+    }
+
+    for s in samples.iter_mut() {
+        let x = *s * gain;
+        // Transparent soft-knee limiter above 0.80 so peaks smoothly stay below -1.0 dBFS
+        let a = x.abs();
+        *s = if a <= 0.80 {
+            x
+        } else {
+            let excess = a - 0.80;
+            let limited = 0.80 + (MAX_CEILING - 0.80) * (excess / (MAX_CEILING - 0.80)).tanh();
+            x.signum() * limited
+        };
+    }
 }
 
 fn resample_linear(src: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
@@ -598,5 +680,42 @@ pub fn pick_sound_files() -> Vec<String> {
                 .map(|name| dir.join(name).to_string_lossy().to_string())
                 .collect()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soundboard_normalize_balances_quiet_and_loud_clips_without_clipping() {
+        // 0.5s quiet 440 Hz sine (amplitude 0.05) vs loud 440 Hz sine (amplitude 0.95)
+        let mut quiet: Vec<f32> = (0..24_000)
+            .map(|i| 0.05 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let mut loud: Vec<f32> = (0..24_000)
+            .map(|i| 0.95 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin())
+            .collect();
+
+        normalize_clip_loudness(&mut quiet);
+        normalize_clip_loudness(&mut loud);
+
+        let rms = |buf: &[f32]| -> f32 {
+            (buf.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / buf.len() as f64).sqrt()
+                as f32
+        };
+        let peak = |buf: &[f32]| -> f32 { buf.iter().fold(0.0_f32, |a, &x| a.max(x.abs())) };
+
+        let q_rms = rms(&quiet);
+        let l_rms = rms(&loud);
+        assert!(
+            (q_rms - 0.1995).abs() < 0.03,
+            "Expected quiet clip normalized near -14 dBFS (~0.20), got {q_rms}"
+        );
+        assert!(
+            (l_rms - 0.1995).abs() < 0.03,
+            "Expected loud clip normalized near -14 dBFS (~0.20), got {l_rms}"
+        );
+        assert!(peak(&quiet) <= 0.90 && peak(&loud) <= 0.90);
     }
 }

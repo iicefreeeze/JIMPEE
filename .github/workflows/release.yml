@@ -1,0 +1,97 @@
+name: Release JIMPEE (Windows x64)
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Semantic version to release (e.g. 0.1.3)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Build Installer & Publish GitHub Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $raw = "${{ inputs.version }}"
+          } else {
+            $raw = "${{ github.ref_name }}"
+          }
+          $clean = $raw.Trim().TrimStart('v', 'V')
+          if ($clean -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid semantic version: '$raw' (expected e.g. 0.1.3 or v0.1.3)"
+          }
+          "version=$clean" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=v$clean" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Release target: v$clean"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Ensure NSIS (makensis.exe) is on PATH
+        shell: pwsh
+        run: |
+          $nsisDir = "C:\Program Files (x86)\NSIS"
+          if (-not (Test-Path (Join-Path $nsisDir "makensis.exe"))) {
+            choco install nsis -y --no-progress
+          }
+          if (Test-Path (Join-Path $nsisDir "makensis.exe")) {
+            $nsisDir | Out-File -FilePath $env:GITHUB_PATH -Append
+          }
+
+      - name: Run headless unit tests
+        run: |
+          cargo test -p audio-dsp -p audio-core -p audio-ipc
+          cargo test -p audio-windows diagnostics::tests
+          cargo test -p audio-windows soundboard::tests
+
+      - name: Build release ZIP, NSIS Setup .exe & SHA-256 checksums
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_release.ps1 -Version "${{ steps.ver.outputs.version }}" -SkipTests
+
+      - name: Verify release artifacts exist
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          foreach ($f in @("release\JIMPEE-Setup-v$v.exe", "release\JIMPEE-windows-x64.zip", "release\checksums.sha256")) {
+            if (-not (Test-Path $f)) { throw "Missing expected release artifact: $f" }
+            Get-Item $f | Select-Object Name, Length
+          }
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: JIMPEE ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          make_latest: true
+          body: |
+            ## JIMPEE ${{ steps.ver.outputs.tag }}
+
+            **À télécharger : `JIMPEE-Setup-${{ steps.ver.outputs.tag }}.exe`**
+            *(Les utilisateurs déjà installés reçoivent automatiquement le bouton **Update ${{ steps.ver.outputs.tag }}** dans l'application via `JIMPEE-windows-x64.zip`.)*
+          files: |
+            release/JIMPEE-Setup-v${{ steps.ver.outputs.version }}.exe
+            release/JIMPEE-windows-x64.zip
+            release/checksums.sha256

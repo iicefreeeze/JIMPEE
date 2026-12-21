@@ -7,7 +7,10 @@ pub mod eq;
 
 pub use biquad::{BiquadCoeffs, BiquadParams, FilterType, StereoBiquad, DEFAULT_SAMPLE_RATE};
 pub use chain::{ChannelDspChain, ChannelDspConfig, MicDspChain, MicDspConfig, MicTelemetry};
-pub use denoiser::{AiNoiseCancelConfig, Denoiser, RnNoiseDenoiser, RNNOISE_FRAME_SIZE};
+pub use denoiser::{
+    has_native_deepfilternet, AdaptiveAiDenoiser, AiNoiseCancelConfig, AiNoiseModel, Denoiser,
+    RnNoiseDenoiser, RNNOISE_FRAME_SIZE,
+};
 pub use dynamics::{
     db_to_linear, linear_to_db, Compressor, CompressorConfig, DeEsser, DeEsserConfig, Limiter,
     LimiterConfig, NoiseGate, NoiseGateConfig, SmartVolume, SmartVolumeConfig,

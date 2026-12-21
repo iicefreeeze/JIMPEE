@@ -1,5 +1,5 @@
 use crate::biquad::{BiquadCoeffs, BiquadParams, FilterType, StereoBiquad};
-use crate::denoiser::{AiNoiseCancelConfig, Denoiser, RnNoiseDenoiser};
+use crate::denoiser::{AdaptiveAiDenoiser, AiNoiseCancelConfig, AiNoiseModel};
 use crate::dynamics::{
     Compressor, CompressorConfig, DeEsser, DeEsserConfig, Limiter, LimiterConfig, NoiseGate,
     NoiseGateConfig, SmartVolume, SmartVolumeConfig,
@@ -30,6 +30,7 @@ fn default_playback_ai_nc() -> AiNoiseCancelConfig {
     AiNoiseCancelConfig {
         enabled: false,
         strength: 0.85,
+        model: AiNoiseModel::RnNoise,
     }
 }
 
@@ -48,8 +49,8 @@ impl Default for ChannelDspConfig {
 
 pub struct ChannelDspChain {
     ai_nc_cfg: AiNoiseCancelConfig,
-    denoiser_l: RnNoiseDenoiser,
-    denoiser_r: RnNoiseDenoiser,
+    denoiser_l: AdaptiveAiDenoiser,
+    denoiser_r: AdaptiveAiDenoiser,
     scratch_l: Vec<f32>,
     scratch_r: Vec<f32>,
     last_vad: f32,
@@ -65,8 +66,8 @@ impl ChannelDspChain {
     pub fn new(sample_rate: f32) -> Self {
         Self {
             ai_nc_cfg: default_playback_ai_nc(),
-            denoiser_l: RnNoiseDenoiser::new(),
-            denoiser_r: RnNoiseDenoiser::new(),
+            denoiser_l: AdaptiveAiDenoiser::new(),
+            denoiser_r: AdaptiveAiDenoiser::new(),
             scratch_l: Vec::with_capacity(crate::denoiser::RNNOISE_FRAME_SIZE),
             scratch_r: Vec::with_capacity(crate::denoiser::RNNOISE_FRAME_SIZE),
             last_vad: 0.0,
@@ -103,12 +104,16 @@ impl ChannelDspChain {
                 self.scratch_l.push(frame[0]);
                 self.scratch_r.push(frame[1]);
             }
-            let vad_l = self
-                .denoiser_l
-                .process_block(&mut self.scratch_l, self.ai_nc_cfg.strength);
-            let vad_r = self
-                .denoiser_r
-                .process_block(&mut self.scratch_r, self.ai_nc_cfg.strength);
+            let vad_l = self.denoiser_l.process_block_with_model(
+                &mut self.scratch_l,
+                self.ai_nc_cfg.strength,
+                self.ai_nc_cfg.model,
+            );
+            let vad_r = self.denoiser_r.process_block_with_model(
+                &mut self.scratch_r,
+                self.ai_nc_cfg.strength,
+                self.ai_nc_cfg.model,
+            );
             self.last_vad = vad_l.max(vad_r);
             for i in 0..frames {
                 buffer[i * 2] = self.scratch_l[i];
@@ -184,7 +189,7 @@ pub struct MicTelemetry {
 pub struct MicDspChain {
     cfg: MicDspConfig,
     hpf: StereoBiquad,
-    denoiser: RnNoiseDenoiser,
+    denoiser: AdaptiveAiDenoiser,
     noise_reduction: NoiseReduction,
     gate: NoiseGate,
     eq: ParametricEq10,
@@ -211,7 +216,7 @@ impl MicDspChain {
         let mut chain = Self {
             cfg: MicDspConfig::default(),
             hpf,
-            denoiser: RnNoiseDenoiser::new(),
+            denoiser: AdaptiveAiDenoiser::new(),
             noise_reduction: NoiseReduction::new(),
             gate: NoiseGate::new(sample_rate),
             eq: ParametricEq10::new(sample_rate),
@@ -260,10 +265,13 @@ impl MicDspChain {
             }
         }
 
-        // 3. ClearCast-Grade Dual-Pass AI Noise Cancellation + Neural Click/VAD Gate
+        // 3. AI Noise Cancellation (RNNoise Fast or DeepFilterNet3 Strong) + Neural Click/VAD Gate
         let vad = if self.cfg.ai_noise_cancel.enabled {
-            self.denoiser
-                .process_block(samples, self.cfg.ai_noise_cancel.strength)
+            self.denoiser.process_block_with_model(
+                samples,
+                self.cfg.ai_noise_cancel.strength,
+                self.cfg.ai_noise_cancel.model,
+            )
         } else {
             0.0
         };

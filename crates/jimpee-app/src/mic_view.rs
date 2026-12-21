@@ -2,7 +2,7 @@ use crate::eq_widget::{render_parametric_eq, EqEvent, EqUiState};
 use crate::theme::*;
 use crate::widgets::*;
 use audio_core::{ChannelId, EqPreset, MeterSnapshot, MicApoStatus};
-use audio_dsp::MicDspConfig;
+use audio_dsp::{AiNoiseModel, MicDspConfig};
 use egui::{pos2, vec2, Align, Color32, CornerRadius, Layout, Pos2, RichText, Sense, Stroke, Ui};
 
 pub struct MicUiState {
@@ -224,6 +224,48 @@ pub fn render_mic_view(
                                 {
                                     event = Some(MicViewEvent::Changed);
                                 }
+                                ui.add_space(10.0);
+                                // Engine selector: RNNoise (Fast) vs DeepFilterNet3 (Strong)
+                                egui::Frame::new()
+                                    .fill(BG_WELL)
+                                    .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(egui::Margin::same(2))
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        for (model, label, tip) in [
+                                            (
+                                                AiNoiseModel::DeepFilterNet3,
+                                                "DeepFilterNet3 (Strong)",
+                                                "Stronger suppression for heavy mechanical keyboards, loud mouse clicks & room/phone speaker bleed (slightly higher CPU).",
+                                            ),
+                                            (
+                                                AiNoiseModel::RnNoise,
+                                                "RNNoise (Fast)",
+                                                "Ultra-lightweight pure-Rust neural denoiser (<1% CPU, 10 ms frame). Best for everyday low-latency gaming.",
+                                            ),
+                                        ] {
+                                            let active = dsp.ai_noise_cancel.model == model;
+                                            let btn = egui::Button::new(
+                                                RichText::new(label).size(10.8).color(if active {
+                                                    Color32::WHITE
+                                                } else {
+                                                    TEXT_SECONDARY
+                                                }),
+                                            )
+                                            .fill(if active {
+                                                ACCENT_BLUE
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            })
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(5));
+                                            if ui.add(btn).on_hover_text(tip).clicked() && !active {
+                                                dsp.ai_noise_cancel.model = model;
+                                                event = Some(MicViewEvent::Changed);
+                                            }
+                                        }
+                                    });
                             });
                         });
 

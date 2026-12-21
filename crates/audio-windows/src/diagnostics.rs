@@ -1,0 +1,380 @@
+use crate::clips::detect_gpu_encoder;
+use crate::updater::CURRENT_VERSION;
+use audio_core::{AudioDeviceInfo, DeviceFlow, DriverStatus, JimpeeConfig, MicApoStatus};
+use std::path::Path;
+use std::process::Command;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Safe, sanitized system & app diagnostic report for GitHub Issues.
+/// Never includes passwords, cookies, API tokens, or local user paths.
+#[derive(Debug, Clone, Default)]
+pub struct DiagnosticSnapshot {
+    pub app_version: String,
+    pub os_info: String,
+    pub gpu_encoder: String,
+    pub apo_summary: String,
+    pub driver_summary: String,
+    pub devices_summary: Vec<String>,
+    pub config_summary: String,
+    pub recent_logs: String,
+}
+
+/// Collects non-private diagnostic information about the local Windows system and JIMPEE state.
+pub fn collect_diagnostics(
+    cfg: &JimpeeConfig,
+    devices: &[AudioDeviceInfo],
+    driver_status: &DriverStatus,
+    apo_status: &MicApoStatus,
+) -> DiagnosticSnapshot {
+    let os_info = query_windows_version_summary();
+    let gpu_enc = detect_gpu_encoder();
+    let gpu_encoder = format!("{} (codec: {})", gpu_enc.label, gpu_enc.codec);
+
+    let apo_guid = apo_status
+        .attached_device_id
+        .as_deref()
+        .map(extract_device_guid_only)
+        .unwrap_or_else(|| "none".to_string());
+    let apo_summary = format!(
+        "installed={}, active_live={}, attached_guid={}, auto_reattach_at_boot={}",
+        apo_status.installed, apo_status.active_live, apo_guid, cfg.auto_reattach_mic_apo
+    );
+
+    let driver_summary = format!(
+        "family={}, virtual_mapped={}/5, missing={}",
+        driver_status.detected_driver_family,
+        driver_status.mapped_endpoints.len(),
+        driver_status.missing_channels.len()
+    );
+
+    let devices_summary: Vec<String> = devices
+        .iter()
+        .take(16)
+        .map(|d| {
+            let flow = match d.flow {
+                DeviceFlow::Render => "OUT",
+                DeviceFlow::Capture => "IN",
+            };
+            let flags = match (d.is_default, d.is_virtual) {
+                (true, true) => " [default, virtual]",
+                (true, false) => " [default]",
+                (false, true) => " [virtual]",
+                (false, false) => "",
+            };
+            format!("[{flow}] {}{flags}", redact_usernames(&d.name))
+        })
+        .collect();
+
+    let mic_ai = &cfg.mic_dsp.ai_noise_cancel;
+    let config_summary = format!(
+        "streamer_mode={}, hotkeys={}, minimize_to_tray={}, mic_ai=(enabled={}, model={:?}, strength={:.2}), mic_gate=(enabled={}, thr={:.1}dB), soundboard=(clips={}, normalize={}, overlap={}, monitor={}), clips=(enabled={}, {}s, {}fps, {}p, quality={})",
+        cfg.streamer_mode.enabled,
+        cfg.hotkeys.enabled,
+        cfg.minimize_to_tray,
+        mic_ai.enabled,
+        mic_ai.model,
+        mic_ai.strength,
+        cfg.mic_dsp.noise_gate.enabled,
+        cfg.mic_dsp.noise_gate.threshold_db,
+        cfg.soundboard.clips.len(),
+        cfg.soundboard.normalize_volume,
+        cfg.soundboard.overlap_sounds,
+        cfg.soundboard.monitor_enabled,
+        cfg.clips.enabled,
+        cfg.clips.buffer_seconds,
+        cfg.clips.fps,
+        cfg.clips.max_height,
+        cfg.clips.quality,
+    );
+
+    let recent_logs = collect_recent_logs();
+
+    DiagnosticSnapshot {
+        app_version: format!("v{CURRENT_VERSION} ({})", std::env::consts::ARCH),
+        os_info,
+        gpu_encoder,
+        apo_summary,
+        driver_summary,
+        devices_summary,
+        config_summary,
+        recent_logs,
+    }
+}
+
+/// Formats a clean GitHub-flavored Markdown issue body.
+pub fn format_github_issue_markdown(
+    category: &str,
+    description: &str,
+    steps: &str,
+    diag: Option<&DiagnosticSnapshot>,
+) -> String {
+    let mut out = String::with_capacity(2048);
+    out.push_str(&format!("### Category\n{category}\n\n"));
+
+    let desc = description.trim();
+    out.push_str("### Description\n");
+    if desc.is_empty() {
+        out.push_str("_No description provided._\n\n");
+    } else {
+        out.push_str(desc);
+        out.push_str("\n\n");
+    }
+
+    let st = steps.trim();
+    if !st.is_empty() {
+        out.push_str("### Steps to Reproduce\n");
+        out.push_str(st);
+        out.push_str("\n\n");
+    }
+
+    if let Some(d) = diag {
+        out.push_str("### System & Audio Diagnostics\n");
+        out.push_str(&format!("- **JIMPEE:** {}\n", d.app_version));
+        out.push_str(&format!("- **OS:** {}\n", d.os_info));
+        out.push_str(&format!("- **GPU Encoder:** {}\n", d.gpu_encoder));
+        out.push_str(&format!("- **Direct Mic APO:** {}\n", d.apo_summary));
+        out.push_str(&format!("- **Virtual Driver:** {}\n", d.driver_summary));
+        out.push_str(&format!("- **Config Summary:** `{}`\n", d.config_summary));
+
+        if !d.devices_summary.is_empty() {
+            out.push_str("\n<details>\n<summary>Audio Devices</summary>\n\n```\n");
+            for dev in &d.devices_summary {
+                out.push_str(dev);
+                out.push('\n');
+            }
+            out.push_str("```\n</details>\n");
+        }
+
+        if !d.recent_logs.trim().is_empty() {
+            out.push_str("\n<details>\n<summary>Recent APO / Diagnostic Logs</summary>\n\n```\n");
+            out.push_str(d.recent_logs.trim());
+            out.push_str("\n```\n</details>\n");
+        }
+    }
+
+    out
+}
+
+/// Builds a pre-filled `https://github.com/<repo>/issues/new?...` URL.
+/// Returns `(url, was_truncated)`. If the body is too long for a browser URL (~6500 chars),
+/// the body is safely truncated and `was_truncated = true` so the caller can also copy the full
+/// markdown report to the clipboard.
+pub fn build_github_issue_url(
+    repo: &str,
+    category: &str,
+    title: &str,
+    markdown_body: &str,
+) -> (String, bool) {
+    let clean_title = title.trim();
+    let full_title = if clean_title.is_empty() {
+        format!("[{category}] Bug report")
+    } else if clean_title.starts_with('[') {
+        clean_title.to_string()
+    } else {
+        format!("[{category}] {clean_title}")
+    };
+
+    let enc_title = percent_encode(&full_title);
+    let base = format!(
+        "https://github.com/{repo}/issues/new?labels=bug&title={enc_title}&body="
+    );
+
+    const MAX_URL_LEN: usize = 6800;
+    let enc_body = percent_encode(markdown_body);
+    if base.len() + enc_body.len() <= MAX_URL_LEN {
+        return (format!("{base}{enc_body}"), false);
+    }
+
+    // Truncate markdown cleanly by UTF-8 char boundary and append notice
+    let note = "\n\n_(Diagnostics truncated for URL length — full report copied to clipboard, press Ctrl+V here if needed.)_";
+    let mut trimmed = String::new();
+    let budget = MAX_URL_LEN.saturating_sub(base.len() + percent_encode(note).len() + 32);
+    let mut encoded_so_far = 0usize;
+    for ch in markdown_body.chars() {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let enc_len = percent_encode(s).len();
+        if encoded_so_far + enc_len > budget {
+            break;
+        }
+        trimmed.push(ch);
+        encoded_so_far += enc_len;
+    }
+    trimmed.push_str(note);
+    (format!("{base}{}", percent_encode(&trimmed)), true)
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + input.len() / 4);
+    for &b in input.as_bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push_str("%20");
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn extract_device_guid_only(device_id: &str) -> String {
+    if let Some(start) = device_id.rfind('{') {
+        if let Some(end) = device_id[start..].find('}') {
+            return device_id[start..=start + end].to_string();
+        }
+    }
+    "present".to_string()
+}
+
+/// Replaces the current Windows username and `C:\Users\<name>` segments with `<USER>`
+/// so diagnostic logs never leak personal folder names.
+pub fn redact_usernames(input: &str) -> String {
+    let mut out = input.to_string();
+    if let Ok(user) = std::env::var("USERNAME") {
+        let u = user.trim();
+        if u.len() >= 2 {
+            out = out.replace(&format!("C:\\Users\\{u}"), "C:\\Users\\<USER>");
+            out = out.replace(&format!("c:\\Users\\{u}"), "C:\\Users\\<USER>");
+            out = out.replace(&format!("C:/Users/{u}"), "C:/Users/<USER>");
+            out = out.replace(u, "<USER>");
+        }
+    }
+    out
+}
+
+fn collect_recent_logs() -> String {
+    let mut combined = String::new();
+    let candidates = [
+        ("apo_install_diag.log", Path::new(r"C:\ProgramData\JIMPEE\apo_install_diag.log")),
+        ("apo_trace.log", Path::new(r"C:\ProgramData\JIMPEE\apo_trace.log")),
+    ];
+
+    for (label, path) in candidates {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            let lines: Vec<&str> = content.lines().collect();
+            let start = lines.len().saturating_sub(20);
+            if !lines[start..].is_empty() {
+                combined.push_str(&format!("--- {label} (last {} lines) ---\n", lines.len() - start));
+                for line in &lines[start..] {
+                    combined.push_str(&redact_usernames(line));
+                    combined.push('\n');
+                }
+            }
+        }
+    }
+
+    combined
+}
+
+fn query_windows_version_summary() -> String {
+    #[cfg(not(windows))]
+    {
+        format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let out = Command::new("reg.exe")
+            .args([
+                "query",
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+
+        if let Ok(res) = out {
+            if res.status.success() {
+                let text = String::from_utf8_lossy(&res.stdout);
+                let mut product = String::new();
+                let mut display_ver = String::new();
+                let mut build = String::new();
+                let mut ubr = String::new();
+
+                for line in text.lines() {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() >= 3 {
+                        match parts[0] {
+                            "ProductName" => product = parts[2..].join(" "),
+                            "DisplayVersion" => display_ver = parts[2..].join(" "),
+                            "CurrentBuildNumber" | "CurrentBuild" if build.is_empty() => {
+                                build = parts[2..].join(" ");
+                            }
+                            "UBR" => {
+                                if let Some(hex) = parts[2].strip_prefix("0x") {
+                                    if let Ok(v) = u32::from_str_radix(hex, 16) {
+                                        ubr = v.to_string();
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                // Windows 11 still reports "Windows 10" in ProductName; builds >= 22000 are Windows 11.
+                if let Ok(bnum) = build.parse::<u32>() {
+                    if bnum >= 22000 && product.contains("Windows 10") {
+                        product = product.replace("Windows 10", "Windows 11");
+                    }
+                }
+
+                let mut summary = if product.is_empty() {
+                    "Windows".to_string()
+                } else {
+                    product
+                };
+                if !display_ver.is_empty() {
+                    summary.push_str(&format!(" {display_ver}"));
+                }
+                if !build.is_empty() {
+                    if ubr.is_empty() {
+                        summary.push_str(&format!(" (Build {build})"));
+                    } else {
+                        summary.push_str(&format!(" (Build {build}.{ubr})"));
+                    }
+                }
+                return summary;
+            }
+        }
+
+        format!("Windows ({})", std::env::consts::ARCH)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn github_issue_url_encodes_and_truncates_safely() {
+        let (url, truncated) = build_github_issue_url(
+            "iicefreeeze/JIMPEE",
+            "Mic / AI Noise",
+            "Crackling on Focusrite",
+            "Short body with spaces & symbols = ok",
+        );
+        assert!(!truncated);
+        assert!(url.starts_with("https://github.com/iicefreeeze/JIMPEE/issues/new?labels=bug&title="));
+        assert!(url.contains("%5BMic%20%2F%20AI%20Noise%5D"));
+
+        let huge_body = "A".repeat(12_000);
+        let (long_url, was_trunc) =
+            build_github_issue_url("iicefreeeze/JIMPEE", "Clips", "Freeze", &huge_body);
+        assert!(was_trunc);
+        assert!(long_url.len() <= 7000);
+    }
+
+    #[test]
+    fn extract_guid_hides_device_prefix() {
+        let id = "{0.0.1.00000000}.{12345678-1234-1234-1234-1234567890ab}";
+        assert_eq!(
+            extract_device_guid_only(id),
+            "{12345678-1234-1234-1234-1234567890ab}"
+        );
+    }
+}

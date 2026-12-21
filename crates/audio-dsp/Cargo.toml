@@ -5,6 +5,13 @@ edition.workspace = true
 license.workspace = true
 description = "Pure-Rust real-time DSP engine (10-band Parametric EQ, RNNoise AI NC, Gate, Compressor, De-esser, Limiter, Spatial HRTF)"
 
+[features]
+default = []
+# Enable true embedded DeepFilterNet3 neural inference via tract (pure Rust, 48 kHz)
+deepfilternet = ["dep:deep-filter-rt", "dep:ndarray"]
+
 [dependencies]
 serde.workspace = true
 nnnoiseless.workspace = true
+deep-filter-rt = { version = "0.1", optional = true }
+ndarray = { version = "0.17", optional = true }

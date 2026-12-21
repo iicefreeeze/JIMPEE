@@ -1,6 +1,7 @@
 pub mod clips;
 pub mod com;
 pub mod devices;
+pub mod diagnostics;
 pub mod driver_setup;
 pub mod engine;
 pub mod file_drag;
@@ -24,6 +25,10 @@ pub use devices::{
     auto_map_virtual_endpoints, classify_virtual_device, default_physical_capture_device,
     default_physical_render_device, list_audio_devices,
 };
+pub use diagnostics::{
+    build_github_issue_url, collect_diagnostics, format_github_issue_markdown, redact_usernames,
+    DiagnosticSnapshot,
+};
 pub use driver_setup::{
     check_driver_status, check_mic_apo_status, install_mic_apo, install_virtual_drivers,
     uninstall_mic_apo, windows_boot_unix_secs,
@@ -33,7 +38,8 @@ pub use hotkeys::{GlobalHotkeyManager, HotkeyAction};
 pub use policy::set_process_audio_endpoint;
 pub use sessions::{list_audio_sessions, sync_session_volumes};
 pub use soundboard::{
-    decode_audio_to_48k_mono, pick_sound_files, SoundboardPlayer, SoundboardRuntimeState,
+    decode_audio_to_48k_mono, normalize_clip_loudness, pick_sound_files, SoundboardPlayer,
+    SoundboardRuntimeState,
 };
 pub use studio::{
     check_studio_tools, compute_waveform_peaks, download_youtube_media, export_clip_for_soundboard,

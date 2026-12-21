@@ -204,6 +204,17 @@ pub fn render_soundboard_view(
                 ui,
                 "When ON, triggering a sound layers it over currently playing clips. When OFF (single-shot), each new sound stops the previous one.",
             );
+
+            ui.add_space(14.0);
+
+            if apple_toggle(ui, &mut cfg.normalize_volume, true).changed() {
+                events.push(SoundboardEvent::SettingsChanged);
+            }
+            ui.label(RichText::new("Auto-Level").size(12.0).color(TEXT_SECONDARY));
+            help_tip(
+                ui,
+                "Automatically normalizes downloaded MP3s and soundboard clips to a consistent -14 dBFS loudness with peak protection so quiet and loud clips match without ear-blasting spikes.",
+            );
         });
 
         if !runtime.last_error.is_empty() {

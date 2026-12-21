@@ -423,6 +423,41 @@ pub fn gear_circle_button(ui: &mut Ui, tooltip: &str) -> Response {
     resp.on_hover_text(tooltip)
 }
 
+/// Subtle circular icon button with a crisp vector bug/ticket icon for reporting issues.
+pub fn bug_circle_button(ui: &mut Ui, tooltip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let bg = if resp.hovered() {
+            Color32::from_rgb(48, 51, 61)
+        } else {
+            Color32::from_rgb(33, 35, 42)
+        };
+        let c = rect.center();
+        p.circle_filled(c, 12.0, bg);
+        p.circle_stroke(c, 12.0, Stroke::new(1.0_f32, BORDER_HAIRLINE));
+        let fg = if resp.hovered() {
+            ACCENT_AMBER
+        } else {
+            TEXT_SECONDARY
+        };
+        let s = Stroke::new(1.25_f32, fg);
+        // Bug body & head
+        let body = Rect::from_center_size(pos2(c.x, c.y + 1.2), vec2(6.4, 7.6));
+        p.rect_stroke(body, CornerRadius::same(3), s, egui::StrokeKind::Inside);
+        p.circle_filled(pos2(c.x, c.y - 3.6), 1.8, fg);
+        // Antennae
+        p.line_segment([pos2(c.x - 1.2, c.y - 4.8), pos2(c.x - 3.0, c.y - 6.4)], s);
+        p.line_segment([pos2(c.x + 1.2, c.y - 4.8), pos2(c.x + 3.0, c.y - 6.4)], s);
+        // Six legs
+        for dy in [-1.2_f32, 1.2, 3.6] {
+            p.line_segment([pos2(c.x - 3.2, c.y + dy), pos2(c.x - 5.6, c.y + dy)], s);
+            p.line_segment([pos2(c.x + 3.2, c.y + dy), pos2(c.x + 5.6, c.y + dy)], s);
+        }
+    }
+    resp.on_hover_text(tooltip)
+}
+
 /// Subtle circular icon button with crisp vector right-chevron (open DSP/EQ).
 pub fn chevron_circle_button(ui: &mut Ui, tooltip: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());

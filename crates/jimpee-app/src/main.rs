@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bug_report_modal;
 mod channel_dsp_view;
 mod clips_view;
 mod eq_widget;
@@ -19,7 +20,8 @@ use audio_core::{
 };
 use audio_windows::{
     check_driver_status, check_for_updates, check_mic_apo_status, check_studio_tools,
-    clips_output_dir, copy_file_to_clipboard, default_physical_capture_device, delete_clip_file,
+    clips_output_dir, collect_diagnostics, copy_file_to_clipboard, default_physical_capture_device,
+    delete_clip_file,
     download_and_apply_update, download_youtube_media, export_clip_for_discord_tier,
     export_clip_for_soundboard, export_clip_mp3, extract_preview_frame_rgb,
     find_process_main_hwnd, install_mic_apo, install_studio_tools, install_virtual_drivers,
@@ -35,6 +37,7 @@ use audio_windows::{
     StudioPreviewPlayer, StudioPreviewState, StudioRecordState, StudioToolsStatus,
     UpdateCheckResult, CURRENT_VERSION, GITHUB_REPO,
 };
+use bug_report_modal::{render_bug_report_modal, BugReportAction, BugReportUiState};
 use channel_dsp_view::{render_channel_dsp_view, ChannelViewEvent};
 use clips_view::{
     render_clips_view, render_discord_drop_popup_viewport, ClipEditorState, ClipsEvent,
@@ -294,9 +297,11 @@ struct JimpeeApp {
     studio_ui: StudioUiState,
     clips_ui: ClipsUiState,
     updater_ui: UpdaterUiState,
+    bug_report_ui: BugReportUiState,
     channel_eq_states: HashMap<ChannelId, EqUiState>,
 
     show_settings: bool,
+    show_bug_report: bool,
     driver_feedback: String,
     window_hidden: Arc<AtomicBool>,
     main_hwnd: Arc<AtomicIsize>,
@@ -648,8 +653,10 @@ impl JimpeeApp {
             studio_ui,
             clips_ui: ClipsUiState::default(),
             updater_ui,
+            bug_report_ui: BugReportUiState::default(),
             channel_eq_states,
             show_settings: false,
+            show_bug_report: false,
             driver_feedback: String::new(),
             window_hidden,
             main_hwnd,
@@ -1635,11 +1642,25 @@ impl eframe::App for JimpeeApp {
                     }
                 });
 
-                // Bottom-anchored Settings gear button
+                // Bottom-anchored Settings & Bug Report buttons
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                     ui.add_space(4.0);
                     if widgets::gear_circle_button(ui, "Settings & Shortcuts").clicked() {
                         self.show_settings = !self.show_settings;
+                    }
+                    ui.add_space(6.0);
+                    if widgets::bug_circle_button(ui, "Report a Bug (GitHub Issue)").clicked() {
+                        self.show_bug_report = !self.show_bug_report;
+                        if self.show_bug_report {
+                            let cfg_snap = self.config.lock().clone();
+                            self.bug_report_ui.cached_diag = Some(collect_diagnostics(
+                                &cfg_snap,
+                                &self.devices,
+                                &self.driver_status,
+                                &self.apo_status,
+                            ));
+                            self.bug_report_ui.feedback.clear();
+                        }
                     }
                 });
             });
@@ -2624,6 +2645,47 @@ impl eframe::App for JimpeeApp {
                     self.clips_ui.drop_popup = None;
                 }
                 _ => {}
+            }
+        }
+
+        // Bug Report Floating Modal
+        let bug_actions = render_bug_report_modal(
+            ctx,
+            &mut self.show_bug_report,
+            &mut self.bug_report_ui,
+        );
+        for act in bug_actions {
+            match act {
+                BugReportAction::RefreshDiagnostics => {
+                    let cfg_snap = self.config.lock().clone();
+                    self.bug_report_ui.cached_diag = Some(collect_diagnostics(
+                        &cfg_snap,
+                        &self.devices,
+                        &self.driver_status,
+                        &self.apo_status,
+                    ));
+                    self.bug_report_ui.feedback = "Diagnostics refreshed.".into();
+                }
+                BugReportAction::OpenGitHubIssue {
+                    url,
+                    full_markdown,
+                    truncated,
+                } => {
+                    open_url_in_browser(&url);
+                    if truncated {
+                        ctx.copy_text(full_markdown);
+                        self.bug_report_ui.feedback =
+                            "Opened GitHub Issue in browser (full report also copied to clipboard — press Ctrl+V if needed).".into();
+                    } else {
+                        self.bug_report_ui.feedback =
+                            "Opened pre-filled GitHub Issue in your browser! Click 'Create' on GitHub to submit.".into();
+                    }
+                }
+                BugReportAction::CopyMarkdown(md) => {
+                    ctx.copy_text(md);
+                    self.bug_report_ui.feedback =
+                        "Full diagnostic report copied to clipboard.".into();
+                }
             }
         }
 

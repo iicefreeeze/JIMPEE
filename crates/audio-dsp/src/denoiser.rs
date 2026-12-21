@@ -8,11 +8,40 @@ pub const RNNOISE_FRAME_SIZE: usize = DenoiseState::FRAME_SIZE;
 /// Scale factor between normalized f32 PCM (-1.0..1.0) and RNNoise's 16-bit float range.
 const RNNOISE_SCALE: f32 = 32768.0;
 
+/// Selectable AI Noise Cancellation engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiNoiseModel {
+    /// Ultra-lightweight pure-Rust RNNoise (<1% CPU, 10 ms frame).
+    #[default]
+    RnNoise,
+    /// Stronger full-band 48 kHz DeepFilterNet3 (or high-aggression ClearCast Pro fallback
+    /// when built without the `deepfilternet` Cargo feature).
+    DeepFilterNet3,
+}
+
+impl AiNoiseModel {
+    pub fn label(&self) -> &'static str {
+        match self {
+            AiNoiseModel::RnNoise => "RNNoise (Fast)",
+            AiNoiseModel::DeepFilterNet3 => "DeepFilterNet3 (Strong)",
+        }
+    }
+}
+
+/// Returns true when this binary was compiled with embedded DeepFilterNet3 (`deep_filter_rt`) weights.
+pub const fn has_native_deepfilternet() -> bool {
+    cfg!(feature = "deepfilternet")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AiNoiseCancelConfig {
     pub enabled: bool,
     /// Suppression strength 0.0 (Min) ..= 1.0 (Max)
     pub strength: f32,
+    /// Active AI denoiser model (defaults to RNNoise for backwards compatibility)
+    #[serde(default)]
+    pub model: AiNoiseModel,
 }
 
 impl Default for AiNoiseCancelConfig {
@@ -20,6 +49,7 @@ impl Default for AiNoiseCancelConfig {
         Self {
             enabled: true,
             strength: 0.80,
+            model: AiNoiseModel::RnNoise,
         }
     }
 }
@@ -249,5 +279,155 @@ impl Denoiser for RnNoiseDenoiser {
         self.confirm_frames = 0;
         self.hold_frames = 0;
         self.gate_env = 0.0;
+    }
+}
+
+/// Optional embedded DeepFilterNet3 engine (`deep_filter_rt` via pure-Rust `tract`),
+/// lazily initialized on first use so RNNoise mode keeps zero extra RAM/startup cost.
+#[cfg(feature = "deepfilternet")]
+struct DeepFilterEngine {
+    df: deep_filter_rt::tract::DfTract,
+    in_arr: ndarray::Array2<f32>,
+    out_arr: ndarray::Array2<f32>,
+    ring_in: [f32; RNNOISE_FRAME_SIZE],
+    ring_out: [f32; RNNOISE_FRAME_SIZE],
+    pos: usize,
+    last_vad: f32,
+}
+
+#[cfg(feature = "deepfilternet")]
+impl DeepFilterEngine {
+    fn new() -> Self {
+        let df = deep_filter_rt::tract::DfTract::default();
+        let ch = df.ch.max(1);
+        let hop = df.hop_size.max(RNNOISE_FRAME_SIZE);
+        Self {
+            in_arr: ndarray::Array2::<f32>::zeros((ch, hop)),
+            out_arr: ndarray::Array2::<f32>::zeros((ch, hop)),
+            df,
+            ring_in: [0.0; RNNOISE_FRAME_SIZE],
+            ring_out: [0.0; RNNOISE_FRAME_SIZE],
+            pos: 0,
+            last_vad: 0.0,
+        }
+    }
+
+    fn run_frame(&mut self, strength: f32) {
+        let hop = self.df.hop_size.min(RNNOISE_FRAME_SIZE);
+        for i in 0..hop {
+            self.in_arr[[0, i]] = self.ring_in[i];
+        }
+        let lsnr_db = self
+            .df
+            .process(self.in_arr.view(), self.out_arr.view_mut())
+            .unwrap_or(-15.0);
+        // Map local SNR (-15 dB .. +15 dB) smoothly to 0..1 speech probability
+        self.last_vad = ((lsnr_db + 12.0) / 22.0).clamp(0.0, 1.0);
+        let wet = strength.clamp(0.0, 1.0);
+        for i in 0..hop {
+            let dry = self.ring_in[i];
+            let clean = self.out_arr[[0, i]];
+            self.ring_out[i] = (dry * (1.0 - wet) + clean * wet).clamp(-1.0, 1.0);
+        }
+    }
+
+    fn process_block(&mut self, samples: &mut [f32], strength: f32) -> f32 {
+        if self.pos == 0 && samples.len() == RNNOISE_FRAME_SIZE && self.df.hop_size == RNNOISE_FRAME_SIZE {
+            self.ring_in.copy_from_slice(samples);
+            self.run_frame(strength);
+            samples.copy_from_slice(&self.ring_out);
+            return self.last_vad;
+        }
+        for sample in samples.iter_mut() {
+            let out_sample = self.ring_out[self.pos];
+            self.ring_in[self.pos] = *sample;
+            *sample = out_sample;
+            self.pos += 1;
+            if self.pos >= RNNOISE_FRAME_SIZE {
+                self.pos = 0;
+                self.run_frame(strength);
+            }
+        }
+        self.last_vad
+    }
+}
+
+/// Adaptive multi-model AI denoiser that switches seamlessly between ultra-fast RNNoise
+/// and stronger DeepFilterNet3 (lazily allocated only when DeepFilterNet3 is selected).
+pub struct AdaptiveAiDenoiser {
+    rnnoise: RnNoiseDenoiser,
+    #[cfg(feature = "deepfilternet")]
+    deep_filter: Option<Box<DeepFilterEngine>>,
+    #[cfg(not(feature = "deepfilternet"))]
+    strong_post_rn: RnNoiseDenoiser,
+}
+
+impl AdaptiveAiDenoiser {
+    pub fn new() -> Self {
+        Self {
+            rnnoise: RnNoiseDenoiser::new(),
+            #[cfg(feature = "deepfilternet")]
+            deep_filter: None,
+            #[cfg(not(feature = "deepfilternet"))]
+            strong_post_rn: RnNoiseDenoiser::new(),
+        }
+    }
+
+    pub fn process_block_with_model(
+        &mut self,
+        samples: &mut [f32],
+        strength: f32,
+        model: AiNoiseModel,
+    ) -> f32 {
+        match model {
+            AiNoiseModel::RnNoise => self.rnnoise.process_block(samples, strength),
+            AiNoiseModel::DeepFilterNet3 => {
+                #[cfg(feature = "deepfilternet")]
+                {
+                    let df = self
+                        .deep_filter
+                        .get_or_insert_with(|| Box::new(DeepFilterEngine::new()));
+                    let vad = df.process_block(samples, strength);
+                    // Light click/silence floor polish at very high strength
+                    if strength > 0.75 {
+                        let _ = self.rnnoise.process_block(samples, (strength - 0.55) * 0.6);
+                    }
+                    vad
+                }
+                #[cfg(not(feature = "deepfilternet"))]
+                {
+                    // High-suppression dual-stage ClearCast Pro fallback when compiled without
+                    // embedded DeepFilterNet3 weights: primary RNNoise + targeted residual cleanup
+                    let vad1 = self.rnnoise.process_block(samples, (strength * 1.08).clamp(0.0, 1.0));
+                    let residual_strength = (0.35 + strength * 0.55).clamp(0.0, 0.90);
+                    let vad2 = self.strong_post_rn.process_block(samples, residual_strength);
+                    vad1.max(vad2)
+                }
+            }
+        }
+    }
+}
+
+impl Default for AdaptiveAiDenoiser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Denoiser for AdaptiveAiDenoiser {
+    fn process_block(&mut self, samples: &mut [f32], strength: f32) -> f32 {
+        self.process_block_with_model(samples, strength, AiNoiseModel::RnNoise)
+    }
+
+    fn reset(&mut self) {
+        self.rnnoise.reset();
+        #[cfg(feature = "deepfilternet")]
+        {
+            self.deep_filter = None;
+        }
+        #[cfg(not(feature = "deepfilternet"))]
+        {
+            self.strong_post_rn.reset();
+        }
     }
 }

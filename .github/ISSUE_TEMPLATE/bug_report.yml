@@ -1,0 +1,41 @@
+name: Bug Report
+description: Report a bug or glitch in JIMPEE
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Tip: You can also click the **Bug icon** at the bottom-left of JIMPEE to auto-fill your system & audio diagnostics!
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - Audio / Mixer
+        - Mic / AI Noise
+        - Soundboard
+        - Clips
+        - Crash / Freeze
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open JIMPEE
+        2. Click ...
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: System & Audio Diagnostics
+      description: Paste your JIMPEE diagnostic report here if not pre-filled.

@@ -150,6 +150,9 @@ pub struct SoundboardConfig {
     pub monitor_enabled: bool,
     /// Allow multiple clips to overlap simultaneously (false = single-shot, stops previous)
     pub overlap_sounds: bool,
+    /// Automatically normalize decoded soundboard clips (MP3/WAV/etc.) to a consistent loudness (-14 dBFS RMS, peak-safe)
+    #[serde(default = "default_true_bool")]
+    pub normalize_volume: bool,
     #[serde(default)]
     pub stop_hotkey: String,
     #[serde(default)]
@@ -163,6 +166,7 @@ impl Default for SoundboardConfig {
             monitor_volume: 0.70,
             monitor_enabled: true,
             overlap_sounds: false,
+            normalize_volume: true,
             stop_hotkey: "Ctrl+Alt+X".to_string(),
             clips: Vec::new(),
         }
