@@ -181,7 +181,7 @@ pub fn build_github_issue_url(
         "https://github.com/{repo}/issues/new?labels=bug&title={enc_title}&body="
     );
 
-    const MAX_URL_LEN: usize = 6800;
+    const MAX_URL_LEN: usize = 2000;
     let enc_body = percent_encode(markdown_body);
     if base.len() + enc_body.len() <= MAX_URL_LEN {
         return (format!("{base}{enc_body}"), false);
@@ -366,7 +366,7 @@ mod tests {
         let (long_url, was_trunc) =
             build_github_issue_url("iicefreeeze/JIMPEE", "Clips", "Freeze", &huge_body);
         assert!(was_trunc);
-        assert!(long_url.len() <= 7000);
+        assert!(long_url.len() <= 2100);
     }
 
     #[test]

@@ -535,11 +535,30 @@ pub fn set_start_with_windows(enabled: bool) -> Result<(), String> {
     }
 }
 
-/// Opens a URL in the user's default Windows browser.
+/// Opens a URL in the user's default Windows browser using native `ShellExecuteW`
+/// (unlike `explorer.exe`, it handles long query URLs cleanly and never opens File Explorer).
 pub fn open_url_in_browser(url: &str) {
     #[cfg(windows)]
     {
-        let _ = Command::new("explorer.exe").arg(url).spawn();
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let ret = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        // ShellExecuteW returns an HINSTANCE > 32 on success
+        if (ret.0 as isize) <= 32 {
+            log::warn!("ShellExecuteW failed to open URL (code {})", ret.0 as isize);
+        }
     }
     #[cfg(not(windows))]
     let _ = url;
