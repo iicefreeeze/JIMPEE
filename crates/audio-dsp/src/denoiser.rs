@@ -24,7 +24,8 @@ impl AiNoiseModel {
     pub fn label(&self) -> &'static str {
         match self {
             AiNoiseModel::RnNoise => "RNNoise (Fast)",
-            AiNoiseModel::DeepFilterNet3 => "DeepFilterNet3 (Strong)",
+            AiNoiseModel::DeepFilterNet3 if has_native_deepfilternet() => "DeepFilterNet3 (Strong)",
+            AiNoiseModel::DeepFilterNet3 => "RNNoise Boosted (Strong)",
         }
     }
 }

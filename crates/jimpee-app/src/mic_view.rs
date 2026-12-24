@@ -225,7 +225,7 @@ pub fn render_mic_view(
                                     event = Some(MicViewEvent::Changed);
                                 }
                                 ui.add_space(10.0);
-                                // Engine selector: RNNoise (Fast) vs DeepFilterNet3 (Strong)
+                                // Engine selector: RNNoise (Fast) vs the stronger engine
                                 egui::Frame::new()
                                     .fill(BG_WELL)
                                     .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
@@ -233,21 +233,19 @@ pub fn render_mic_view(
                                     .inner_margin(egui::Margin::same(2))
                                     .show(ui, |ui| {
                                         ui.spacing_mut().item_spacing.x = 2.0;
-                                        for (model, label, tip) in [
+                                        for (model, tip) in [
                                             (
                                                 AiNoiseModel::DeepFilterNet3,
-                                                "DeepFilterNet3 (Strong)",
                                                 "Stronger suppression for heavy mechanical keyboards, loud mouse clicks & room/phone speaker bleed (slightly higher CPU).",
                                             ),
                                             (
                                                 AiNoiseModel::RnNoise,
-                                                "RNNoise (Fast)",
                                                 "Ultra-lightweight pure-Rust neural denoiser (<1% CPU, 10 ms frame). Best for everyday low-latency gaming.",
                                             ),
                                         ] {
                                             let active = dsp.ai_noise_cancel.model == model;
                                             let btn = egui::Button::new(
-                                                RichText::new(label).size(10.8).color(if active {
+                                                RichText::new(model.label()).size(10.8).color(if active {
                                                     Color32::WHITE
                                                 } else {
                                                     TEXT_SECONDARY

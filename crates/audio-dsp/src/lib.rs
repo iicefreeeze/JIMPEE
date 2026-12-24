@@ -27,6 +27,17 @@ mod tests {
     use std::f32::consts::PI;
 
     #[test]
+    fn strong_denoiser_is_named_after_the_engine_really_built_in() {
+        let expected = if has_native_deepfilternet() {
+            "DeepFilterNet3 (Strong)"
+        } else {
+            "RNNoise Boosted (Strong)"
+        };
+        assert_eq!(AiNoiseModel::DeepFilterNet3.label(), expected);
+        assert_eq!(AiNoiseModel::RnNoise.label(), "RNNoise (Fast)");
+    }
+
+    #[test]
     fn eq_boost_matches_theoretical_gain() {
         let mut cfg = ParametricEqConfig::default();
         cfg.bands[5].freq_hz = 1000.0;
