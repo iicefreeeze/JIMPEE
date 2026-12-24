@@ -14,6 +14,7 @@ pub enum FilterType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BiquadParams {
     pub enabled: bool,
     pub filter_type: FilterType,

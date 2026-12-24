@@ -35,6 +35,7 @@ pub const fn has_native_deepfilternet() -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AiNoiseCancelConfig {
     pub enabled: bool,
     /// Suppression strength 0.0 (Min) ..= 1.0 (Max)

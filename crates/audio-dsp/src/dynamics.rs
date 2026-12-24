@@ -22,6 +22,7 @@ fn time_ms_to_coeff(ms: f32, sample_rate: f32) -> f32 {
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NoiseGateConfig {
     pub enabled: bool,
     pub threshold_db: f32,
@@ -165,6 +166,7 @@ impl NoiseGate {
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CompressorConfig {
     pub enabled: bool,
     pub threshold_db: f32,
@@ -268,6 +270,7 @@ impl Compressor {
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LimiterConfig {
     pub enabled: bool,
     pub ceiling_db: f32,
@@ -346,6 +349,7 @@ impl Limiter {
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DeEsserConfig {
     pub enabled: bool,
     /// 0.0 ..= 1.0 suppression amount
@@ -440,6 +444,7 @@ impl DeEsser {
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SmartVolumeConfig {
     pub enabled: bool,
     /// 0.0 ..= 1.0 intensity (0 = transparent, 1 = heavy loudness leveling)

@@ -43,6 +43,7 @@ impl ChannelId {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ChannelMixState {
     /// Personal / primary volume (0.0 ..= 1.0)
     pub volume: f32,
@@ -76,6 +77,7 @@ impl Default for ChannelMixState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StreamerModeConfig {
     pub enabled: bool,
     pub personal_device_id: Option<String>,
@@ -93,6 +95,7 @@ impl Default for StreamerModeConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HotkeyConfig {
     pub enabled: bool,
     pub chatmix_game: String,
@@ -115,7 +118,8 @@ impl Default for HotkeyConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EqPreset {
     pub id: String,
     pub name: String,
@@ -125,23 +129,31 @@ pub struct EqPreset {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SoundClip {
     pub id: String,
     pub name: String,
     pub path: String,
-    #[serde(default = "default_clip_volume")]
     pub volume: f32,
-    #[serde(default)]
     pub hotkey: String,
-    #[serde(default)]
     pub color_index: u8,
 }
 
-fn default_clip_volume() -> f32 {
-    1.0
+impl Default for SoundClip {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            path: String::new(),
+            volume: 1.0,
+            hotkey: String::new(),
+            color_index: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SoundboardConfig {
     /// Gain sent directly into the mic APO (POST-AI-NC / POST-GATE): 0.0 ..= 1.5
     pub mic_volume: f32,
@@ -151,11 +163,8 @@ pub struct SoundboardConfig {
     /// Allow multiple clips to overlap simultaneously (false = single-shot, stops previous)
     pub overlap_sounds: bool,
     /// Automatically normalize decoded soundboard clips (MP3/WAV/etc.) to a consistent loudness (-14 dBFS RMS, peak-safe)
-    #[serde(default = "default_true_bool")]
     pub normalize_volume: bool,
-    #[serde(default)]
     pub stop_hotkey: String,
-    #[serde(default)]
     pub clips: Vec<SoundClip>,
 }
 
@@ -222,6 +231,7 @@ impl Default for ClipsConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct JimpeeConfig {
     pub channels: HashMap<ChannelId, ChannelMixState>,
     pub channel_dsp: HashMap<ChannelId, ChannelDspConfig>,
@@ -233,22 +243,14 @@ pub struct JimpeeConfig {
     pub app_routes: HashMap<String, ChannelId>,
     pub custom_presets: Vec<EqPreset>,
     pub hotkeys: HotkeyConfig,
-    #[serde(default)]
     pub soundboard: SoundboardConfig,
-    #[serde(default)]
     pub clips: ClipsConfig,
     pub minimize_to_tray: bool,
     /// Automatically re-attach the Direct Mic APO to the current microphone at every Windows boot
     /// (only when the APO was previously installed). Shows one UAC prompt.
-    #[serde(default = "default_true_bool")]
     pub auto_reattach_mic_apo: bool,
     /// Unix timestamp (secs) of the Windows boot during which the last auto re-attach ran.
-    #[serde(default)]
     pub apo_last_auto_boot: u64,
-}
-
-fn default_true_bool() -> bool {
-    true
 }
 
 impl Default for JimpeeConfig {
@@ -281,6 +283,19 @@ impl Default for JimpeeConfig {
             minimize_to_tray: true,
             auto_reattach_mic_apo: true,
             apo_last_auto_boot: 0,
+        }
+    }
+}
+
+impl JimpeeConfig {
+    /// Adds back any channel absent from a loaded settings file.
+    pub fn restore_missing_channels(&mut self) {
+        let defaults = Self::default();
+        for (ch, state) in defaults.channels {
+            self.channels.entry(ch).or_insert(state);
+        }
+        for (ch, dsp) in defaults.channel_dsp {
+            self.channel_dsp.entry(ch).or_insert(dsp);
         }
     }
 }

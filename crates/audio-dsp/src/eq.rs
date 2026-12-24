@@ -8,6 +8,7 @@ pub const DEFAULT_BAND_FREQS: [f32; EQ_BAND_COUNT] = [
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ParametricEqConfig {
     pub enabled: bool,
     pub bands: [BiquadParams; EQ_BAND_COUNT],

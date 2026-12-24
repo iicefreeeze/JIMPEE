@@ -4,7 +4,10 @@ pub mod model;
 pub mod presets;
 
 pub use chatmix::{compute_chatmix_gains, effective_channel_gain};
-pub use config::{config_dir, config_file_path, load_config, presets_dir, save_config, save_preset_file};
+pub use config::{
+    config_dir, config_file_path, load_config, load_config_from, load_config_report, presets_dir,
+    save_config, save_config_to, save_preset_file, LoadedConfig,
+};
 pub use model::{
     AudioDeviceInfo, AudioSessionInfo, ChannelId, ChannelMixState, ClipsConfig, DeviceFlow,
     DriverStatus, EqPreset, HotkeyConfig, JimpeeConfig, MeterSnapshot, MicApoStatus, SoundClip,

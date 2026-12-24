@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ChannelDspConfig {
     pub eq: ParametricEqConfig,
     #[serde(default = "default_playback_ai_nc")]
@@ -145,6 +146,7 @@ impl ChannelDspChain {
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MicDspConfig {
     pub high_pass_enabled: bool,
     pub ai_noise_cancel: AiNoiseCancelConfig,

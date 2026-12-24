@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BassBoostConfig {
     pub enabled: bool,
     /// 0.0 ..= 12.0 dB
@@ -67,6 +68,7 @@ impl BassBoost {
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VoiceClarityConfig {
     pub enabled: bool,
     /// 0.0 ..= 1.0
@@ -142,6 +144,7 @@ impl VoiceClarity {
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NoiseReductionConfig {
     pub background_enabled: bool,
     /// 0.0 ..= 1.0
@@ -230,6 +233,7 @@ impl Default for NoiseReduction {
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SpatialAudioConfig {
     pub enabled: bool,
     /// 0.0 ..= 1.0 immersion / virtual room & surround width
