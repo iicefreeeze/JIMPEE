@@ -20,49 +20,49 @@
 
 ### Task 1: Compilation portable
 **Files:** `.cargo/config.toml`, `scripts/build_release.ps1`
-- [ ] Retirer `target-dir`. Le script place la compilation dans `%LOCALAPPDATA%\jimpee-target` seulement si le
+- [x] Retirer `target-dir`. Le script place la compilation dans `%LOCALAPPDATA%\jimpee-target` seulement si le
       chemin du projet contient un espace et que `CARGO_TARGET_DIR` est vide, puis lit les binaires à cet endroit.
-- [ ] `cargo test` marche sous Linux sans variable. Commit.
+- [x] `cargo test` marche sous Linux sans variable. Commit.
 
 ### Task 2: Réglages
 **Files:** `crates/audio-core/src/{config,model,lib}.rs`, structures de réglages de `crates/audio-dsp/src`
 **Produces:** `load_config_from(&Path) -> LoadedConfig`, `load_config_report() -> LoadedConfig`,
 `save_config_to(&Path, &JimpeeConfig)`, `struct LoadedConfig { config, first_run: bool, set_aside: Option<PathBuf> }`
-- [ ] Tests : `every_missing_field_falls_back_without_losing_the_rest` (retire chaque clé une à une),
+- [x] Tests : `every_missing_field_falls_back_without_losing_the_rest` (retire chaque clé une à une),
       `missing_channel_is_restored`, `unreadable_file_is_set_aside`, `concurrent_saves_stay_readable`, `first_run_is_reported`.
-- [ ] `#[serde(default)]` sur chaque structure ; écriture protégée par verrou, `sync_all` puis renommage. Commit.
+- [x] `#[serde(default)]` sur chaque structure ; écriture protégée par verrou, `sync_all` puis renommage. Commit.
 
 ### Task 3: Rythme et lecteur élastique
 **Files:** créer `crates/audio-windows/src/pacing.rs`
 **Produces:** `BlockPacer::{new(Duration, Instant), wait_time(Instant) -> Option<Duration>}` ;
 `ElasticReader::{new(Consumer<f32>, channels), read(&mut [f32], downstream_frames: usize) -> ReadOutcome, discard_all()}` ;
 `enum ReadOutcome { Block, NotReady }`
-- [ ] Tests : 100 blocs/s malgré des réveils en retard ; reprise après veille ; flux identique sans dérive ;
+- [x] Tests : 100 blocs/s malgré des réveils en retard ; reprise après veille ; flux identique sans dérive ;
       dérive de ±500 ppm pendant 10 min simulées sans trou ni saut ; son court entièrement rendu.
-- [ ] Implémenter. Commit.
+- [x] Implémenter. Commit.
 
 ### Task 4: Moteur
 **Files:** `crates/audio-windows/src/engine.rs`
-- [ ] Mixage sur `BlockPacer`, entrées et sorties sur `ElasticReader`, 500 ms de silence envoyé après le dernier son. Commit.
+- [x] Mixage sur `BlockPacer`, entrées et sorties sur `ElasticReader`, 500 ms de silence envoyé après le dernier son. Commit.
 
 ### Task 5: Appareils
 **Files:** `crates/audio-windows/src/{devices,engine,soundboard,studio,clips}.rs`, `crates/jimpee-app/src/main.rs`
 **Produces:** `resolve_endpoints(&JimpeeConfig, &[AudioDeviceInfo]) -> EndpointPlan` (`PartialEq`),
 `AudioEngine::endpoint_plan()`, `PlanWatcher::observe(current, seen) -> bool`, `ClipRecorder::reopen_audio()`
-- [ ] Tests : appareil choisi présent, absent, revenu ; Stream Mix absent reste muet ; boucle évitée ; un relevé isolé ne relance rien.
-- [ ] Chaque flux WASAPI signale sa perte et réessaie seul chaque seconde ; l'app relance le moteur quand le plan change. Commit.
+- [x] Tests : appareil choisi présent, absent, revenu ; Stream Mix absent reste muet ; boucle évitée ; un relevé isolé ne relance rien.
+- [x] Chaque flux WASAPI signale sa perte et réessaie seul chaque seconde ; l'app relance le moteur quand le plan change. Commit.
 
 ### Task 6: Démarrage avec Windows
 **Files:** `crates/audio-core/src/model.rs`, `crates/jimpee-app/src/main.rs`
 **Produces:** `JimpeeConfig::start_with_windows: Option<bool>`, `resolve_autostart(pref, first_run, currently_on) -> bool`
-- [ ] Test de la table de décision. Commit.
+- [x] Test de la table de décision. Commit.
 
 ### Task 7: Nom de l'antibruit
-- [ ] Test de `AiNoiseModel::label()`, utilisé par l'onglet Mic. Commit.
+- [x] Test de `AiNoiseModel::label()`, utilisé par l'onglet Mic. Commit.
 
 ### Task 8: Mises à jour
 **Produces:** `verify_checksum(checksums: Option<&str>, asset: &str, actual: &str) -> Result<(), String>`
-- [ ] Tests : absente, illisible, autre fichier, différente, correcte. Commit.
+- [x] Tests : absente, illisible, autre fichier, différente, correcte. Commit.
 
 ### Task 9: Vérification
-- [ ] Nouveaux tests dans la CI ; tests Linux, compilation Windows, tests Windows sous Wine ; relecture du diff ; push.
+- [x] Nouveaux tests dans la CI ; tests Linux, compilation Windows, tests Windows sous Wine ; relecture du diff ; push.
