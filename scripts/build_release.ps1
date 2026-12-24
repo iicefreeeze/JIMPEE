@@ -7,6 +7,12 @@ $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $root
 
+# GNU windres splits paths on spaces: build outside the project when its path contains one.
+if (-not $env:CARGO_TARGET_DIR -and $root.Contains(' ')) {
+    $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA 'jimpee-target'
+}
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
+
 $cargoTomlPath = Join-Path $root 'Cargo.toml'
 $cargoToml = Get-Content $cargoTomlPath -Raw
 
@@ -37,10 +43,7 @@ Write-Host "[2/5] Building optimized release binaries (jimpee.exe + jimpee_apo.d
 cargo build --release -p jimpee -p jimpee-apo
 if ($LASTEXITCODE -ne 0) { throw "Release build failed!" }
 
-$targetRelease = 'C:\Users\iicefreeeze\AppData\Local\jimpee-target\release'
-if (-not (Test-Path (Join-Path $targetRelease 'jimpee.exe'))) {
-    $targetRelease = Join-Path $root 'target\release'
-}
+$targetRelease = Join-Path $targetDir 'release'
 
 $exeSrc = Join-Path $targetRelease 'jimpee.exe'
 $dllSrc = Join-Path $targetRelease 'jimpee_apo.dll'

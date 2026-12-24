@@ -1,6 +1,2 @@
-[build]
-# Spaceless target directory avoids GNU windres path-splitting when workspace path has spaces
-target-dir = "C:/Users/iicefreeeze/AppData/Local/jimpee-target"
-
 [target.x86_64-pc-windows-gnu]
 rustflags = ["-C", "link-self-contained=yes"]
