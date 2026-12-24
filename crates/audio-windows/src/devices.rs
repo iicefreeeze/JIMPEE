@@ -1,13 +1,14 @@
-use audio_core::{AudioDeviceInfo, ChannelId, DeviceFlow};
+use audio_core::{AudioDeviceInfo, ChannelId, DeviceFlow, JimpeeConfig};
 use std::collections::HashMap;
 
 #[cfg(windows)]
 use crate::com::ComGuard;
 #[cfg(windows)]
 use windows::{
+    core::PCWSTR,
     Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
     Win32::Media::Audio::{
-        eCapture, eConsole, eRender, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+        eCapture, eConsole, eRender, EDataFlow, IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
         DEVICE_STATE_ACTIVE,
     },
     Win32::System::Com::{CoCreateInstance, CLSCTX_ALL, STGM_READ},
@@ -194,4 +195,179 @@ pub fn default_physical_capture_device(devices: &[AudioDeviceInfo]) -> Option<Au
                 .find(|d| d.flow == DeviceFlow::Capture && !d.is_virtual)
         })
         .cloned()
+}
+
+/// Devices the engine should be using for a given configuration and set of connected devices.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EndpointPlan {
+    /// Virtual playback endpoints captured per channel (and the processed mic output).
+    pub virtual_endpoints: HashMap<ChannelId, String>,
+    pub personal_out: Option<String>,
+    pub stream_out: Option<String>,
+    pub mic_in: Option<String>,
+}
+
+/// Picks the devices to use: the chosen ones when connected, otherwise the default physical ones.
+/// The stream output has no fallback, so the stream mix never lands on another device.
+pub fn resolve_endpoints(cfg: &JimpeeConfig, devices: &[AudioDeviceInfo]) -> EndpointPlan {
+    let connected = |id: &Option<String>, flow: DeviceFlow| {
+        id.clone()
+            .filter(|id| devices.iter().any(|d| d.flow == flow && d.id == *id))
+    };
+    let chosen = |ch: ChannelId, flow: DeviceFlow| {
+        cfg.channels
+            .get(&ch)
+            .and_then(|c| connected(&c.device_id, flow))
+    };
+    EndpointPlan {
+        virtual_endpoints: auto_map_virtual_endpoints(devices)
+            .into_iter()
+            .map(|(ch, dev)| (ch, dev.id))
+            .collect(),
+        personal_out: chosen(ChannelId::Master, DeviceFlow::Render)
+            .or_else(|| default_physical_render_device(devices).map(|d| d.id)),
+        stream_out: connected(&cfg.streamer_mode.stream_device_id, DeviceFlow::Render),
+        mic_in: chosen(ChannelId::Mic, DeviceFlow::Capture)
+            .or_else(|| default_physical_capture_device(devices).map(|d| d.id)),
+    }
+}
+
+/// Decides when a device change is settled enough to restart the engine.
+#[derive(Default)]
+pub struct PlanWatcher {
+    candidate: Option<EndpointPlan>,
+}
+
+impl PlanWatcher {
+    /// Returns true once the same new plan has been seen twice in a row
+    /// (devices appear and vanish briefly while Windows sets them up).
+    pub fn observe(&mut self, current: &EndpointPlan, seen: EndpointPlan) -> bool {
+        if seen == *current {
+            self.candidate = None;
+            return false;
+        }
+        if self.candidate.as_ref() == Some(&seen) {
+            self.candidate = None;
+            return true;
+        }
+        self.candidate = Some(seen);
+        false
+    }
+}
+
+/// Opens `device_id`, or the Windows default device when it is not set or not connected.
+#[cfg(windows)]
+pub(crate) unsafe fn activate_or_default(
+    device_id: Option<&str>,
+    flow: EDataFlow,
+) -> Option<IAudioClient> {
+    let enumerator: IMMDeviceEnumerator =
+        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+    let chosen = device_id.and_then(|id| {
+        let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+        // Windows still returns unplugged devices here; only activation tells them apart.
+        let device = enumerator.GetDevice(PCWSTR(wide.as_ptr())).ok()?;
+        device.Activate::<IAudioClient>(CLSCTX_ALL, None).ok()
+    });
+    chosen.or_else(|| {
+        enumerator
+            .GetDefaultAudioEndpoint(flow, eConsole)
+            .and_then(|d| d.Activate::<IAudioClient>(CLSCTX_ALL, None))
+            .ok()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(id: &str, name: &str, flow: DeviceFlow, is_default: bool) -> AudioDeviceInfo {
+        let (is_virtual, suggested_channel) = classify_virtual_device(name, flow);
+        AudioDeviceInfo {
+            id: id.into(),
+            name: name.into(),
+            flow,
+            is_default,
+            is_virtual,
+            suggested_channel,
+        }
+    }
+
+    fn connected() -> Vec<AudioDeviceInfo> {
+        vec![
+            device("speakers", "Speakers (Realtek)", DeviceFlow::Render, true),
+            device("headset", "Headset (USB)", DeviceFlow::Render, false),
+            device("game", "Sonar - Gaming", DeviceFlow::Render, false),
+            device("stream", "Capture Card", DeviceFlow::Render, false),
+            device("webcam", "Webcam Mic", DeviceFlow::Capture, true),
+            device("headset-mic", "Headset Mic (USB)", DeviceFlow::Capture, false),
+        ]
+    }
+
+    fn config() -> JimpeeConfig {
+        let mut cfg = JimpeeConfig::default();
+        cfg.channels.get_mut(&ChannelId::Master).unwrap().device_id = Some("headset".into());
+        cfg.channels.get_mut(&ChannelId::Mic).unwrap().device_id = Some("headset-mic".into());
+        cfg.streamer_mode.stream_device_id = Some("stream".into());
+        cfg
+    }
+
+    fn without(ids: &[&str]) -> Vec<AudioDeviceInfo> {
+        let mut devices = connected();
+        devices.retain(|d| !ids.contains(&d.id.as_str()));
+        devices
+    }
+
+    #[test]
+    fn unplugged_headset_falls_back_then_comes_back() {
+        let cfg = config();
+        let normal = resolve_endpoints(&cfg, &connected());
+        assert_eq!(normal.personal_out.as_deref(), Some("headset"));
+        assert_eq!(normal.mic_in.as_deref(), Some("headset-mic"));
+        assert_eq!(normal.virtual_endpoints[&ChannelId::Game], "game");
+
+        let unplugged = resolve_endpoints(&cfg, &without(&["headset", "headset-mic"]));
+        assert_eq!(unplugged.personal_out.as_deref(), Some("speakers"));
+        assert_eq!(unplugged.mic_in.as_deref(), Some("webcam"));
+
+        assert_eq!(resolve_endpoints(&cfg, &connected()), normal);
+    }
+
+    #[test]
+    fn stream_mix_is_never_sent_to_another_device() {
+        let plan = resolve_endpoints(&config(), &without(&["stream"]));
+        assert_eq!(plan.stream_out, None);
+    }
+
+    #[test]
+    fn default_output_is_followed_but_never_a_virtual_one() {
+        let cfg = JimpeeConfig::default();
+        let mut devices = connected();
+        devices[0].is_default = false;
+        devices[1].is_default = true;
+        assert_eq!(resolve_endpoints(&cfg, &devices).personal_out.as_deref(), Some("headset"));
+        devices[1].is_default = false;
+        devices[2].is_default = true;
+        assert_eq!(resolve_endpoints(&cfg, &devices).personal_out.as_deref(), Some("speakers"));
+    }
+
+    #[test]
+    fn no_device_at_all_is_not_an_error() {
+        assert_eq!(resolve_endpoints(&config(), &[]), EndpointPlan::default());
+    }
+
+    #[test]
+    fn engine_restarts_once_and_only_for_a_settled_change() {
+        let cfg = config();
+        let current = resolve_endpoints(&cfg, &connected());
+        let unplugged = resolve_endpoints(&cfg, &without(&["headset"]));
+        let mut watcher = PlanWatcher::default();
+
+        assert!(!watcher.observe(&current, current.clone()));
+        assert!(!watcher.observe(&current, unplugged.clone()));
+        assert!(!watcher.observe(&current, current.clone()), "a brief dropout is ignored");
+        assert!(!watcher.observe(&current, unplugged.clone()));
+        assert!(watcher.observe(&current, unplugged.clone()));
+        assert!(!watcher.observe(&unplugged, unplugged.clone()));
+    }
 }

@@ -307,7 +307,7 @@ pub enum DeviceFlow {
     Capture,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioDeviceInfo {
     pub id: String,
     pub name: String,

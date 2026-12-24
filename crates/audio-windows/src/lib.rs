@@ -6,6 +6,7 @@ pub mod driver_setup;
 pub mod engine;
 pub mod file_drag;
 pub mod hotkeys;
+pub mod pacing;
 pub mod policy;
 pub mod sessions;
 pub mod soundboard;
@@ -23,7 +24,8 @@ pub use clips::{
 pub use file_drag::{copy_file_to_clipboard, start_native_file_drag};
 pub use devices::{
     auto_map_virtual_endpoints, classify_virtual_device, default_physical_capture_device,
-    default_physical_render_device, list_audio_devices,
+    default_physical_render_device, list_audio_devices, resolve_endpoints, EndpointPlan,
+    PlanWatcher,
 };
 pub use diagnostics::{
     build_github_issue_url, collect_diagnostics, format_github_issue_markdown, redact_usernames,
