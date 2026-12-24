@@ -246,6 +246,8 @@ pub struct JimpeeConfig {
     pub soundboard: SoundboardConfig,
     pub clips: ClipsConfig,
     pub minimize_to_tray: bool,
+    /// Choice made with the "Start with Windows" switch. None = never decided on this PC.
+    pub start_with_windows: Option<bool>,
     /// Automatically re-attach the Direct Mic APO to the current microphone at every Windows boot
     /// (only when the APO was previously installed). Shows one UAC prompt.
     pub auto_reattach_mic_apo: bool,
@@ -281,6 +283,7 @@ impl Default for JimpeeConfig {
             soundboard: SoundboardConfig::default(),
             clips: ClipsConfig::default(),
             minimize_to_tray: true,
+            start_with_windows: None,
             auto_reattach_mic_apo: true,
             apo_last_auto_boot: 0,
         }

@@ -53,7 +53,7 @@ pub use studio::{
 pub use updater::{
     check_for_updates, download_and_apply_update, is_newer_version, is_start_with_windows_enabled,
     open_url_in_browser, parse_github_release_json, parse_sha256_for_asset,
-    set_start_with_windows, UpdateCheckResult, UpdateInfo, CURRENT_VERSION, GITHUB_REPO,
+    set_start_with_windows, verify_checksum, UpdateCheckResult, UpdateInfo, CURRENT_VERSION, GITHUB_REPO,
 };
 pub use window_ops::{
     find_process_main_hwnd, is_window_visible, post_close_window, restore_and_focus_window,

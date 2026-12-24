@@ -63,7 +63,7 @@ jobs:
         run: |
           cargo test -p audio-dsp -p audio-core -p audio-ipc
           cargo test -p audio-windows diagnostics::tests
-          cargo test -p audio-windows soundboard::tests
+          cargo test -p audio-windows -- soundboard::tests pacing::tests devices::tests engine::tests updater::tests
 
       - name: Build release ZIP, NSIS Setup .exe & SHA-256 checksums
         shell: pwsh

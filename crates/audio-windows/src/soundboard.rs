@@ -398,28 +398,14 @@ struct LocalMonitorOut {
 #[cfg(windows)]
 impl LocalMonitorOut {
     fn open(device_id: Option<&str>) -> Option<Self> {
-        use windows::core::PCWSTR;
         use windows::Win32::Media::Audio::{
-            eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
-            MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
+            eRender, IAudioRenderClient, AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            WAVEFORMATEX,
         };
-        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
         unsafe {
-            let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-            let device = if let Some(id) = device_id {
-                let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
-                enumerator
-                    .GetDevice(PCWSTR(wide.as_ptr()))
-                    .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eConsole))
-                    .ok()?
-            } else {
-                enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?
-            };
-
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
+            let client = crate::devices::activate_or_default(device_id, eRender)?;
             let channels = 2u16;
             let bits = 32u16;
             let block_align = channels * (bits / 8);
@@ -456,23 +442,23 @@ impl LocalMonitorOut {
         }
     }
 
-    fn write_mono_to_stereo(&self, mono: &[f32], gain: f32) {
+    /// Fails when the device was unplugged or reset and must be opened again.
+    fn write_mono_to_stereo(&self, mono: &[f32], gain: f32) -> windows::core::Result<()> {
         unsafe {
-            let padding = self.client.GetCurrentPadding().unwrap_or(0);
+            let padding = self.client.GetCurrentPadding()?;
             let avail = self.buf_frames.saturating_sub(padding) as usize;
             let n = mono.len().min(avail);
             if n == 0 {
-                return;
+                return Ok(());
             }
-            if let Ok(dst_ptr) = self.render.GetBuffer(n as u32) {
-                let dst = std::slice::from_raw_parts_mut(dst_ptr as *mut f32, n * 2);
-                for (i, &s) in mono[..n].iter().enumerate() {
-                    let v = (s * gain).clamp(-1.0, 1.0);
-                    dst[i * 2] = v;
-                    dst[i * 2 + 1] = v;
-                }
-                let _ = self.render.ReleaseBuffer(n as u32, 0);
+            let dst_ptr = self.render.GetBuffer(n as u32)?;
+            let dst = std::slice::from_raw_parts_mut(dst_ptr as *mut f32, n * 2);
+            for (i, &s) in mono[..n].iter().enumerate() {
+                let v = (s * gain).clamp(-1.0, 1.0);
+                dst[i * 2] = v;
+                dst[i * 2 + 1] = v;
             }
+            self.render.ReleaseBuffer(n as u32, 0)
         }
     }
 }
@@ -591,7 +577,9 @@ fn run_soundboard_loop(
                     monitor_out = LocalMonitorOut::open(mon_dev_id.as_deref());
                 }
                 if let Some(m) = &monitor_out {
-                    m.write_mono_to_stereo(&raw_mix, mon_gain);
+                    if m.write_mono_to_stereo(&raw_mix, mon_gain).is_err() {
+                        monitor_out = None;
+                    }
                 }
             } else {
                 monitor_out = None;

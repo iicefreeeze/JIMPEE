@@ -14,7 +14,7 @@ mod tray;
 mod widgets;
 
 use audio_core::{
-    built_in_presets, load_config, save_config, save_preset_file, AudioDeviceInfo,
+    built_in_presets, load_config_report, resolve_autostart, save_config, save_preset_file, AudioDeviceInfo,
     AudioSessionInfo, ChannelId, DriverStatus, EqPreset, JimpeeConfig, MeterSnapshot, MicApoStatus,
     SoundClip,
 };
@@ -28,11 +28,11 @@ use audio_windows::{
     is_start_with_windows_enabled, list_audio_devices, list_audio_sessions, list_saved_clips,
     load_clip_for_editor, load_local_media, open_clip_in_player, open_url_in_browser,
     pick_cookies_txt_file, pick_sound_files, pick_studio_media_file, post_close_window,
-    restore_and_focus_window, reveal_clip_in_explorer, saved_cookies_txt_path,
+    resolve_endpoints, restore_and_focus_window, reveal_clip_in_explorer, saved_cookies_txt_path,
     set_process_audio_endpoint, set_start_with_windows, start_native_file_drag,
     sync_session_volumes, uninstall_mic_apo, windows_boot_unix_secs, AudioEngine, ClipEditorMedia, ClipRecorder,
     ClipVideoPlayer, ClipsRuntimeState, DiscordTier, GlobalHotkeyManager, HotkeyAction,
-    LoadedStudioMedia, RgbFrame, SavedClipInfo, SingleInstanceGuard, SingleInstanceStatus,
+    LoadedStudioMedia, PlanWatcher, RgbFrame, SavedClipInfo, SingleInstanceGuard, SingleInstanceStatus,
     SoundboardPlayer, SoundboardRuntimeState, StudioEditParams, StudioLoopbackRecorder,
     StudioPreviewPlayer, StudioPreviewState, StudioRecordState, StudioToolsStatus,
     UpdateCheckResult, CURRENT_VERSION, GITHUB_REPO,
@@ -229,6 +229,58 @@ fn spawn_auto_reattach_apo(
         });
 }
 
+/// Follows devices being plugged, unplugged or made default, and restarts the engine on the right
+/// ones. Never changes the configuration, so the chosen device is used again once it is back.
+#[allow(clippy::too_many_arguments)]
+fn spawn_device_watch(
+    cfg_arc: Arc<Mutex<JimpeeConfig>>,
+    eng_arc: Arc<Mutex<AudioEngine>>,
+    clip_recorder: Arc<ClipRecorder>,
+    mut known: Vec<AudioDeviceInfo>,
+    changed: Arc<Mutex<Option<Vec<AudioDeviceInfo>>>>,
+    busy: Arc<AtomicBool>,
+    vol_sync: Arc<AtomicBool>,
+    req_sess: Arc<AtomicBool>,
+    quitting: Arc<AtomicBool>,
+    ctx: egui::Context,
+) {
+    let _ = std::thread::Builder::new()
+        .name("jimpee-device-watch".into())
+        .spawn(move || {
+            let mut watcher = PlanWatcher::default();
+            while !quitting.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1500));
+                // Driver and APO setup restart Windows audio and then the engine themselves.
+                if busy.load(Ordering::Acquire) {
+                    continue;
+                }
+                let devices = list_audio_devices();
+                if devices != known {
+                    known = devices.clone();
+                    *changed.lock() = Some(devices.clone());
+                    ctx.request_repaint();
+                }
+                let cfg = cfg_arc.lock().clone();
+                let Some(mut eng) = eng_arc.try_lock() else {
+                    continue;
+                };
+                if !watcher.observe(eng.endpoint_plan(), resolve_endpoints(&cfg, &devices)) {
+                    continue;
+                }
+                log::info!("[devices] audio devices changed, restarting the engine");
+                eng.start();
+                // Volume changes made during the restart could not reach the engine.
+                let cfg = cfg_arc.lock().clone();
+                eng.update_config(cfg);
+                drop(eng);
+                clip_recorder.reopen_audio();
+                vol_sync.store(true, Ordering::Release);
+                req_sess.store(true, Ordering::Release);
+                ctx.request_repaint();
+            }
+        });
+}
+
 struct CaptureSequence {
     out_dir: std::path::PathBuf,
     step: usize,
@@ -278,6 +330,7 @@ struct JimpeeApp {
     vol_sync_pending: Arc<AtomicBool>,
     bg_busy: Arc<AtomicBool>,
     bg_result: Arc<Mutex<Option<BgTaskResult>>>,
+    changed_devices: Arc<Mutex<Option<Vec<AudioDeviceInfo>>>>,
     picked_sound_paths: Arc<Mutex<Vec<String>>>,
     studio_bg_queue: Arc<Mutex<Vec<StudioBgMsg>>>,
     clips_bg_queue: Arc<Mutex<Vec<ClipsBgMsg>>>,
@@ -323,7 +376,28 @@ impl JimpeeApp {
         apply_jimpee_theme(&cc.egui_ctx);
 
         log::info!("[startup] 2. loading config");
-        let initial_config = load_config();
+        let loaded = load_config_report();
+        let mut initial_config = loaded.config;
+        if !preview_mode {
+            let enabled = resolve_autostart(
+                initial_config.start_with_windows,
+                loaded.first_run,
+                is_start_with_windows_enabled(),
+            );
+            if let Err(e) = set_start_with_windows(enabled) {
+                log::warn!("Could not update Start with Windows: {e}");
+            }
+            if initial_config.start_with_windows != Some(enabled) {
+                initial_config.start_with_windows = Some(enabled);
+                let _ = save_config(&initial_config);
+            }
+        }
+        let settings_notice = loaded.set_aside.map(|kept| {
+            format!(
+                "Your settings file could not be read, so JIMPEE started with default settings. The old file was kept: {}",
+                kept.display()
+            )
+        });
         log::info!("[startup] 3. starting audio engine");
         let mut engine = AudioEngine::new(initial_config.clone());
         if !preview_mode {
@@ -419,6 +493,21 @@ impl JimpeeApp {
                 cc.egui_ctx.clone(),
             );
         }
+        let changed_devices = Arc::new(Mutex::new(None));
+        if !preview_mode {
+            spawn_device_watch(
+                config_arc.clone(),
+                engine_arc.clone(),
+                clip_recorder.clone(),
+                devices.clone(),
+                changed_devices.clone(),
+                bg_busy.clone(),
+                vol_sync_pending.clone(),
+                session_refresh_req.clone(),
+                quitting.clone(),
+                cc.egui_ctx.clone(),
+            );
+        }
         let picked_sound_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let studio_bg_queue: Arc<Mutex<Vec<StudioBgMsg>>> = Arc::new(Mutex::new(Vec::new()));
         let update_bg_queue: Arc<Mutex<Vec<UpdateBgMsg>>> = Arc::new(Mutex::new(Vec::new()));
@@ -428,11 +517,6 @@ impl JimpeeApp {
             studio_ui.cookies_browser = "file".into();
         }
         let mut updater_ui = UpdaterUiState::default();
-        if !preview_mode {
-            if let Err(e) = set_start_with_windows(true) {
-                log::warn!("Could not ensure Start with Windows: {e}");
-            }
-        }
         updater_ui.start_with_windows = is_start_with_windows_enabled();
 
         // Silent background GitHub update check 2s after startup (zero startup latency)
@@ -635,6 +719,7 @@ impl JimpeeApp {
             vol_sync_pending,
             bg_busy,
             bg_result,
+            changed_devices,
             picked_sound_paths,
             studio_bg_queue,
             clips_bg_queue,
@@ -655,9 +740,9 @@ impl JimpeeApp {
             updater_ui,
             bug_report_ui: BugReportUiState::default(),
             channel_eq_states,
-            show_settings: false,
+            show_settings: settings_notice.is_some(),
             show_bug_report: false,
-            driver_feedback: String::new(),
+            driver_feedback: settings_notice.unwrap_or_default(),
             window_hidden,
             main_hwnd,
             pending_tray_actions,
@@ -886,6 +971,9 @@ impl JimpeeApp {
     }
 
     fn poll_bg_result(&mut self) {
+        if let Some(devs) = self.changed_devices.lock().take() {
+            self.devices = devs;
+        }
         if let Some(res) = self.bg_result.lock().take() {
             if let Some(msg) = res.feedback {
                 self.driver_feedback = msg;
@@ -2778,6 +2866,9 @@ impl eframe::App for JimpeeApp {
                     if let Err(e) = set_start_with_windows(enabled) {
                         self.updater_ui.error_text = e;
                         self.updater_ui.start_with_windows = is_start_with_windows_enabled();
+                    } else {
+                        self.config.lock().start_with_windows = Some(enabled);
+                        self.last_save_request = Some(Instant::now());
                     }
                 }
             }

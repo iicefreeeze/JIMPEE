@@ -127,6 +127,12 @@ pub fn save_config_to(path: &Path, cfg: &JimpeeConfig) -> Result<(), ConfigError
     Ok(())
 }
 
+/// Decides whether JIMPEE should start with Windows: the user's choice, else on for a new
+/// installation, else whatever this PC already does.
+pub fn resolve_autostart(choice: Option<bool>, first_run: bool, currently_on: bool) -> bool {
+    choice.unwrap_or(first_run || currently_on)
+}
+
 pub fn save_preset_file(preset: &EqPreset) -> Result<PathBuf, ConfigError> {
     let safe_name: String = preset
         .id
@@ -279,6 +285,19 @@ mod tests {
         let again = load_config_from(&tmp.file());
         assert!(!again.first_run);
         assert_eq!(again.config.chatmix, 0.5);
+    }
+
+    #[test]
+    fn autostart_follows_the_user_choice() {
+        for currently_on in [false, true] {
+            for first_run in [false, true] {
+                assert!(!resolve_autostart(Some(false), first_run, currently_on));
+                assert!(resolve_autostart(Some(true), first_run, currently_on));
+            }
+            assert!(resolve_autostart(None, true, currently_on), "on for a new installation");
+            // Updating from a version that did not store the choice keeps the current state.
+            assert_eq!(resolve_autostart(None, false, currently_on), currently_on);
+        }
     }
 
     #[test]

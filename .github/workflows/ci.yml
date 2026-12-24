@@ -26,10 +26,10 @@ jobs:
       - name: Run core & DSP unit tests
         run: cargo test -p audio-dsp -p audio-core -p audio-ipc
 
-      - name: Run diagnostics & soundboard normalization unit tests
+      - name: Run hardware-free Windows crate unit tests
         run: |
           cargo test -p audio-windows diagnostics::tests
-          cargo test -p audio-windows soundboard::tests
+          cargo test -p audio-windows -- soundboard::tests pacing::tests devices::tests engine::tests updater::tests
 
       - name: Build release binaries (jimpee.exe + jimpee_apo.dll)
         run: cargo build --release -p jimpee -p jimpee-apo

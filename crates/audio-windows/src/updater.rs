@@ -160,6 +160,22 @@ pub fn parse_sha256_for_asset(checksums_text: &str, asset_name: &str) -> Option<
     fallback
 }
 
+/// Accepts a downloaded file only when the release publishes a matching SHA-256 for it.
+pub fn verify_checksum(checksums: Option<&str>, asset: &str, actual: &str) -> Result<(), String> {
+    let expected = checksums
+        .and_then(|text| parse_sha256_for_asset(text, asset))
+        .ok_or_else(|| {
+            "Update not installed: its SHA-256 checksum could not be verified. Try again later."
+                .to_string()
+        })?;
+    if !actual.eq_ignore_ascii_case(&expected) {
+        return Err(format!(
+            "Security check failed: SHA-256 mismatch (expected {expected}, got {actual}). Update aborted."
+        ));
+    }
+    Ok(())
+}
+
 /// Queries GitHub Releases API for the latest JIMPEE release without blocking the UI.
 pub fn check_for_updates(repo: &str, current_version: &str) -> UpdateCheckResult {
     let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
@@ -260,7 +276,23 @@ fn compute_file_sha256(path: &Path) -> Result<String, String> {
     Ok(hash)
 }
 
-/// Downloads the release ZIP from GitHub, verifies SHA-256 (if published), extracts it,
+fn download_text(url: &str, dest: &Path) -> Option<String> {
+    let mut cmd = Command::new("curl.exe");
+    cmd.args(["-sSL", "--fail", "--connect-timeout", "8", "--max-time", "20", "-o"])
+        .arg(dest)
+        .arg(url);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    if !cmd.output().ok()?.status.success() {
+        return None;
+    }
+    fs::read_to_string(dest).ok()
+}
+
+/// Downloads the release ZIP from GitHub, verifies its SHA-256 (mandatory), extracts it,
 /// and spawns a detached swap script that updates the running binaries & relaunches JIMPEE.
 /// On `Ok(())`, the caller should quit JIMPEE immediately so the swap completes smoothly.
 pub fn download_and_apply_update<F>(info: &UpdateInfo, mut on_progress: F) -> Result<(), String>
@@ -298,41 +330,16 @@ where
         return Err("Failed to download update package from GitHub.".into());
     }
 
-    // Verify SHA-256 checksum if the release published a checksums.sha256 asset
-    if let Some(sha_url) = &info.sha256_url {
-        on_progress(0.55, "Verifying SHA-256 integrity checksum...".into());
-        let sha_path = work_dir.join("checksums.sha256");
-        let mut dl_sha = Command::new("curl.exe");
-        dl_sha.args([
-            "-sSL",
-            "--fail",
-            "--connect-timeout",
-            "8",
-            "--max-time",
-            "20",
-            "-o",
-            &sha_path.to_string_lossy(),
-            sha_url,
-        ]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            dl_sha.creation_flags(CREATE_NO_WINDOW);
-        }
-        if let Ok(sha_out) = dl_sha.output() {
-            if sha_out.status.success() {
-                let text = fs::read_to_string(&sha_path).unwrap_or_default();
-                if let Some(expected) = parse_sha256_for_asset(&text, &info.asset_name) {
-                    let actual = compute_file_sha256(&zip_path)?;
-                    if actual != expected {
-                        let _ = fs::remove_dir_all(&work_dir);
-                        return Err(format!(
-                            "Security check failed: SHA-256 mismatch (expected {expected}, got {actual}). Update aborted."
-                        ));
-                    }
-                }
-            }
-        }
+    on_progress(0.55, "Verifying SHA-256 integrity checksum...".into());
+    let checksums = info
+        .sha256_url
+        .as_deref()
+        .and_then(|url| download_text(url, &work_dir.join("checksums.sha256")));
+    let verified = compute_file_sha256(&zip_path)
+        .and_then(|actual| verify_checksum(checksums.as_deref(), &info.asset_name, &actual));
+    if let Err(e) = verified {
+        let _ = fs::remove_dir_all(&work_dir);
+        return Err(e);
     }
 
     // Extract into staging directory
@@ -562,4 +569,27 @@ pub fn open_url_in_browser(url: &str) {
     }
     #[cfg(not(windows))]
     let _ = url;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ZIP: &str = "JIMPEE-windows-x64.zip";
+
+    #[test]
+    fn update_is_installed_only_with_a_matching_checksum() {
+        let good = "a".repeat(64);
+        let other = "b".repeat(64);
+        // Exact format written by scripts/build_release.ps1.
+        let published = format!("{good}  {ZIP}\r\n{other}  JIMPEE-Setup-v0.2.0.exe\r\n");
+
+        assert!(verify_checksum(Some(&published), ZIP, &good).is_ok());
+        assert!(verify_checksum(Some(&published), ZIP, &good.to_uppercase()).is_ok());
+        assert!(verify_checksum(Some(&published), ZIP, &other).is_err(), "altered file");
+        assert!(verify_checksum(None, ZIP, &good).is_err(), "no checksum published or reachable");
+        assert!(verify_checksum(Some("Not Found"), ZIP, &good).is_err(), "unreadable checksums");
+        let unrelated = format!("{good}  JIMPEE-Setup-v0.2.0.exe\n");
+        assert!(verify_checksum(Some(&unrelated), ZIP, &good).is_err(), "checksum of another file");
+    }
 }

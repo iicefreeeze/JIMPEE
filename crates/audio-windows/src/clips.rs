@@ -243,29 +243,15 @@ struct WasapiStreamCapture {
 #[cfg(windows)]
 impl WasapiStreamCapture {
     fn open(is_loopback: bool, device_id: Option<&str>) -> Option<Self> {
-        use windows::core::PCWSTR;
         use windows::Win32::Media::Audio::{
-            eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
-            MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-            AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
+            eCapture, eRender, IAudioCaptureClient, AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
+            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
         };
-        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
         unsafe {
-            let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
             let flow = if is_loopback { eRender } else { eCapture };
-            let device = if let Some(id) = device_id {
-                let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
-                enumerator
-                    .GetDevice(PCWSTR(wide.as_ptr()))
-                    .or_else(|_| enumerator.GetDefaultAudioEndpoint(flow, eConsole))
-                    .ok()?
-            } else {
-                enumerator.GetDefaultAudioEndpoint(flow, eConsole).ok()?
-            };
-
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
+            let client = crate::devices::activate_or_default(device_id, flow)?;
             let fmt = WAVEFORMATEX {
                 wFormatTag: WAVE_FORMAT_IEEE_FLOAT_TAG,
                 nChannels: AUDIO_CH as u16,
@@ -289,13 +275,19 @@ impl WasapiStreamCapture {
         }
     }
 
-    fn drain_into(&self, queue: &mut VecDeque<f32>, max_samples: usize) {
+    /// Returns false when the device was unplugged or reset and must be opened again.
+    fn drain_into(&self, queue: &mut VecDeque<f32>, max_samples: usize) -> bool {
         use windows::Win32::Media::Audio::AUDCLNT_BUFFERFLAGS_SILENT;
+        let mut alive = true;
         unsafe {
             loop {
                 let pkt = match self.capture.GetNextPacketSize() {
                     Ok(n) if n > 0 => n,
-                    _ => break,
+                    Ok(_) => break,
+                    Err(_) => {
+                        alive = false;
+                        break;
+                    }
                 };
                 let mut data_ptr = std::ptr::null_mut();
                 let mut frames = 0u32;
@@ -305,6 +297,7 @@ impl WasapiStreamCapture {
                     .GetBuffer(&mut data_ptr, &mut frames, &mut flags, None, None)
                     .is_err()
                 {
+                    alive = false;
                     break;
                 }
                 let n_samples = frames as usize * AUDIO_CH;
@@ -327,6 +320,7 @@ impl WasapiStreamCapture {
                 queue.drain(..drop_n);
             }
         }
+        alive
     }
 }
 
@@ -456,6 +450,7 @@ pub struct ClipRecorder {
     shared: Arc<Mutex<RecorderShared>>,
     want_active: Arc<AtomicBool>,
     restart_req: Arc<AtomicBool>,
+    reopen_audio: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -469,6 +464,7 @@ impl ClipRecorder {
         let enc = detect_gpu_encoder();
         let want_active = Arc::new(AtomicBool::new(initial_cfg.enabled));
         let restart_req = Arc::new(AtomicBool::new(false));
+        let reopen_audio = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Mutex::new(RecorderShared {
             config: initial_cfg.clone(),
@@ -484,17 +480,19 @@ impl ClipRecorder {
         let sh = shared.clone();
         let wa = want_active.clone();
         let rr = restart_req.clone();
+        let ra = reopen_audio.clone();
         let sf = stop_flag.clone();
 
         let handle = thread::Builder::new()
             .name("jimpee-clip-replay".into())
-            .spawn(move || run_replay_supervisor(sh, wa, rr, sf))
+            .spawn(move || run_replay_supervisor(sh, wa, rr, ra, sf))
             .ok();
 
         Self {
             shared,
             want_active,
             restart_req,
+            reopen_audio,
             stop_flag,
             handle,
         }
@@ -517,6 +515,11 @@ impl ClipRecorder {
         if restart_if_running {
             self.restart_req.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Opens the audio devices again (after one was plugged or unplugged) and keeps the replay buffer.
+    pub fn reopen_audio(&self) {
+        self.reopen_audio.store(true, Ordering::Relaxed);
     }
 
     pub fn runtime_state(&self) -> ClipsRuntimeState {
@@ -764,6 +767,7 @@ fn run_replay_supervisor(
     shared: Arc<Mutex<RecorderShared>>,
     want_active: Arc<AtomicBool>,
     restart_req: Arc<AtomicBool>,
+    reopen_audio: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
 ) {
     let _com = ComGuard::init_mta();
@@ -828,19 +832,14 @@ fn run_replay_supervisor(
         }
 
         #[cfg(windows)]
-        let desktop_cap = if cfg.capture_desktop_audio {
-            WasapiStreamCapture::open(true, desktop_dev.as_deref())
-        } else {
-            None
-        };
+        let (mut desktop_cap, mut mic_cap): (
+            Option<WasapiStreamCapture>,
+            Option<WasapiStreamCapture>,
+        ) = (None, None);
         #[cfg(windows)]
-        let mic_cap = if cfg.capture_mic_audio {
-            WasapiStreamCapture::open(false, mic_dev.as_deref())
-        } else {
-            None
-        };
+        let mut next_open = Instant::now();
         #[cfg(not(windows))]
-        let _ = (desktop_dev, mic_dev);
+        let _ = (desktop_dev, mic_dev, &reopen_audio);
 
         let mut desk_q: VecDeque<f32> = VecDeque::with_capacity(BLOCK_FRAMES * AUDIO_CH * 8);
         let mut mic_q: VecDeque<f32> = VecDeque::with_capacity(BLOCK_FRAMES * AUDIO_CH * 8);
@@ -855,7 +854,8 @@ fn run_replay_supervisor(
             && !restart_req.load(Ordering::Relaxed)
             && pipe_ok
         {
-            let now = Instant::now();
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut now = Instant::now();
             if now < next_tick {
                 let rem = next_tick - now;
                 thread::sleep(rem.min(Duration::from_millis(5)));
@@ -872,18 +872,41 @@ fn run_replay_supervisor(
                 )
             };
 
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut max_blocks = 4usize;
+            #[cfg(windows)]
+            {
+                if reopen_audio.swap(false, Ordering::Relaxed) {
+                    desktop_cap = None;
+                    mic_cap = None;
+                    next_open = now;
+                }
+                if now >= next_open {
+                    next_open = now + Duration::from_secs(1);
+                    if cfg.capture_desktop_audio && desktop_cap.is_none() {
+                        desktop_cap = WasapiStreamCapture::open(true, desktop_dev.as_deref());
+                    }
+                    if cfg.capture_mic_audio && mic_cap.is_none() {
+                        mic_cap = WasapiStreamCapture::open(false, mic_dev.as_deref());
+                    }
+                    // Fill the time spent opening devices, or sound would drift from the video.
+                    max_blocks += (now.elapsed().as_millis() / 10) as usize;
+                    now = Instant::now();
+                }
+            }
+
             // Drift-free 10ms catch-up (up to 4 blocks) keeps A/V locked on Windows' 15.6ms timer
-            for _ in 0..4 {
+            for _ in 0..max_blocks {
                 if next_tick > now {
                     break;
                 }
                 #[cfg(windows)]
                 {
-                    if let Some(d) = &desktop_cap {
-                        d.drain_into(&mut desk_q, max_q);
+                    if desktop_cap.as_ref().is_some_and(|d| !d.drain_into(&mut desk_q, max_q)) {
+                        desktop_cap = None;
                     }
-                    if let Some(m) = &mic_cap {
-                        m.drain_into(&mut mic_q, max_q);
+                    if mic_cap.as_ref().is_some_and(|m| !m.drain_into(&mut mic_q, max_q)) {
+                        mic_cap = None;
                     }
                 }
 
