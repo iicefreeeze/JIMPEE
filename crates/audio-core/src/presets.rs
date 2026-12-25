@@ -4,19 +4,19 @@ use audio_dsp::{BiquadParams, FilterType, ParametricEqConfig, DEFAULT_BAND_FREQS
 fn make_eq(gains: [f32; EQ_BAND_COUNT]) -> ParametricEqConfig {
     let mut cfg = ParametricEqConfig::default();
     for i in 0..EQ_BAND_COUNT {
-        let filter_type = if i == 0 {
-            FilterType::LowShelf
+        let (filter_type, q) = if i == 0 {
+            (FilterType::LowShelf, 0.707)
         } else if i == EQ_BAND_COUNT - 1 {
-            FilterType::HighShelf
+            (FilterType::HighShelf, 0.707)
         } else {
-            FilterType::Peak
+            (FilterType::Peak, 1.05)
         };
         cfg.bands[i] = BiquadParams {
             enabled: true,
             filter_type,
             freq_hz: DEFAULT_BAND_FREQS[i],
             gain_db: gains[i],
-            q: 1.05,
+            q,
         };
     }
     cfg

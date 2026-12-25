@@ -1,5 +1,7 @@
-use crate::biquad::{BiquadCoeffs, BiquadParams, FilterType, StereoBiquad};
-use crate::denoiser::{AdaptiveAiDenoiser, AiNoiseCancelConfig, AiNoiseModel};
+use crate::biquad::{sanitize_sample_rate, BiquadParams, FilterType, StereoBiquad};
+use crate::denoiser::{
+    AdaptiveAiDenoiser, AiNoiseCancelConfig, AiNoiseModel, PreparedDeepFilter, RNNOISE_FRAME_SIZE,
+};
 use crate::dynamics::{
     Compressor, CompressorConfig, DeEsser, DeEsserConfig, Limiter, LimiterConfig, NoiseGate,
     NoiseGateConfig, SmartVolume, SmartVolumeConfig,
@@ -16,6 +18,7 @@ use serde::{Deserialize, Serialize};
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ChannelDspConfig {
     pub eq: ParametricEqConfig,
     #[serde(default = "default_playback_ai_nc")]
@@ -48,11 +51,10 @@ impl Default for ChannelDspConfig {
 }
 
 pub struct ChannelDspChain {
+    sample_rate: f32,
     ai_nc_cfg: AiNoiseCancelConfig,
     denoiser_l: AdaptiveAiDenoiser,
     denoiser_r: AdaptiveAiDenoiser,
-    scratch_l: Vec<f32>,
-    scratch_r: Vec<f32>,
     last_vad: f32,
     eq: ParametricEq10,
     bass_boost: BassBoost,
@@ -64,24 +66,73 @@ pub struct ChannelDspChain {
 
 impl ChannelDspChain {
     pub fn new(sample_rate: f32) -> Self {
+        let sr = sanitize_sample_rate(sample_rate);
         Self {
+            sample_rate: sr,
             ai_nc_cfg: default_playback_ai_nc(),
-            denoiser_l: AdaptiveAiDenoiser::new(),
-            denoiser_r: AdaptiveAiDenoiser::new(),
-            scratch_l: Vec::with_capacity(crate::denoiser::RNNOISE_FRAME_SIZE),
-            scratch_r: Vec::with_capacity(crate::denoiser::RNNOISE_FRAME_SIZE),
+            denoiser_l: AdaptiveAiDenoiser::new_with_sample_rate(sr),
+            denoiser_r: AdaptiveAiDenoiser::new_with_sample_rate(sr),
             last_vad: 0.0,
-            eq: ParametricEq10::new(sample_rate),
-            bass_boost: BassBoost::new(sample_rate),
-            voice_clarity: VoiceClarity::new(sample_rate),
-            smart_volume: SmartVolume::new(sample_rate),
-            spatial_audio: SpatialAudio::new(sample_rate),
-            limiter: Limiter::new(sample_rate),
+            eq: ParametricEq10::new(sr),
+            bass_boost: BassBoost::new(sr),
+            voice_clarity: VoiceClarity::new(sr),
+            smart_volume: SmartVolume::new(sr),
+            spatial_audio: SpatialAudio::new(sr),
+            limiter: Limiter::new(sr),
         }
     }
 
+    pub fn set_sample_rate(&mut self, sample_rate: f32) {
+        let sr = sanitize_sample_rate(sample_rate);
+        if (sr - self.sample_rate).abs() < 1e-3 {
+            return;
+        }
+        self.sample_rate = sr;
+        self.denoiser_l.set_sample_rate(sr);
+        self.denoiser_r.set_sample_rate(sr);
+        self.eq.set_sample_rate(sr);
+        self.bass_boost.set_sample_rate(sr);
+        self.voice_clarity.set_sample_rate(sr);
+        self.smart_volume.set_sample_rate(sr);
+        self.spatial_audio.set_sample_rate(sr);
+        self.limiter.set_sample_rate(sr);
+    }
+
+    pub fn reset_state(&mut self) {
+        self.denoiser_l.reset_rt();
+        self.denoiser_r.reset_rt();
+        self.last_vad = 0.0;
+        self.eq.reset();
+        self.bass_boost.reset();
+        self.voice_clarity.reset();
+        self.smart_volume.reset();
+        self.spatial_audio.reset();
+        self.limiter.reset();
+    }
+
+    /// Pre-warms the selected AI denoiser model off the real-time audio thread.
+    pub fn prepare_ai_model(&mut self, model: AiNoiseModel) {
+        self.denoiser_l.prepare_model(model);
+        self.denoiser_r.prepare_model(model);
+    }
+
+    /// Installs pre-built DeepFilterNet3 engines created off the real-time audio thread.
+    pub fn install_prepared_deep_filter(
+        &mut self,
+        left: PreparedDeepFilter,
+        right: PreparedDeepFilter,
+    ) {
+        self.denoiser_l.install_prepared_deep_filter(left);
+        self.denoiser_r.install_prepared_deep_filter(right);
+    }
+
     pub fn update_config(&mut self, cfg: &ChannelDspConfig) {
+        let re_enabled_ai = !self.ai_nc_cfg.enabled && cfg.ai_noise_cancel.enabled;
         self.ai_nc_cfg = cfg.ai_noise_cancel;
+        if re_enabled_ai {
+            self.denoiser_l.reset_rt();
+            self.denoiser_r.reset_rt();
+        }
         self.eq.update_config(&cfg.eq);
         self.bass_boost.update_config(cfg.bass_boost);
         self.voice_clarity.update_config(cfg.voice_clarity);
@@ -94,49 +145,67 @@ impl ChannelDspChain {
     }
 
     /// Processes interleaved stereo samples `[L0, R0, L1, R1, ...]` in place and returns peak level (0..1).
+    /// Zero heap allocations regardless of buffer size.
     pub fn process_interleaved_stereo(&mut self, buffer: &mut [f32]) -> f32 {
-        // Optional Stereo AI Noise Cancellation (e.g. Incoming Chat voice cleanup)
+        // Optional Linked Stereo AI Noise Cancellation (e.g. Incoming Chat voice cleanup)
         if self.ai_nc_cfg.enabled {
-            let frames = buffer.len() / 2;
-            self.scratch_l.clear();
-            self.scratch_r.clear();
-            for frame in buffer.chunks_exact(2) {
-                self.scratch_l.push(frame[0]);
-                self.scratch_r.push(frame[1]);
+            let mut max_vad = 0.0_f32;
+            let mut scratch_l = [0.0_f32; RNNOISE_FRAME_SIZE];
+            let mut scratch_r = [0.0_f32; RNNOISE_FRAME_SIZE];
+
+            for chunk in buffer.chunks_mut(RNNOISE_FRAME_SIZE * 2) {
+                let frames = chunk.len() / 2;
+                if frames == 0 {
+                    continue;
+                }
+                for i in 0..frames {
+                    let l = chunk[i * 2];
+                    let r = chunk[i * 2 + 1];
+                    scratch_l[i] = if l.is_finite() { l } else { 0.0 };
+                    scratch_r[i] = if r.is_finite() { r } else { 0.0 };
+                }
+                let vad = AdaptiveAiDenoiser::process_stereo_pair_with_model(
+                    &mut self.denoiser_l,
+                    &mut self.denoiser_r,
+                    &mut scratch_l[..frames],
+                    &mut scratch_r[..frames],
+                    self.ai_nc_cfg.strength,
+                    self.ai_nc_cfg.model,
+                );
+                if vad.is_finite() {
+                    max_vad = max_vad.max(vad);
+                }
+                for i in 0..frames {
+                    chunk[i * 2] = scratch_l[i];
+                    chunk[i * 2 + 1] = scratch_r[i];
+                }
             }
-            let vad_l = self.denoiser_l.process_block_with_model(
-                &mut self.scratch_l,
-                self.ai_nc_cfg.strength,
-                self.ai_nc_cfg.model,
-            );
-            let vad_r = self.denoiser_r.process_block_with_model(
-                &mut self.scratch_r,
-                self.ai_nc_cfg.strength,
-                self.ai_nc_cfg.model,
-            );
-            self.last_vad = vad_l.max(vad_r);
-            for i in 0..frames {
-                buffer[i * 2] = self.scratch_l[i];
-                buffer[i * 2 + 1] = self.scratch_r[i];
-            }
+            self.last_vad = max_vad.clamp(0.0, 1.0);
         } else {
             self.last_vad = 0.0;
         }
 
         let mut peak = 0.0_f32;
-        for frame in buffer.chunks_exact_mut(2) {
-            let (mut l, mut r) = (frame[0], frame[1]);
+        for frame in buffer.as_chunks_mut::<2>().0 {
+            let mut l = if frame[0].is_finite() { frame[0] } else { 0.0 };
+            let mut r = if frame[1].is_finite() { frame[1] } else { 0.0 };
             (l, r) = self.eq.process_stereo(l, r);
             (l, r) = self.bass_boost.process_stereo(l, r);
             (l, r) = self.voice_clarity.process_stereo(l, r);
             (l, r) = self.smart_volume.process_stereo(l, r);
             (l, r) = self.spatial_audio.process_stereo(l, r);
             (l, r) = self.limiter.process_stereo(l, r);
-            frame[0] = l;
-            frame[1] = r;
-            peak = peak.max(l.abs()).max(r.abs());
+            let safe_l = if l.is_finite() { l } else { 0.0 };
+            let safe_r = if r.is_finite() { r } else { 0.0 };
+            frame[0] = safe_l;
+            frame[1] = safe_r;
+            peak = peak.max(safe_l.abs()).max(safe_r.abs());
         }
-        peak
+        if peak.is_finite() {
+            peak
+        } else {
+            0.0
+        }
     }
 }
 
@@ -145,6 +214,7 @@ impl ChannelDspChain {
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MicDspConfig {
     pub high_pass_enabled: bool,
     pub ai_noise_cancel: AiNoiseCancelConfig,
@@ -177,6 +247,7 @@ impl Default for MicDspConfig {
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MicTelemetry {
     pub peak: f32,
     pub rms: f32,
@@ -187,6 +258,7 @@ pub struct MicTelemetry {
 }
 
 pub struct MicDspChain {
+    sample_rate: f32,
     cfg: MicDspConfig,
     hpf: StereoBiquad,
     denoiser: AdaptiveAiDenoiser,
@@ -201,8 +273,9 @@ pub struct MicDspChain {
 
 impl MicDspChain {
     pub fn new(sample_rate: f32) -> Self {
+        let sr = sanitize_sample_rate(sample_rate);
         let mut hpf = StereoBiquad::default();
-        hpf.set_coeffs(BiquadCoeffs::from_params(
+        hpf.set_from_params(
             BiquadParams {
                 enabled: true,
                 filter_type: FilterType::HighPass,
@@ -210,19 +283,21 @@ impl MicDspChain {
                 gain_db: 0.0,
                 q: 0.707,
             },
-            sample_rate,
-        ));
+            sr,
+            0,
+        );
 
         let mut chain = Self {
+            sample_rate: sr,
             cfg: MicDspConfig::default(),
             hpf,
-            denoiser: AdaptiveAiDenoiser::new(),
-            noise_reduction: NoiseReduction::new(),
-            gate: NoiseGate::new(sample_rate),
-            eq: ParametricEq10::new(sample_rate),
-            de_esser: DeEsser::new(sample_rate),
-            compressor: Compressor::new(sample_rate),
-            limiter: Limiter::new(sample_rate),
+            denoiser: AdaptiveAiDenoiser::new_with_sample_rate(sr),
+            noise_reduction: NoiseReduction::new_with_sample_rate(sr),
+            gate: NoiseGate::new(sr),
+            eq: ParametricEq10::new(sr),
+            de_esser: DeEsser::new(sr),
+            compressor: Compressor::new(sr),
+            limiter: Limiter::new(sr),
             telemetry: MicTelemetry::default(),
         };
         let default_cfg = MicDspConfig::default();
@@ -230,8 +305,65 @@ impl MicDspChain {
         chain
     }
 
+    pub fn set_sample_rate(&mut self, sample_rate: f32) {
+        let sr = sanitize_sample_rate(sample_rate);
+        if (sr - self.sample_rate).abs() < 1e-3 {
+            return;
+        }
+        self.sample_rate = sr;
+        self.hpf.set_from_params(
+            BiquadParams {
+                enabled: true,
+                filter_type: FilterType::HighPass,
+                freq_hz: 80.0,
+                gain_db: 0.0,
+                q: 0.707,
+            },
+            sr,
+            0,
+        );
+        self.hpf.reset();
+        self.denoiser.set_sample_rate(sr);
+        self.noise_reduction.set_sample_rate(sr);
+        self.gate.set_sample_rate(sr);
+        self.eq.set_sample_rate(sr);
+        self.de_esser.set_sample_rate(sr);
+        self.compressor.set_sample_rate(sr);
+        self.limiter.set_sample_rate(sr);
+    }
+
+    pub fn reset_state(&mut self) {
+        self.hpf.reset();
+        self.denoiser.reset_rt();
+        self.noise_reduction.reset();
+        self.gate.reset();
+        self.eq.reset();
+        self.de_esser.reset();
+        self.compressor.reset();
+        self.limiter.reset();
+        self.telemetry = MicTelemetry::default();
+    }
+
+    /// Pre-warms the selected AI denoiser model off the real-time audio thread.
+    pub fn prepare_ai_model(&mut self, model: AiNoiseModel) {
+        self.denoiser.prepare_model(model);
+    }
+
+    /// Installs a pre-built DeepFilterNet3 engine created off the real-time audio thread.
+    pub fn install_prepared_deep_filter(&mut self, engine: PreparedDeepFilter) {
+        self.denoiser.install_prepared_deep_filter(engine);
+    }
+
     pub fn update_config(&mut self, cfg: &MicDspConfig) {
+        let re_enabled_hpf = !self.cfg.high_pass_enabled && cfg.high_pass_enabled;
+        let re_enabled_ai = !self.cfg.ai_noise_cancel.enabled && cfg.ai_noise_cancel.enabled;
         self.cfg = cfg.clone();
+        if re_enabled_hpf {
+            self.hpf.reset();
+        }
+        if re_enabled_ai {
+            self.denoiser.reset_rt();
+        }
         self.noise_reduction.update_config(cfg.noise_reduction);
         self.gate.update_config(cfg.noise_gate);
         self.eq.update_config(&cfg.eq);
@@ -251,6 +383,13 @@ impl MicDspChain {
             return self.telemetry;
         }
 
+        // 0. Sanitize non-finite inputs at chain entry
+        for s in samples.iter_mut() {
+            if !s.is_finite() {
+                *s = 0.0;
+            }
+        }
+
         // 1. 80 Hz High-Pass Filter (rumble/desk bump removal)
         if self.cfg.high_pass_enabled {
             for s in samples.iter_mut() {
@@ -267,37 +406,49 @@ impl MicDspChain {
 
         // 3. AI Noise Cancellation (RNNoise Fast or DeepFilterNet3 Strong) + Neural Click/VAD Gate
         let vad = if self.cfg.ai_noise_cancel.enabled {
-            self.denoiser.process_block_with_model(
+            let v = self.denoiser.process_block_with_model(
                 samples,
                 self.cfg.ai_noise_cancel.strength,
                 self.cfg.ai_noise_cancel.model,
-            )
+            );
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
         } else {
             0.0
         };
 
-        // 3. Noise Gate -> 10-Band EQ -> De-Esser -> Compressor -> Brickwall Limiter
+        // 4. Noise Gate -> 10-Band EQ -> De-Esser -> Compressor -> Lookahead Brickwall Limiter
         let mut peak = 0.0_f32;
-        let mut sum_sq = 0.0_f32;
+        let mut sum_sq = 0.0_f64;
         for s in samples.iter_mut() {
             let mut x = self.gate.process_mono(*s);
             x = self.eq.process_mono(x);
             x = self.de_esser.process_mono(x);
             x = self.compressor.process_mono(x);
             x = self.limiter.process_mono(x);
-            *s = x;
-            peak = peak.max(x.abs());
-            sum_sq += x * x;
+            let safe = if x.is_finite() { x } else { 0.0 };
+            *s = safe;
+            peak = peak.max(safe.abs());
+            sum_sq += (safe as f64) * (safe as f64);
         }
 
-        let rms = (sum_sq / samples.len() as f32).sqrt();
+        let rms = (sum_sq / samples.len() as f64).max(0.0).sqrt() as f32;
+        let eff_thresh = self.gate.effective_threshold_db();
+        let comp_gr = self.compressor.gain_reduction_db();
         self.telemetry = MicTelemetry {
-            peak,
-            rms,
+            peak: if peak.is_finite() { peak } else { 0.0 },
+            rms: if rms.is_finite() { rms } else { 0.0 },
             vad_probability: vad,
             gate_open: self.gate.is_open(),
-            effective_gate_threshold_db: self.gate.effective_threshold_db(),
-            compressor_gr_db: self.compressor.gain_reduction_db(),
+            effective_gate_threshold_db: if eff_thresh.is_finite() {
+                eff_thresh
+            } else {
+                -42.0
+            },
+            compressor_gr_db: if comp_gr.is_finite() { comp_gr } else { 0.0 },
         };
         self.telemetry
     }

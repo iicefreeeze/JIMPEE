@@ -1,6 +1,32 @@
-use audio_dsp::{ChannelDspConfig, MicDspConfig, MicTelemetry, ParametricEqConfig};
+use audio_dsp::{
+    ChannelDspConfig, MicDspConfig, MicTelemetry, ParametricEqConfig, DEFAULT_BAND_FREQS,
+    EQ_BAND_COUNT,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+#[inline]
+fn clamp_finite(val: f32, min: f32, max: f32, default: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        default
+    }
+}
+
+fn sanitize_eq_config(eq: &mut ParametricEqConfig) {
+    for (i, band) in eq.bands.iter_mut().enumerate() {
+        let default_freq = DEFAULT_BAND_FREQS[i.min(EQ_BAND_COUNT - 1)];
+        let default_q = if i == 0 || i == EQ_BAND_COUNT - 1 {
+            0.707
+        } else {
+            1.0
+        };
+        band.freq_hz = clamp_finite(band.freq_hz, 16.0, 24_000.0, default_freq);
+        band.gain_db = clamp_finite(band.gain_db, -24.0, 24.0, 0.0);
+        band.q = clamp_finite(band.q, 0.1, 18.0, default_q);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -43,6 +69,7 @@ impl ChannelId {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ChannelMixState {
     /// Personal / primary volume (0.0 ..= 1.0)
     pub volume: f32,
@@ -75,24 +102,16 @@ impl Default for ChannelMixState {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StreamerModeConfig {
     pub enabled: bool,
     pub personal_device_id: Option<String>,
     pub stream_device_id: Option<String>,
 }
 
-impl Default for StreamerModeConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            personal_device_id: None,
-            stream_device_id: None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HotkeyConfig {
     pub enabled: bool,
     pub chatmix_game: String,
@@ -116,12 +135,25 @@ impl Default for HotkeyConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EqPreset {
     pub id: String,
     pub name: String,
     pub category: String,
     pub built_in: bool,
     pub eq: ParametricEqConfig,
+}
+
+impl Default for EqPreset {
+    fn default() -> Self {
+        Self {
+            id: "custom".to_string(),
+            name: "Custom".to_string(),
+            category: "all".to_string(),
+            built_in: false,
+            eq: ParametricEqConfig::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,6 +174,7 @@ fn default_clip_volume() -> f32 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SoundboardConfig {
     /// Gain sent directly into the mic APO (POST-AI-NC / POST-GATE): 0.0 ..= 1.5
     pub mic_volume: f32,
@@ -222,6 +255,7 @@ impl Default for ClipsConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct JimpeeConfig {
     pub channels: HashMap<ChannelId, ChannelMixState>,
     pub channel_dsp: HashMap<ChannelId, ChannelDspConfig>,
@@ -282,6 +316,109 @@ impl Default for JimpeeConfig {
             auto_reattach_mic_apo: true,
             apo_last_auto_boot: 0,
         }
+    }
+}
+
+impl JimpeeConfig {
+    /// Clamps and validates all numeric parameters, replaces non-finite floats with safe defaults,
+    /// ensures all canonical `ChannelId` entries exist, and normalizes `app_routes` keys to lowercase.
+    pub fn sanitize(&mut self) {
+        // 1. Ensure all ChannelId entries exist in channels & channel_dsp
+        for ch in ChannelId::ALL {
+            self.channels.entry(ch).or_insert_with(|| {
+                let mut state = ChannelMixState::default();
+                if ch == ChannelId::Master || ch == ChannelId::Mic {
+                    state.linked_output = false;
+                }
+                state
+            });
+        }
+        for ch in ChannelId::PLAYBACK_CHANNELS {
+            self.channel_dsp.entry(ch).or_default();
+        }
+
+        // 2. Sanitize mixer channel states
+        for state in self.channels.values_mut() {
+            state.volume = clamp_finite(state.volume, 0.0, 1.0, 1.0);
+            state.stream_volume = clamp_finite(state.stream_volume, 0.0, 1.0, 1.0);
+        }
+
+        // 3. Sanitize playback DSP chains
+        for dsp in self.channel_dsp.values_mut() {
+            sanitize_eq_config(&mut dsp.eq);
+            dsp.ai_noise_cancel.strength =
+                clamp_finite(dsp.ai_noise_cancel.strength, 0.0, 1.0, 0.85);
+            dsp.bass_boost.gain_db = clamp_finite(dsp.bass_boost.gain_db, 0.0, 12.0, 4.0);
+            dsp.voice_clarity.amount = clamp_finite(dsp.voice_clarity.amount, 0.0, 1.0, 0.4);
+            dsp.smart_volume.intensity = clamp_finite(dsp.smart_volume.intensity, 0.0, 1.0, 0.5);
+            dsp.smart_volume.target_db =
+                clamp_finite(dsp.smart_volume.target_db, -48.0, -3.0, -18.0);
+            dsp.smart_volume.max_boost_db =
+                clamp_finite(dsp.smart_volume.max_boost_db, 0.0, 18.0, 10.0);
+            dsp.spatial_audio.immersion = clamp_finite(dsp.spatial_audio.immersion, 0.0, 1.0, 0.5);
+            dsp.spatial_audio.distance = clamp_finite(dsp.spatial_audio.distance, 0.0, 1.0, 0.35);
+        }
+
+        // 4. Sanitize microphone DSP chain
+        let m = &mut self.mic_dsp;
+        m.ai_noise_cancel.strength = clamp_finite(m.ai_noise_cancel.strength, 0.0, 1.0, 0.80);
+        m.noise_reduction.background_amount =
+            clamp_finite(m.noise_reduction.background_amount, 0.0, 1.0, 0.0);
+        m.noise_reduction.impact_amount =
+            clamp_finite(m.noise_reduction.impact_amount, 0.0, 1.0, 0.0);
+        m.noise_gate.threshold_db = clamp_finite(m.noise_gate.threshold_db, -100.0, 0.0, -42.0);
+        m.noise_gate.hysteresis_db = clamp_finite(m.noise_gate.hysteresis_db.abs(), 0.0, 30.0, 5.0);
+        m.noise_gate.attack_ms = clamp_finite(m.noise_gate.attack_ms, 0.1, 500.0, 4.0);
+        m.noise_gate.hold_ms = clamp_finite(m.noise_gate.hold_ms, 0.0, 5000.0, 180.0);
+        m.noise_gate.release_ms = clamp_finite(m.noise_gate.release_ms, 1.0, 5000.0, 160.0);
+        sanitize_eq_config(&mut m.eq);
+        m.de_esser.amount = clamp_finite(m.de_esser.amount, 0.0, 1.0, 0.45);
+        m.de_esser.freq_hz = clamp_finite(m.de_esser.freq_hz, 3500.0, 10_000.0, 6200.0);
+        m.compressor.threshold_db = clamp_finite(m.compressor.threshold_db, -80.0, 0.0, -20.0);
+        m.compressor.ratio = clamp_finite(m.compressor.ratio, 1.0, 100.0, 3.5);
+        m.compressor.knee_db = clamp_finite(m.compressor.knee_db, 0.0, 48.0, 6.0);
+        m.compressor.attack_ms = clamp_finite(m.compressor.attack_ms, 0.1, 500.0, 8.0);
+        m.compressor.release_ms = clamp_finite(m.compressor.release_ms, 1.0, 5000.0, 120.0);
+        m.compressor.makeup_gain_db = clamp_finite(m.compressor.makeup_gain_db, -24.0, 36.0, 3.0);
+        m.limiter.ceiling_db = clamp_finite(m.limiter.ceiling_db, -12.0, 0.0, -0.5);
+        m.limiter.release_ms = clamp_finite(m.limiter.release_ms, 1.0, 2000.0, 50.0);
+        m.sidetone_volume = clamp_finite(m.sidetone_volume, 0.0, 1.0, 0.35);
+
+        // 5. Sanitize ChatMix, presets, soundboard, clips, and app_routes
+        self.chatmix = clamp_finite(self.chatmix, -1.0, 1.0, 0.0);
+
+        for preset in &mut self.custom_presets {
+            sanitize_eq_config(&mut preset.eq);
+        }
+
+        self.soundboard.mic_volume = clamp_finite(self.soundboard.mic_volume, 0.0, 1.5, 0.85);
+        self.soundboard.monitor_volume =
+            clamp_finite(self.soundboard.monitor_volume, 0.0, 1.0, 0.70);
+        for clip in &mut self.soundboard.clips {
+            clip.volume = clamp_finite(clip.volume, 0.0, 2.0, 1.0);
+        }
+
+        if self.clips.buffer_seconds == 0 {
+            self.clips.buffer_seconds = 30;
+        } else {
+            self.clips.buffer_seconds = self.clips.buffer_seconds.clamp(5, 600);
+        }
+        if self.clips.fps == 0 {
+            self.clips.fps = 60;
+        } else {
+            self.clips.fps = self.clips.fps.clamp(15, 120);
+        }
+        self.clips.desktop_volume = clamp_finite(self.clips.desktop_volume, 0.0, 1.5, 1.0);
+        self.clips.mic_volume = clamp_finite(self.clips.mic_volume, 0.0, 1.5, 1.0);
+
+        let mut normalized_routes = HashMap::with_capacity(self.app_routes.len());
+        for (k, v) in self.app_routes.drain() {
+            let lower = k.to_ascii_lowercase();
+            if !lower.is_empty() {
+                normalized_routes.insert(lower, v);
+            }
+        }
+        self.app_routes = normalized_routes;
     }
 }
 
