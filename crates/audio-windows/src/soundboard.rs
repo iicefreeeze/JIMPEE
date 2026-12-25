@@ -1,14 +1,15 @@
 use crate::com::ComGuard;
+use crate::studio::StaComGuard;
 use audio_core::{SoundClip, SoundboardConfig};
 use audio_ipc::MappedSoundboardIpc;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphError;
@@ -21,6 +22,15 @@ const TARGET_SAMPLE_RATE: u32 = 48_000;
 const BLOCK_FRAMES: usize = 480; // 10 ms @ 48 kHz
 const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
 
+const MIN_DECODE_SAMPLE_RATE: u32 = 8_000;
+const MAX_DECODE_SAMPLE_RATE: u32 = 384_000;
+const MAX_SOUNDBOARD_DURATION_SECS: usize = 300; // 5 minutes per soundboard clip
+const MAX_STUDIO_DURATION_SECS: usize = 1_800; // 30 minutes for Studio editor
+const CACHE_MAX_BYTES: usize = 128 * 1024 * 1024; // 128 MB LRU PCM cache budget
+const MAX_POLYPHONY_VOICES: usize = 12;
+const MAX_CONSECUTIVE_DECODE_ERRORS: usize = 64;
+const MAX_STREAM_RESETS: usize = 4;
+
 #[derive(Debug, Clone, Default)]
 pub struct SoundboardRuntimeState {
     /// Map of currently playing clip_id -> normalized playback progress (0.0..=1.0)
@@ -28,6 +38,33 @@ pub struct SoundboardRuntimeState {
     /// True when the active `jimpee_apo.dll` inside `audiodg.exe` has confirmed Soundboard IPC support.
     pub apo_soundboard_ready: bool,
     pub last_error: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    len: u64,
+    modified_nanos: u128,
+}
+
+fn file_fingerprint(path: &str) -> Option<FileFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(FileFingerprint {
+        len: meta.len(),
+        modified_nanos,
+    })
+}
+
+struct CachedClip {
+    fingerprint: Option<FileFingerprint>,
+    samples: Arc<Vec<f32>>,
+    bytes: usize,
+    last_used_seq: u64,
 }
 
 struct PlayingVoice {
@@ -39,7 +76,12 @@ struct PlayingVoice {
 
 struct SharedState {
     voices: Vec<PlayingVoice>,
-    cache: HashMap<String, Arc<Vec<f32>>>,
+    cache: HashMap<String, CachedClip>,
+    cache_bytes: usize,
+    lru_seq: u64,
+    play_gen: u64,
+    norm_gen: u64,
+    in_flight: HashMap<String, Vec<(SoundClip, u64)>>,
     mic_volume: f32,
     monitor_volume: f32,
     monitor_enabled: bool,
@@ -63,8 +105,13 @@ impl SoundboardPlayer {
         let state = Arc::new(Mutex::new(SharedState {
             voices: Vec::new(),
             cache: HashMap::new(),
-            mic_volume: initial_cfg.mic_volume,
-            monitor_volume: initial_cfg.monitor_volume,
+            cache_bytes: 0,
+            lru_seq: 0,
+            play_gen: 0,
+            norm_gen: 0,
+            in_flight: HashMap::new(),
+            mic_volume: initial_cfg.mic_volume.clamp(0.0, 1.5),
+            monitor_volume: initial_cfg.monitor_volume.clamp(0.0, 1.0),
             monitor_enabled: initial_cfg.monitor_enabled,
             overlap_sounds: initial_cfg.overlap_sounds,
             normalize_volume: initial_cfg.normalize_volume,
@@ -94,78 +141,180 @@ impl SoundboardPlayer {
     }
 
     pub fn update_settings(&self, cfg: &SoundboardConfig, monitor_device_id: Option<String>) {
-        let mut st = self.state.lock();
-        st.mic_volume = cfg.mic_volume.clamp(0.0, 1.5);
-        st.monitor_volume = cfg.monitor_volume.clamp(0.0, 1.0);
-        st.monitor_enabled = cfg.monitor_enabled;
-        st.overlap_sounds = cfg.overlap_sounds;
-        if st.normalize_volume != cfg.normalize_volume {
-            st.normalize_volume = cfg.normalize_volume;
-            st.cache.clear();
-        }
-        st.monitor_device_id = monitor_device_id;
+        // Drop evicted PCM buffers outside the lock so the 10ms audio loop is never stalled.
+        let dropped_cache = {
+            let mut st = self.state.lock();
+            st.mic_volume = cfg.mic_volume.clamp(0.0, 1.5);
+            st.monitor_volume = cfg.monitor_volume.clamp(0.0, 1.0);
+            st.monitor_enabled = cfg.monitor_enabled;
+            st.overlap_sounds = cfg.overlap_sounds;
+            st.monitor_device_id = monitor_device_id;
+            if st.normalize_volume != cfg.normalize_volume {
+                st.normalize_volume = cfg.normalize_volume;
+                st.norm_gen = st.norm_gen.wrapping_add(1);
+                st.cache_bytes = 0;
+                Some(std::mem::take(&mut st.cache))
+            } else {
+                None
+            }
+        };
+        drop(dropped_cache);
     }
 
     /// Triggers a soundboard clip on a background decode task (never blocks the UI thread).
     pub fn play_clip(&self, clip: SoundClip) {
         let state_arc = self.state.clone();
-        let ipc_arc = self.sb_ipc.clone();
+        let fp = file_fingerprint(&clip.path);
 
-        // Fast path if already cached in RAM
-        let (cached, normalize) = {
-            let st = state_arc.lock();
-            (st.cache.get(&clip.path).cloned(), st.normalize_volume)
+        let (stale_evicted, spawn_decode) = {
+            let mut st = state_arc.lock();
+            if !st.overlap_sounds {
+                st.play_gen = st.play_gen.wrapping_add(1);
+            }
+            let trigger_gen = st.play_gen;
+
+            // Validate cached entry against on-disk (mtime, len) for clean hot-reload
+            let cache_hit = st.cache.get(&clip.path).map(|e| e.fingerprint == fp);
+            let mut stale = None;
+            if cache_hit == Some(true) {
+                st.lru_seq = st.lru_seq.wrapping_add(1);
+                let lru = st.lru_seq;
+                if let Some(entry) = st.cache.get_mut(&clip.path) {
+                    entry.last_used_seq = lru;
+                    let samples = entry.samples.clone();
+                    enqueue_voice_locked(&mut st, clip, samples);
+                    return;
+                }
+            } else if cache_hit == Some(false) {
+                if let Some(old) = st.cache.remove(&clip.path) {
+                    st.cache_bytes = st.cache_bytes.saturating_sub(old.bytes);
+                    stale = Some(old);
+                }
+            }
+
+            // Deduplicate concurrent hotkey/click decodes for the exact same file path
+            let overlap = st.overlap_sounds;
+            if let Some(waiters) = st.in_flight.get_mut(&clip.path) {
+                if !overlap {
+                    waiters.clear();
+                }
+                waiters.push((clip, trigger_gen));
+                (stale, None)
+            } else {
+                let path = clip.path.clone();
+                let name = clip.name.clone();
+                let normalize = st.normalize_volume;
+                let norm_gen = st.norm_gen;
+                st.in_flight.insert(path.clone(), vec![(clip, trigger_gen)]);
+                (stale, Some((path, name, normalize, norm_gen)))
+            }
         };
-        if let Some(samples) = cached {
-            enqueue_voice(&state_arc, &ipc_arc, clip, samples);
+        drop(stale_evicted);
+
+        let Some((path, name, normalize, my_norm_gen)) = spawn_decode else {
             return;
-        }
+        };
 
         // Decode off the UI thread so large MP3/FLAC/WAV files never stall rendering
         let _ = thread::Builder::new()
             .name("jimpee-sb-decode".into())
-            .spawn(move || match decode_audio_to_48k_mono(&clip.path) {
-                Ok(mut pcm) => {
-                    if normalize {
-                        normalize_clip_loudness(&mut pcm);
+            .spawn(move || {
+                let decoded_fp = file_fingerprint(&path);
+                let result = decode_audio_to_48k_mono_limited(&path, MAX_SOUNDBOARD_DURATION_SECS)
+                    .map(|mut pcm| {
+                        if normalize {
+                            normalize_clip_loudness(&mut pcm);
+                        }
+                        Arc::new(pcm)
+                    });
+
+                let evicted: Vec<CachedClip> = {
+                    let mut st = state_arc.lock();
+                    let waiters = st.in_flight.remove(&path).unwrap_or_default();
+                    let mut to_drop = Vec::new();
+
+                    match result {
+                        Ok(samples) => {
+                            if st.norm_gen == my_norm_gen {
+                                let bytes = samples.len() * std::mem::size_of::<f32>();
+                                if bytes <= CACHE_MAX_BYTES {
+                                    if let Some(old) = st.cache.remove(&path) {
+                                        st.cache_bytes = st.cache_bytes.saturating_sub(old.bytes);
+                                        to_drop.push(old);
+                                    }
+                                    st.lru_seq = st.lru_seq.wrapping_add(1);
+                                    let lru = st.lru_seq;
+                                    st.cache.insert(
+                                        path.clone(),
+                                        CachedClip {
+                                            fingerprint: decoded_fp,
+                                            samples: samples.clone(),
+                                            bytes,
+                                            last_used_seq: lru,
+                                        },
+                                    );
+                                    st.cache_bytes = st.cache_bytes.saturating_add(bytes);
+                                    evict_lru_over_budget(&mut st, &mut to_drop);
+                                }
+                            }
+                            st.last_error.clear();
+
+                            let current_gen = st.play_gen;
+                            for (w_clip, w_gen) in waiters {
+                                if w_gen == current_gen {
+                                    enqueue_voice_locked(&mut st, w_clip, samples.clone());
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!("Soundboard decode failed for {path}: {e}");
+                            st.last_error = format!("Could not decode '{name}': {e}");
+                        }
                     }
-                    let samples = Arc::new(pcm);
-                    {
-                        let mut st = state_arc.lock();
-                        st.cache.insert(clip.path.clone(), samples.clone());
-                        st.last_error.clear();
-                    }
-                    enqueue_voice(&state_arc, &ipc_arc, clip, samples);
-                }
-                Err(e) => {
-                    log::warn!("Soundboard decode failed for {}: {e}", clip.path);
-                    state_arc.lock().last_error = format!("Could not decode '{}': {e}", clip.name);
-                }
+
+                    to_drop
+                };
+                drop(evicted);
             });
     }
 
     pub fn stop_all(&self) {
-        {
-            let mut st = self.state.lock();
-            st.voices.clear();
-            st.clear_ipc_requested = true;
+        let mut st = self.state.lock();
+        st.voices.clear();
+        st.play_gen = st.play_gen.wrapping_add(1);
+        for waiters in st.in_flight.values_mut() {
+            waiters.clear();
         }
-        if let Some(ipc) = &self.sb_ipc {
-            ipc.clear();
-        }
+        st.clear_ipc_requested = true;
     }
 
     pub fn evict_cached_path(&self, path: &str) {
-        self.state.lock().cache.remove(path);
+        let evicted = {
+            let mut st = self.state.lock();
+            st.cache.remove(path).inspect(|old| {
+                st.cache_bytes = st.cache_bytes.saturating_sub(old.bytes);
+            })
+        };
+        drop(evicted);
     }
 
     pub fn runtime_state(&self) -> SoundboardRuntimeState {
-        let st = self.state.lock();
-        let mut playing_progress = HashMap::new();
-        for v in &st.voices {
-            let len = v.samples.len().max(1) as f32;
-            let p = (v.cursor as f32 / len).clamp(0.0, 1.0);
-            playing_progress.insert(v.clip_id.clone(), p);
+        let (voice_snapshot, last_error) = {
+            let st = self.state.lock();
+            let vs: Vec<(String, f32)> = st
+                .voices
+                .iter()
+                .map(|v| {
+                    let len = v.samples.len().max(1) as f32;
+                    let p = (v.cursor as f32 / len).clamp(0.0, 1.0);
+                    (v.clip_id.clone(), p)
+                })
+                .collect();
+            (vs, st.last_error.clone())
+        };
+        let mut playing_progress = HashMap::with_capacity(voice_snapshot.len());
+        for (id, p) in voice_snapshot {
+            playing_progress.insert(id, p);
         }
         let apo_soundboard_ready = self
             .sb_ipc
@@ -174,15 +323,15 @@ impl SoundboardPlayer {
         SoundboardRuntimeState {
             playing_progress,
             apo_soundboard_ready,
-            last_error: st.last_error.clone(),
+            last_error,
         }
     }
 
     pub fn signal_stop(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
-        if let Some(ipc) = &self.sb_ipc {
-            ipc.clear();
-        }
+        let mut st = self.state.lock();
+        st.voices.clear();
+        st.clear_ipc_requested = true;
     }
 }
 
@@ -195,29 +344,89 @@ impl Drop for SoundboardPlayer {
     }
 }
 
-fn enqueue_voice(
-    state_arc: &Arc<Mutex<SharedState>>,
-    ipc_arc: &Option<Arc<MappedSoundboardIpc>>,
-    clip: SoundClip,
-    samples: Arc<Vec<f32>>,
-) {
-    let mut st = state_arc.lock();
-    if !st.overlap_sounds {
-        st.voices.clear();
-        if let Some(ipc) = ipc_arc {
-            ipc.clear();
+fn evict_lru_over_budget(st: &mut SharedState, to_drop: &mut Vec<CachedClip>) {
+    while st.cache_bytes > CACHE_MAX_BYTES && st.cache.len() > 1 {
+        let oldest_key = st
+            .cache
+            .iter()
+            .min_by_key(|(_, v)| v.last_used_seq)
+            .map(|(k, _)| k.clone());
+        let Some(key) = oldest_key else {
+            break;
+        };
+        if let Some(old) = st.cache.remove(&key) {
+            st.cache_bytes = st.cache_bytes.saturating_sub(old.bytes);
+            to_drop.push(old);
+        } else {
+            break;
         }
     }
+}
+
+fn enqueue_voice_locked(st: &mut SharedState, clip: SoundClip, samples: Arc<Vec<f32>>) {
+    if !st.overlap_sounds {
+        st.voices.clear();
+        st.clear_ipc_requested = true;
+    } else {
+        while st.voices.len() >= MAX_POLYPHONY_VOICES {
+            st.voices.remove(0);
+        }
+    }
+    let vol = if clip.volume.is_finite() {
+        clip.volume.clamp(0.0, 1.5)
+    } else {
+        1.0
+    };
     st.voices.push(PlayingVoice {
         clip_id: clip.id,
         samples,
         cursor: 0,
-        clip_volume: clip.volume.clamp(0.0, 1.5),
+        clip_volume: vol,
     });
+}
+
+#[inline]
+pub(crate) fn required_sample_buffer_samples(frames: usize, channels: usize) -> usize {
+    frames.saturating_mul(channels.max(1))
+}
+
+#[inline]
+pub(crate) fn scrub_sample(s: f32) -> f32 {
+    if s.is_finite() {
+        s.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Smooth C1-continuous `tanh` soft-knee bus limiter above `0.85` (ceiling `0.98`),
+/// preventing harsh digital clipping during polyphonic playback or gain boost.
+#[inline]
+pub(crate) fn soft_limit_sample(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    const KNEE: f32 = 0.85;
+    const CEIL: f32 = 0.98;
+    let a = x.abs();
+    if a <= KNEE {
+        x
+    } else {
+        let headroom = CEIL - KNEE;
+        let limited = KNEE + headroom * ((a - KNEE) / headroom).tanh();
+        x.signum() * limited
+    }
 }
 
 /// Decodes any supported audio file (WAV, MP3, OGG Vorbis, FLAC, AAC/M4A) into mono 48 kHz `f32`.
 pub fn decode_audio_to_48k_mono(path: &str) -> Result<Vec<f32>, String> {
+    decode_audio_to_48k_mono_limited(path, MAX_STUDIO_DURATION_SECS)
+}
+
+pub(crate) fn decode_audio_to_48k_mono_limited(
+    path: &str,
+    max_duration_secs: usize,
+) -> Result<Vec<f32>, String> {
     let file = File::open(path).map_err(|e| format!("File open failed: {e}"))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -242,61 +451,164 @@ pub fn decode_audio_to_48k_mono(path: &str) -> Result<Vec<f32>, String> {
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
         .ok_or_else(|| "No playable audio track found.".to_string())?;
     let track_id = track.id;
-    let src_sr = track.codec_params.sample_rate.unwrap_or(TARGET_SAMPLE_RATE);
+
+    if let Some(hdr_sr) = track.codec_params.sample_rate {
+        if !(MIN_DECODE_SAMPLE_RATE..=MAX_DECODE_SAMPLE_RATE).contains(&hdr_sr) {
+            return Err(format!("Unsupported audio sample rate: {hdr_sr} Hz."));
+        }
+    }
 
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("Codec initialization failed: {e}"))?;
 
+    let max_output_samples = max_duration_secs.saturating_mul(TARGET_SAMPLE_RATE as usize);
+    let mut mono_48k: Vec<f32> = Vec::new();
     let mut mono_src: Vec<f32> = Vec::new();
+    let mut current_sr: Option<u32> = None;
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut consecutive_decode_errs = 0usize;
+    let mut reset_count = 0usize;
 
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(SymphError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(SymphError::ResetRequired) => break,
-            Err(_) => break,
+            Err(SymphError::ResetRequired) => {
+                reset_count += 1;
+                if reset_count > MAX_STREAM_RESETS {
+                    return Err("Audio stream exceeded maximum reset count.".into());
+                }
+                decoder.reset();
+                continue;
+            }
+            Err(SymphError::IoError(e)) => {
+                return Err(format!("Audio read I/O error: {e}"));
+            }
+            Err(e) => {
+                if mono_src.is_empty() && mono_48k.is_empty() {
+                    return Err(format!("Audio demux error: {e}"));
+                }
+                break;
+            }
         };
         if packet.track_id() != track_id {
             continue;
         }
         let decoded = match decoder.decode(&packet) {
-            Ok(d) => d,
-            Err(SymphError::DecodeError(_)) => continue,
-            Err(_) => break,
+            Ok(d) => {
+                consecutive_decode_errs = 0;
+                d
+            }
+            Err(SymphError::DecodeError(e)) => {
+                consecutive_decode_errs += 1;
+                if consecutive_decode_errs > MAX_CONSECUTIVE_DECODE_ERRORS {
+                    return Err(format!("Corrupt audio stream: {e}"));
+                }
+                continue;
+            }
+            Err(SymphError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(format!("Audio decode error: {e}")),
         };
+
+        let frames = decoded.frames();
+        if frames == 0 {
+            continue;
+        }
 
         let spec = *decoded.spec();
         let ch = spec.channels.count().max(1);
-        let cap = decoded.capacity() as u64;
-        if sample_buf.as_ref().is_none_or(|b| b.capacity() < cap as usize) {
-            sample_buf = Some(SampleBuffer::<f32>::new(cap, spec));
+        let pkt_sr = spec.rate;
+        if !(MIN_DECODE_SAMPLE_RATE..=MAX_DECODE_SAMPLE_RATE).contains(&pkt_sr) {
+            return Err(format!("Unsupported decoded sample rate: {pkt_sr} Hz."));
+        }
+
+        // Handle mid-stream sample rate changes (e.g. chained OGG or HE-AAC SBR)
+        if let Some(prev_sr) = current_sr {
+            if prev_sr != pkt_sr && !mono_src.is_empty() {
+                flush_segment_to_48k(&mut mono_src, prev_sr, &mut mono_48k);
+            }
+        }
+        current_sr = Some(pkt_sr);
+
+        // Allocate SampleBuffer based on total interleaved SAMPLES (frames * channels),
+        // not frame count alone, preventing Symphonia assertion panics on variable-block packets.
+        let req_samples = required_sample_buffer_samples(frames, ch);
+        let alloc_frames = decoded.capacity().max(frames) as u64;
+        if sample_buf
+            .as_ref()
+            .is_none_or(|b| b.capacity() < req_samples)
+        {
+            sample_buf = Some(SampleBuffer::<f32>::new(alloc_frames, spec));
         }
         if let Some(buf) = &mut sample_buf {
             buf.copy_interleaved_ref(decoded);
             let samples = buf.samples();
             if ch == 1 {
-                mono_src.extend_from_slice(samples);
+                mono_src.reserve(samples.len());
+                for &s in samples {
+                    mono_src.push(scrub_sample(s));
+                }
             } else {
                 let inv_ch = 1.0 / ch as f32;
+                mono_src.reserve(samples.len() / ch);
                 for frame in samples.chunks_exact(ch) {
-                    let sum: f32 = frame.iter().copied().sum();
+                    let mut sum = 0.0_f32;
+                    for &s in frame {
+                        if s.is_finite() {
+                            sum += s;
+                        }
+                    }
                     mono_src.push((sum * inv_ch).clamp(-1.0, 1.0));
                 }
             }
         }
+
+        // Hard decoded-length cap inside loop to defeat decompression bombs / huge files
+        let pending_48k =
+            ((mono_src.len() as u128) * (TARGET_SAMPLE_RATE as u128)) / (pkt_sr as u128);
+        if (mono_48k.len() as u128).saturating_add(pending_48k) > max_output_samples as u128 {
+            return Err(format!(
+                "Audio file exceeds maximum supported length ({} min).",
+                (max_duration_secs / 60).max(1)
+            ));
+        }
     }
 
-    if mono_src.is_empty() {
+    if let Some(sr) = current_sr {
+        if mono_48k.is_empty() {
+            if mono_src.is_empty() {
+                return Err("Audio file contained no samples.".into());
+            }
+            if sr == TARGET_SAMPLE_RATE {
+                return Ok(mono_src);
+            }
+            let resampled = resample_linear(&mono_src, sr, TARGET_SAMPLE_RATE);
+            if resampled.is_empty() {
+                return Err("Audio resampling produced no samples.".into());
+            }
+            return Ok(resampled);
+        }
+        flush_segment_to_48k(&mut mono_src, sr, &mut mono_48k);
+    }
+
+    if mono_48k.is_empty() {
         return Err("Audio file contained no samples.".into());
     }
+    Ok(mono_48k)
+}
 
-    if src_sr == TARGET_SAMPLE_RATE {
-        return Ok(mono_src);
+fn flush_segment_to_48k(mono_src: &mut Vec<f32>, src_sr: u32, mono_48k: &mut Vec<f32>) {
+    if mono_src.is_empty() {
+        return;
     }
-
-    Ok(resample_linear(&mono_src, src_sr, TARGET_SAMPLE_RATE))
+    if src_sr == TARGET_SAMPLE_RATE {
+        mono_48k.extend_from_slice(mono_src);
+    } else {
+        let resampled = resample_linear(mono_src, src_sr, TARGET_SAMPLE_RATE);
+        mono_48k.extend_from_slice(&resampled);
+    }
+    mono_src.clear();
 }
 
 /// Normalizes a decoded mono clip to a consistent target loudness (-14 dBFS active RMS)
@@ -305,6 +617,13 @@ pub fn decode_audio_to_48k_mono(path: &str) -> Result<Vec<f32>, String> {
 pub fn normalize_clip_loudness(samples: &mut [f32]) {
     if samples.is_empty() {
         return;
+    }
+
+    // Scrub non-finite samples up front so NaN/Inf from corrupt float WAVs can never poison RMS/APO.
+    for s in samples.iter_mut() {
+        if !s.is_finite() {
+            *s = 0.0;
+        }
     }
 
     // Measure active RMS across 10 ms blocks (ignore near-silence < -50 dBFS so silent intros/outros don't skew gain)
@@ -341,7 +660,7 @@ pub fn normalize_clip_loudness(samples: &mut [f32]) {
     } else {
         (overall_sum_sq / samples.len() as f64).sqrt() as f32
     };
-    if rms < 1e-5 {
+    if !rms.is_finite() || rms < 1e-5 {
         return;
     }
 
@@ -370,11 +689,19 @@ pub fn normalize_clip_loudness(samples: &mut [f32]) {
 }
 
 fn resample_linear(src: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
-    if src.is_empty() || src_sr == 0 || dst_sr == 0 {
+    if src.is_empty()
+        || !(MIN_DECODE_SAMPLE_RATE..=MAX_DECODE_SAMPLE_RATE).contains(&src_sr)
+        || !(MIN_DECODE_SAMPLE_RATE..=MAX_DECODE_SAMPLE_RATE).contains(&dst_sr)
+    {
         return Vec::new();
     }
     let ratio = src_sr as f64 / dst_sr as f64;
-    let out_len = ((src.len() as f64) / ratio).round().max(1.0) as usize;
+    let out_len_f = ((src.len() as f64) / ratio).round().max(1.0);
+    let max_allowed = (MAX_STUDIO_DURATION_SECS * TARGET_SAMPLE_RATE as usize) as f64;
+    if !out_len_f.is_finite() || out_len_f > max_allowed {
+        return Vec::new();
+    }
+    let out_len = out_len_f as usize;
     let mut out = Vec::with_capacity(out_len);
     let max_idx = src.len() - 1;
     for i in 0..out_len {
@@ -382,7 +709,9 @@ fn resample_linear(src: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
         let idx = (pos as usize).min(max_idx);
         let next = (idx + 1).min(max_idx);
         let frac = (pos - idx as f64) as f32;
-        out.push(src[idx] * (1.0 - frac) + src[next] * frac);
+        let a = scrub_sample(src[idx]);
+        let b = scrub_sample(src[next]);
+        out.push(a * (1.0 - frac) + b * frac);
     }
     out
 }
@@ -393,6 +722,7 @@ struct LocalMonitorOut {
     client: windows::Win32::Media::Audio::IAudioClient,
     render: windows::Win32::Media::Audio::IAudioRenderClient,
     buf_frames: u32,
+    residual: VecDeque<f32>,
 }
 
 #[cfg(windows)]
@@ -438,7 +768,7 @@ impl LocalMonitorOut {
                 .Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
                     flags,
-                    400_000, // 40 ms buffer for glitch-free local monitoring
+                    1_000_000, // 100 ms buffer absorbs Windows 15.6 ms timer jitter cleanly
                     0,
                     &fmt,
                     None,
@@ -452,27 +782,47 @@ impl LocalMonitorOut {
                 client,
                 render,
                 buf_frames,
+                residual: VecDeque::with_capacity(BLOCK_FRAMES * 8),
             })
         }
     }
 
-    fn write_mono_to_stereo(&self, mono: &[f32], gain: f32) {
+    /// Queues mono samples into the residual ring and flushes into WASAPI.
+    /// Returns `false` if the WASAPI endpoint was invalidated/disconnected so the caller reopens it.
+    fn write_mono_to_stereo(&mut self, mono: &[f32], gain: f32) -> bool {
+        const MAX_RESIDUAL: usize = BLOCK_FRAMES * 8; // 80 ms cap
+        for &s in mono {
+            self.residual.push_back(soft_limit_sample(s * gain));
+        }
+        if self.residual.len() > MAX_RESIDUAL {
+            let drop_n = self.residual.len() - MAX_RESIDUAL;
+            self.residual.drain(..drop_n);
+        }
+        self.flush_residual()
+    }
+
+    fn flush_residual(&mut self) -> bool {
+        if self.residual.is_empty() {
+            return true;
+        }
         unsafe {
-            let padding = self.client.GetCurrentPadding().unwrap_or(0);
+            let Ok(padding) = self.client.GetCurrentPadding() else {
+                return false;
+            };
             let avail = self.buf_frames.saturating_sub(padding) as usize;
-            let n = mono.len().min(avail);
+            let n = self.residual.len().min(avail);
             if n == 0 {
-                return;
+                return true;
             }
-            if let Ok(dst_ptr) = self.render.GetBuffer(n as u32) {
-                let dst = std::slice::from_raw_parts_mut(dst_ptr as *mut f32, n * 2);
-                for (i, &s) in mono[..n].iter().enumerate() {
-                    let v = (s * gain).clamp(-1.0, 1.0);
-                    dst[i * 2] = v;
-                    dst[i * 2 + 1] = v;
-                }
-                let _ = self.render.ReleaseBuffer(n as u32, 0);
+            let Ok(dst_ptr) = self.render.GetBuffer(n as u32) else {
+                return false;
+            };
+            let dst = std::slice::from_raw_parts_mut(dst_ptr as *mut f32, n * 2);
+            for (i, v) in self.residual.drain(..n).enumerate() {
+                dst[i * 2] = v;
+                dst[i * 2 + 1] = v;
             }
+            self.render.ReleaseBuffer(n as u32, 0).is_ok()
         }
     }
 }
@@ -502,10 +852,7 @@ fn run_soundboard_loop(
 
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
-        let target_tick = match next_tick {
-            Some(t) => t,
-            None => now,
-        };
+        let target_tick = next_tick.unwrap_or(now);
         if now < target_tick {
             let rem = target_tick - now;
             thread::sleep(rem.min(Duration::from_millis(5)));
@@ -540,8 +887,11 @@ fn run_soundboard_loop(
                     for v in &mut st.voices {
                         let rem = v.samples.len().saturating_sub(v.cursor);
                         let n = rem.min(BLOCK_FRAMES);
-                        for i in 0..n {
-                            raw_mix[i] += v.samples[v.cursor + i] * v.clip_volume;
+                        for (dst, &src) in raw_mix[..n]
+                            .iter_mut()
+                            .zip(&v.samples[v.cursor..v.cursor + n])
+                        {
+                            *dst += src * v.clip_volume;
                         }
                         v.cursor += n;
                     }
@@ -557,7 +907,11 @@ fn run_soundboard_loop(
                 }
             };
 
+            // Sole-producer IPC clear: prevents cross-thread races between clear() and push_samples()
             if was_cleared {
+                if let Some(ipc) = &sb_ipc {
+                    ipc.clear();
+                }
                 #[cfg(windows)]
                 {
                     monitor_out = None;
@@ -574,8 +928,8 @@ fn run_soundboard_loop(
 
             // 1. Push POST-AI-NC / POST-GATE audio straight into jimpee_apo.dll (Discord/OBS/Games)
             if let Some(ipc) = &sb_ipc {
-                for i in 0..BLOCK_FRAMES {
-                    mic_buf[i] = (raw_mix[i] * mic_gain).clamp(-1.0, 1.0);
+                for (dst, &s) in mic_buf.iter_mut().zip(&raw_mix) {
+                    *dst = soft_limit_sample(s * mic_gain);
                 }
                 ipc.push_samples(&mic_buf);
             }
@@ -590,8 +944,10 @@ fn run_soundboard_loop(
                 if need_reopen {
                     monitor_out = LocalMonitorOut::open(mon_dev_id.as_deref());
                 }
-                if let Some(m) = &monitor_out {
-                    m.write_mono_to_stereo(&raw_mix, mon_gain);
+                if let Some(m) = &mut monitor_out {
+                    if !m.write_mono_to_stereo(&raw_mix, mon_gain) {
+                        monitor_out = None;
+                    }
                 }
             } else {
                 monitor_out = None;
@@ -602,6 +958,12 @@ fn run_soundboard_loop(
 
         if !produced_any {
             next_tick = None;
+            #[cfg(windows)]
+            if let Some(m) = &mut monitor_out {
+                if !m.flush_residual() {
+                    monitor_out = None;
+                }
+            }
             idle_ticks = idle_ticks.saturating_add(1);
             // Release WASAPI monitor device cleanly after ~0.5s idle so we hold 0 audio handles at rest
             if idle_ticks > 25 {
@@ -620,6 +982,10 @@ fn run_soundboard_loop(
             thread::sleep(Duration::from_millis(4));
         }
     }
+
+    if let Some(ipc) = &sb_ipc {
+        ipc.clear();
+    }
 }
 
 /// Opens a native Windows Explorer multi-file picker for Soundboard audio clips.
@@ -637,6 +1003,7 @@ pub fn pick_sound_files() -> Vec<String> {
             OFN_NOCHANGEDIR, OPENFILENAMEW,
         };
 
+        let _sta = StaComGuard::init_sta();
         let filter: Vec<u16> =
             "Audio Files (*.mp3;*.wav;*.ogg;*.flac;*.m4a)\0*.mp3;*.wav;*.ogg;*.flac;*.m4a\0All Files (*.*)\0*.*\0\0"
                 .encode_utf16()
@@ -717,5 +1084,86 @@ mod tests {
             "Expected loud clip normalized near -14 dBFS (~0.20), got {l_rms}"
         );
         assert!(peak(&quiet) <= 0.90 && peak(&loud) <= 0.90);
+    }
+
+    #[test]
+    fn normalize_scrubs_nan_and_inf_samples() {
+        let mut buf = vec![0.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.2];
+        normalize_clip_loudness(&mut buf);
+        assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 0.90));
+    }
+
+    #[test]
+    fn resample_linear_rejects_extreme_sample_rates_and_sanitizes_nan() {
+        let src = vec![0.25_f32; 1000];
+        // Extreme 1 Hz or 0 Hz sample rate must never allocate gigabytes
+        assert!(resample_linear(&src, 0, 48_000).is_empty());
+        assert!(resample_linear(&src, 1, 48_000).is_empty());
+        assert!(resample_linear(&src, u32::MAX, 48_000).is_empty());
+
+        let dirty = vec![0.0, f32::NAN, 0.5, f32::INFINITY];
+        let out = resample_linear(&dirty, 24_000, 48_000);
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn soft_limiter_stays_smooth_and_bounded() {
+        assert_eq!(soft_limit_sample(0.5), 0.5);
+        assert_eq!(soft_limit_sample(-0.85), -0.85);
+        assert_eq!(soft_limit_sample(f32::NAN), 0.0);
+        assert_eq!(soft_limit_sample(f32::INFINITY), 0.0);
+        for &x in &[0.9_f32, 1.5, 4.0, 20.0, -3.5] {
+            let y = soft_limit_sample(x);
+            assert!(y.is_finite());
+            assert!(y.abs() > 0.85 && y.abs() <= 0.981, "x={x} -> y={y}");
+            assert_eq!(y.signum(), x.signum());
+        }
+    }
+
+    #[test]
+    fn sample_buffer_sizing_accounts_for_channels() {
+        // Stereo packet growing from 256 frames (512 samples) to 512 frames (1024 samples)
+        let prev_buf_capacity_samples = required_sample_buffer_samples(256, 2);
+        let next_required_samples = required_sample_buffer_samples(512, 2);
+        assert_eq!(prev_buf_capacity_samples, 512);
+        assert_eq!(next_required_samples, 1024);
+        assert!(prev_buf_capacity_samples < next_required_samples);
+    }
+
+    #[test]
+    fn polyphony_cap_steals_oldest_voice() {
+        let mut st = SharedState {
+            voices: Vec::new(),
+            cache: HashMap::new(),
+            cache_bytes: 0,
+            lru_seq: 0,
+            play_gen: 0,
+            norm_gen: 0,
+            in_flight: HashMap::new(),
+            mic_volume: 1.0,
+            monitor_volume: 1.0,
+            monitor_enabled: false,
+            overlap_sounds: true,
+            normalize_volume: true,
+            monitor_device_id: None,
+            last_error: String::new(),
+            clear_ipc_requested: false,
+        };
+        let pcm = Arc::new(vec![0.1_f32; 480]);
+        for i in 0..20 {
+            let clip = SoundClip {
+                id: format!("c{i}"),
+                name: format!("Clip {i}"),
+                path: format!("p{i}.wav"),
+                volume: 1.0,
+                hotkey: String::new(),
+                color_index: 0,
+            };
+            enqueue_voice_locked(&mut st, clip, pcm.clone());
+        }
+        assert_eq!(st.voices.len(), MAX_POLYPHONY_VOICES);
+        assert_eq!(st.voices.first().unwrap().clip_id, "c8");
+        assert_eq!(st.voices.last().unwrap().clip_id, "c19");
     }
 }

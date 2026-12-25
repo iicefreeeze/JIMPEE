@@ -1,14 +1,17 @@
 use crate::com::ComGuard;
-use crate::studio::check_studio_tools;
+use crate::studio::{
+    assign_child_to_kill_job, check_studio_tools, clamp_trim_range, find_ffprobe_path,
+    next_unique_id, run_cmd_output_in_job, terminate_process_by_pid, TempFileGuard,
+};
 use audio_core::ClipsConfig;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +22,7 @@ const AUDIO_SR: u32 = 48_000;
 const AUDIO_CH: usize = 2;
 const BLOCK_FRAMES: usize = 480; // 10 ms @ 48 kHz
 const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
+const STDERR_RING_CAP: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct GpuEncoderInfo {
@@ -48,7 +52,35 @@ pub struct ClipsRuntimeState {
     pub last_saved_path: String,
 }
 
-static CACHED_GPU_ENCODER: OnceLock<GpuEncoderInfo> = OnceLock::new();
+/// Dynamic GPU encoder cache — only populated once FFmpeg is actually installed so installing
+/// FFmpeg at runtime automatically unlocks hardware NVENC/AMF/QSV detection.
+static CACHED_GPU_ENCODER: Mutex<Option<GpuEncoderInfo>> = Mutex::new(None);
+
+pub(crate) fn invalidate_gpu_encoder_cache() {
+    *CACHED_GPU_ENCODER.lock() = None;
+}
+
+struct TempDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+}
 
 /// Default output folder for saved game clips (`%USERPROFILE%\Videos\JIMPEE Clips`).
 pub fn clips_output_dir(custom_dir: &str) -> PathBuf {
@@ -73,6 +105,17 @@ pub fn clips_buffer_dir() -> PathBuf {
     p
 }
 
+/// Isolated snapshot staging directory (`%LOCALAPPDATA%\JIMPEE\clips_snapshots`) so
+/// `cleanup_buffer_dir` on replay stop/restart can never delete an in-flight `save_replay()`.
+fn clips_snapshots_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let p = base.join("JIMPEE").join("clips_snapshots");
+    let _ = fs::create_dir_all(&p);
+    p
+}
+
 /// Thumbnail cache folder (`%LOCALAPPDATA%\JIMPEE\clips_thumbs`).
 pub fn clips_thumbs_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
@@ -83,64 +126,72 @@ pub fn clips_thumbs_dir() -> PathBuf {
     p
 }
 
+fn cpu_fallback_encoder() -> GpuEncoderInfo {
+    GpuEncoderInfo {
+        codec: "libx264".into(),
+        label: "CPU x264 (Fallback)".into(),
+        is_hardware: false,
+    }
+}
+
 /// Probes available GPU hardware encoders (`h264_nvenc` -> `h264_amf` -> `h264_qsv` -> `libx264`).
+/// Never permanently caches `"FFmpeg not installed"` so installing FFmpeg at runtime works immediately.
 pub fn detect_gpu_encoder() -> GpuEncoderInfo {
-    CACHED_GPU_ENCODER
-        .get_or_init(|| {
-            let tools = check_studio_tools();
-            let Some(ffmpeg) = tools.ffmpeg_path else {
-                return GpuEncoderInfo {
-                    codec: "libx264".into(),
-                    label: "FFmpeg not installed".into(),
-                    is_hardware: false,
-                };
+    if let Some(cached) = CACHED_GPU_ENCODER.lock().clone() {
+        return cached;
+    }
+
+    let tools = check_studio_tools();
+    let Some(ffmpeg) = tools.ffmpeg_path else {
+        return GpuEncoderInfo {
+            codec: "libx264".into(),
+            label: "FFmpeg not installed".into(),
+            is_hardware: false,
+        };
+    };
+
+    let candidates = [
+        ("h264_nvenc", "NVIDIA NVENC GPU", true),
+        ("h264_amf", "AMD AMF GPU", true),
+        ("h264_qsv", "Intel QuickSync GPU", true),
+    ];
+
+    let mut detected = cpu_fallback_encoder();
+    for (codec, label, hw) in candidates {
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=256x144:d=0.1",
+            "-frames:v",
+            "2",
+            "-c:v",
+            codec,
+            "-f",
+            "null",
+            "-",
+        ]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if run_cmd_output_in_job(&mut cmd).is_ok_and(|o| o.status.success()) {
+            detected = GpuEncoderInfo {
+                codec: codec.into(),
+                label: label.into(),
+                is_hardware: hw,
             };
+            break;
+        }
+    }
 
-            let candidates = [
-                ("h264_nvenc", "NVIDIA NVENC GPU", true),
-                ("h264_amf", "AMD AMF GPU", true),
-                ("h264_qsv", "Intel QuickSync GPU", true),
-            ];
-
-            for (codec, label, hw) in candidates {
-                let mut cmd = Command::new(&ffmpeg);
-                cmd.args([
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "color=c=black:s=256x144:d=0.1",
-                    "-frames:v",
-                    "2",
-                    "-c:v",
-                    codec,
-                    "-f",
-                    "null",
-                    "-",
-                ]);
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    cmd.creation_flags(CREATE_NO_WINDOW);
-                }
-                if cmd.status().is_ok_and(|s| s.success()) {
-                    return GpuEncoderInfo {
-                        codec: codec.into(),
-                        label: label.into(),
-                        is_hardware: hw,
-                    };
-                }
-            }
-
-            GpuEncoderInfo {
-                codec: "libx264".into(),
-                label: "CPU x264 (Fallback)".into(),
-                is_hardware: false,
-            }
-        })
-        .clone()
+    *CACHED_GPU_ENCODER.lock() = Some(detected.clone());
+    detected
 }
 
 fn quality_params(quality: &str) -> (u32, u32, u32) {
@@ -224,6 +275,8 @@ fn build_video_encoder_args(enc: &GpuEncoderInfo, fps: u32, quality: &str) -> Ve
             format!("{}M", max_mbps * 2),
             "-g".into(),
             gop,
+            "-sc_threshold".into(),
+            "0".into(),
             "-pix_fmt".into(),
             "yuv420p".into(),
         ],
@@ -289,13 +342,16 @@ impl WasapiStreamCapture {
         }
     }
 
-    fn drain_into(&self, queue: &mut VecDeque<f32>, max_samples: usize) {
+    /// Drains available WASAPI packets into `queue`.
+    /// Returns `false` if the WASAPI endpoint was invalidated/disconnected so the supervisor reopens it.
+    fn drain_into(&self, queue: &mut VecDeque<f32>, max_samples: usize) -> bool {
         use windows::Win32::Media::Audio::AUDCLNT_BUFFERFLAGS_SILENT;
         unsafe {
             loop {
                 let pkt = match self.capture.GetNextPacketSize() {
                     Ok(n) if n > 0 => n,
-                    _ => break,
+                    Ok(_) => break,
+                    Err(_) => return false,
                 };
                 let mut data_ptr = std::ptr::null_mut();
                 let mut frames = 0u32;
@@ -305,7 +361,7 @@ impl WasapiStreamCapture {
                     .GetBuffer(&mut data_ptr, &mut frames, &mut flags, None, None)
                     .is_err()
                 {
-                    break;
+                    return false;
                 }
                 let n_samples = frames as usize * AUDIO_CH;
                 if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null() {
@@ -314,19 +370,22 @@ impl WasapiStreamCapture {
                     }
                 } else {
                     let slice = std::slice::from_raw_parts(data_ptr as *const f32, n_samples);
-                    queue.extend(slice.iter().copied());
+                    queue.extend(slice.iter().map(|&s| if s.is_finite() { s } else { 0.0 }));
                 }
-                let _ = self.capture.ReleaseBuffer(frames);
+                if self.capture.ReleaseBuffer(frames).is_err() {
+                    return false;
+                }
                 if pkt == 0 {
                     break;
                 }
             }
-            // Prevent latency buildup if Windows bursts packets
+            // Prevent latency buildup if Windows bursts packets (keep stereo frame alignment!)
             if queue.len() > max_samples {
-                let drop_n = queue.len() - max_samples;
+                let drop_n = (queue.len() - max_samples) & !1;
                 queue.drain(..drop_n);
             }
         }
+        true
     }
 }
 
@@ -402,8 +461,12 @@ pub fn play_clip_saved_chime(device_id: Option<String>) {
                     {
                         return;
                     }
-                    let Ok(buf_frames) = client.GetBufferSize() else { return };
-                    let Ok(render) = client.GetService::<IAudioRenderClient>() else { return };
+                    let Ok(buf_frames) = client.GetBufferSize() else {
+                        return;
+                    };
+                    let Ok(render) = client.GetService::<IAudioRenderClient>() else {
+                        return;
+                    };
 
                     // Soft two-note chime: G5 (784 Hz, 70ms) -> C6 (1046.5 Hz, 110ms)
                     let total_frames = ((0.18 * AUDIO_SR as f32) as usize).min(buf_frames as usize);
@@ -457,6 +520,7 @@ pub struct ClipRecorder {
     want_active: Arc<AtomicBool>,
     restart_req: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    active_ffmpeg_pid: Arc<AtomicU32>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -470,6 +534,7 @@ impl ClipRecorder {
         let want_active = Arc::new(AtomicBool::new(initial_cfg.enabled));
         let restart_req = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let active_ffmpeg_pid = Arc::new(AtomicU32::new(0));
         let shared = Arc::new(Mutex::new(RecorderShared {
             config: initial_cfg.clone(),
             desktop_device_id,
@@ -485,10 +550,11 @@ impl ClipRecorder {
         let wa = want_active.clone();
         let rr = restart_req.clone();
         let sf = stop_flag.clone();
+        let pid_arc = active_ffmpeg_pid.clone();
 
         let handle = thread::Builder::new()
             .name("jimpee-clip-replay".into())
-            .spawn(move || run_replay_supervisor(sh, wa, rr, sf))
+            .spawn(move || run_replay_supervisor(sh, wa, rr, sf, pid_arc))
             .ok();
 
         Self {
@@ -496,6 +562,7 @@ impl ClipRecorder {
             want_active,
             restart_req,
             stop_flag,
+            active_ffmpeg_pid,
             handle,
         }
     }
@@ -523,7 +590,11 @@ impl ClipRecorder {
         let sh = self.shared.lock();
         let buffered_seconds = if sh.running {
             sh.started_at
-                .map(|t| t.elapsed().as_secs_f32().min(sh.config.buffer_seconds as f32))
+                .map(|t| {
+                    t.elapsed()
+                        .as_secs_f32()
+                        .min(sh.config.buffer_seconds as f32)
+                })
                 .unwrap_or(0.0)
         } else {
             0.0
@@ -549,14 +620,16 @@ impl ClipRecorder {
         };
 
         let tools = check_studio_tools();
-        let ffmpeg = tools
-            .ffmpeg_path
-            .ok_or_else(|| "FFmpeg not installed. Open Studio -> Install Tools first.".to_string())?;
+        let ffmpeg = tools.ffmpeg_path.ok_or_else(|| {
+            "FFmpeg not installed. Open Studio -> Install Tools first.".to_string()
+        })?;
 
         let buf_dir = clips_buffer_dir();
         let m3u8_path = buf_dir.join("buffer.m3u8");
         if !m3u8_path.exists() {
-            return Err("Replay buffer is still warming up (wait ~3 seconds and try again).".into());
+            return Err(
+                "Replay buffer is still warming up (wait ~3 seconds and try again).".into(),
+            );
         }
 
         let m3u8_text = fs::read_to_string(&m3u8_path)
@@ -565,7 +638,12 @@ impl ClipRecorder {
             .lines()
             .map(|l| l.trim())
             .filter(|l| !l.is_empty() && !l.starts_with('#') && l.ends_with(".ts"))
-            .map(String::from)
+            .filter_map(|l| {
+                Path::new(l)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(String::from)
+            })
             .collect();
 
         if segs.is_empty() {
@@ -573,24 +651,23 @@ impl ClipRecorder {
         }
 
         // Keep at most the requested buffer duration (each segment = 2s)
-        let max_segs = ((cfg.buffer_seconds.max(4) + 1) / 2) as usize;
+        let max_segs = cfg.buffer_seconds.max(4).div_ceil(2) as usize;
         if segs.len() > max_segs {
             segs = segs[segs.len() - max_segs..].to_vec();
         }
 
-        // Atomically snapshot segments before concat so FFmpeg's delete_segments cannot race us
-        let stamp_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let snap_dir = buf_dir.join(format!("snap_{stamp_ms}"));
-        fs::create_dir_all(&snap_dir).map_err(|e| format!("Failed to create snapshot dir: {e}"))?;
+        // Stage snapshot OUTSIDE `clips_buffer_dir()` so replay restart/cleanup can never race it,
+        // wrapped in an RAII guard so partial/error paths never leak disk space.
+        let uid = next_unique_id();
+        let snap_guard = TempDirGuard::new(clips_snapshots_dir().join(format!("snap_{uid}")));
+        fs::create_dir_all(snap_guard.path())
+            .map_err(|e| format!("Failed to create snapshot dir: {e}"))?;
 
         let mut list_content = String::new();
         let mut copied = 0usize;
         for seg in &segs {
             let src = buf_dir.join(seg);
-            let dst = snap_dir.join(seg);
+            let dst = snap_guard.path().join(seg);
             if src.exists() && fs::copy(&src, &dst).is_ok() {
                 let escaped = dst.to_string_lossy().replace('\'', "'\\''");
                 list_content.push_str(&format!("file '{escaped}'\n"));
@@ -599,16 +676,16 @@ impl ClipRecorder {
         }
 
         if copied == 0 {
-            let _ = fs::remove_dir_all(&snap_dir);
             return Err("No valid replay segments were ready yet.".into());
         }
 
-        let list_path = snap_dir.join("concat.txt");
+        let list_path = snap_guard.path().join("concat.txt");
         fs::write(&list_path, &list_content).map_err(|e| e.to_string())?;
 
         let out_dir = clips_output_dir(&cfg.output_dir);
         let ts_label = format_local_timestamp();
-        let out_mp4 = out_dir.join(format!("JIMPEE_Clip_{ts_label}.mp4"));
+        let out_mp4 = unique_clip_path(&out_dir, &format!("JIMPEE_Clip_{ts_label}"));
+        let mut tmp_mp4 = TempFileGuard::new(out_dir.join(format!(".replay_{uid}.tmp.mp4")));
 
         let mut cmd = Command::new(&ffmpeg);
         cmd.args([
@@ -626,7 +703,7 @@ impl ClipRecorder {
             "copy",
             "-movflags",
             "+faststart",
-            &out_mp4.to_string_lossy(),
+            &tmp_mp4.path().to_string_lossy(),
         ]);
         #[cfg(windows)]
         {
@@ -634,10 +711,9 @@ impl ClipRecorder {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let out = cmd
-            .output()
+        let out = run_cmd_output_in_job(&mut cmd)
             .map_err(|e| format!("FFmpeg replay stitch failed: {e}"))?;
-        let _ = fs::remove_dir_all(&snap_dir);
+        drop(snap_guard);
 
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -647,6 +723,10 @@ impl ClipRecorder {
                 stderr
             });
         }
+
+        fs::rename(tmp_mp4.path(), &out_mp4)
+            .map_err(|e| format!("Failed to finalize saved clip: {e}"))?;
+        tmp_mp4.disarm();
 
         if cfg.save_sound {
             play_clip_saved_chime(desktop_dev);
@@ -667,9 +747,33 @@ impl Drop for ClipRecorder {
     fn drop(&mut self) {
         self.signal_stop();
         if let Some(h) = self.handle.take() {
+            // Give the supervisor up to 900 ms for graceful FFmpeg EOF exit; if a GPU driver
+            // hung FFmpeg and stalled stdin write_all, forcibly terminate FFmpeg so Drop never hangs.
+            let deadline = Instant::now() + Duration::from_millis(900);
+            while !h.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            if !h.is_finished() {
+                let pid = self.active_ffmpeg_pid.swap(0, Ordering::AcqRel);
+                terminate_process_by_pid(pid);
+            }
             let _ = h.join();
         }
     }
+}
+
+fn unique_clip_path(out_dir: &Path, base_stem: &str) -> PathBuf {
+    let first = out_dir.join(format!("{base_stem}.mp4"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..=9999 {
+        let cand = out_dir.join(format!("{base_stem}_{n}.mp4"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    out_dir.join(format!("{base_stem}_{}.mp4", next_unique_id()))
 }
 
 fn cleanup_buffer_dir(dir: &Path) {
@@ -693,7 +797,7 @@ fn spawn_ffmpeg_replay(
 ) -> Result<Child, String> {
     cleanup_buffer_dir(buf_dir);
     let fps = if cfg.fps <= 30 { 30 } else { 60 };
-    let seg_count = ((cfg.buffer_seconds.max(10) + 1) / 2) + 2; // +2 segments safety margin
+    let seg_count = cfg.buffer_seconds.max(10).div_ceil(2) + 2; // +2 segments safety margin
     let vf = match cfg.max_height {
         720 => "hwdownload,format=bgra,scale=-2:'min(720,ih)'",
         1080 => "hwdownload,format=bgra,scale=-2:'min(1080,ih)'",
@@ -756,8 +860,53 @@ fn spawn_ffmpeg_replay(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    cmd.spawn()
-        .map_err(|e| format!("Failed to start GPU clip recorder: {e}"))
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start GPU clip recorder: {e}"))?;
+    assign_child_to_kill_job(&child);
+    Ok(child)
+}
+
+/// Continuously drains FFmpeg's stderr pipe into a bounded 4 KB tail ring buffer so Windows'
+/// 4 KB anonymous pipe can NEVER fill up and deadlock FFmpeg / `stdin.write_all`.
+fn spawn_bounded_stderr_drain(stderr: std::process::ChildStderr) -> Option<JoinHandle<String>> {
+    thread::Builder::new()
+        .name("jimpee-clip-stderr".into())
+        .spawn(move || {
+            let mut pipe = stderr;
+            let mut ring: VecDeque<u8> = VecDeque::with_capacity(STDERR_RING_CAP);
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = pipe.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                for &b in &buf[..n] {
+                    if ring.len() == STDERR_RING_CAP {
+                        ring.pop_front();
+                    }
+                    ring.push_back(b);
+                }
+            }
+            let bytes: Vec<u8> = ring.into_iter().collect();
+            String::from_utf8_lossy(&bytes).trim().to_string()
+        })
+        .ok()
+}
+
+fn sleep_interruptible(
+    dur: Duration,
+    stop_flag: &AtomicBool,
+    want_active: &AtomicBool,
+    restart_req: &AtomicBool,
+) {
+    let deadline = Instant::now() + dur;
+    while Instant::now() < deadline
+        && !stop_flag.load(Ordering::Relaxed)
+        && want_active.load(Ordering::Relaxed)
+        && !restart_req.load(Ordering::Relaxed)
+    {
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn run_replay_supervisor(
@@ -765,11 +914,16 @@ fn run_replay_supervisor(
     want_active: Arc<AtomicBool>,
     restart_req: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    active_ffmpeg_pid: Arc<AtomicU32>,
 ) {
     let _com = ComGuard::init_mta();
+    let mut consecutive_fast_failures = 0u32;
+    let mut force_cpu_fallback = false;
 
     while !stop_flag.load(Ordering::Relaxed) {
         if !want_active.load(Ordering::Relaxed) {
+            consecutive_fast_failures = 0;
+            force_cpu_fallback = false;
             {
                 let mut sh = shared.lock();
                 sh.running = false;
@@ -779,75 +933,117 @@ fn run_replay_supervisor(
             continue;
         }
 
-        restart_req.store(false, Ordering::Relaxed);
+        if restart_req.swap(false, Ordering::Relaxed) {
+            consecutive_fast_failures = 0;
+            force_cpu_fallback = false;
+        }
+
         let tools = check_studio_tools();
         let Some(ffmpeg) = tools.ffmpeg_path else {
             {
                 let mut sh = shared.lock();
                 sh.running = false;
-                sh.last_error = "FFmpeg is required for Instant Replay (install in Studio tab).".into();
+                sh.last_error =
+                    "FFmpeg is required for Instant Replay (install in Studio tab).".into();
             }
             want_active.store(false, Ordering::Relaxed);
             continue;
         };
 
+        // Re-probe GPU encoder dynamically so installing FFmpeg in-app immediately upgrades from fallback
+        let detected_enc = if force_cpu_fallback {
+            cpu_fallback_encoder()
+        } else {
+            detect_gpu_encoder()
+        };
+
         let (cfg, desktop_dev, mic_dev, enc) = {
-            let sh = shared.lock();
+            let mut sh = shared.lock();
+            sh.encoder = detected_enc.clone();
             (
                 sh.config.clone(),
                 sh.desktop_device_id.clone(),
                 sh.mic_device_id.clone(),
-                sh.encoder.clone(),
+                detected_enc,
             )
         };
         let buf_dir = clips_buffer_dir();
+
+        // Open WASAPI audio capture BEFORE spawning FFmpeg so audio starts aligned with ddagrab
+        #[cfg(windows)]
+        let mut desktop_cap = if cfg.capture_desktop_audio {
+            WasapiStreamCapture::open(true, desktop_dev.as_deref())
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let mut mic_cap = if cfg.capture_mic_audio {
+            WasapiStreamCapture::open(false, mic_dev.as_deref())
+        } else {
+            None
+        };
 
         let mut child = match spawn_ffmpeg_replay(&ffmpeg, &enc, &cfg, &buf_dir) {
             Ok(c) => c,
             Err(e) => {
                 shared.lock().last_error = e;
-                thread::sleep(Duration::from_secs(2));
+                sleep_interruptible(
+                    Duration::from_secs(2),
+                    &stop_flag,
+                    &want_active,
+                    &restart_req,
+                );
                 continue;
             }
         };
+        active_ffmpeg_pid.store(child.id(), Ordering::Release);
+
+        // Drain stderr on a dedicated bounded thread so the 4 KB Windows pipe NEVER deadlocks
+        let stderr_handle = child.stderr.take().and_then(spawn_bounded_stderr_drain);
 
         let mut stdin = match child.stdin.take() {
             Some(s) => s,
             None => {
                 let _ = child.kill();
                 let _ = child.wait();
+                active_ffmpeg_pid.store(0, Ordering::Release);
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
                 continue;
             }
         };
 
+        let session_started = Instant::now();
         {
             let mut sh = shared.lock();
             sh.running = true;
-            sh.started_at = Some(Instant::now());
-            sh.last_error.clear();
+            sh.started_at = Some(session_started);
+            if consecutive_fast_failures == 0 {
+                sh.last_error.clear();
+            }
         }
-
-        #[cfg(windows)]
-        let desktop_cap = if cfg.capture_desktop_audio {
-            WasapiStreamCapture::open(true, desktop_dev.as_deref())
-        } else {
-            None
-        };
-        #[cfg(windows)]
-        let mic_cap = if cfg.capture_mic_audio {
-            WasapiStreamCapture::open(false, mic_dev.as_deref())
-        } else {
-            None
-        };
-        #[cfg(not(windows))]
-        let _ = (desktop_dev, mic_dev);
 
         let mut desk_q: VecDeque<f32> = VecDeque::with_capacity(BLOCK_FRAMES * AUDIO_CH * 8);
         let mut mic_q: VecDeque<f32> = VecDeque::with_capacity(BLOCK_FRAMES * AUDIO_CH * 8);
         let max_q = BLOCK_FRAMES * AUDIO_CH * 10; // cap 100 ms max audio queue
         let mut pcm_bytes = vec![0u8; BLOCK_FRAMES * AUDIO_CH * 2];
 
+        // Flush any pre-spawn WASAPI samples so initial A/V offset stays tight
+        #[cfg(windows)]
+        {
+            if let Some(d) = &desktop_cap {
+                let _ = d.drain_into(&mut desk_q, max_q);
+                desk_q.clear();
+            }
+            if let Some(m) = &mic_cap {
+                let _ = m.drain_into(&mut mic_q, max_q);
+                mic_q.clear();
+            }
+        }
+
         let mut next_tick = Instant::now();
+        let mut last_reopen_try = Instant::now();
         let mut pipe_ok = true;
 
         while !stop_flag.load(Ordering::Relaxed)
@@ -862,28 +1058,56 @@ fn run_replay_supervisor(
                 continue;
             }
 
-            let (desk_vol, mic_vol, use_desk, use_mic) = {
+            let (desk_vol, mic_vol, use_desk, use_mic, cur_desk_dev, cur_mic_dev) = {
                 let sh = shared.lock();
                 (
                     sh.config.desktop_volume.clamp(0.0, 1.5),
                     sh.config.mic_volume.clamp(0.0, 1.5),
                     sh.config.capture_desktop_audio,
                     sh.config.capture_mic_audio,
+                    sh.desktop_device_id.clone(),
+                    sh.mic_device_id.clone(),
                 )
             };
 
-            // Drift-free 10ms catch-up (up to 4 blocks) keeps A/V locked on Windows' 15.6ms timer
-            for _ in 0..4 {
-                if next_tick > now {
-                    break;
+            // Auto-recover if a headset/mic was unplugged or newly enabled
+            #[cfg(windows)]
+            if last_reopen_try.elapsed() >= Duration::from_secs(1) {
+                let mut tried = false;
+                if use_desk && desktop_cap.is_none() {
+                    desktop_cap = WasapiStreamCapture::open(true, cur_desk_dev.as_deref());
+                    tried = true;
                 }
+                if use_mic && mic_cap.is_none() {
+                    mic_cap = WasapiStreamCapture::open(false, cur_mic_dev.as_deref());
+                    tried = true;
+                }
+                if tried {
+                    last_reopen_try = Instant::now();
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = (&cur_desk_dev, &cur_mic_dev, &mut last_reopen_try);
+
+            // Drift-free 10ms catch-up (up to 50 blocks = 500 ms on OS stalls) so raw PCM sample
+            // count on pipe:0 stays locked to ddagrab wall-clock instead of silently skipping ahead.
+            let mut blocks_written = 0usize;
+            while next_tick <= now && blocks_written < 50 {
                 #[cfg(windows)]
                 {
                     if let Some(d) = &desktop_cap {
-                        d.drain_into(&mut desk_q, max_q);
+                        if !d.drain_into(&mut desk_q, max_q) {
+                            desktop_cap = None;
+                            desk_q.clear();
+                            last_reopen_try = Instant::now();
+                        }
                     }
                     if let Some(m) = &mic_cap {
-                        m.drain_into(&mut mic_q, max_q);
+                        if !m.drain_into(&mut mic_q, max_q) {
+                            mic_cap = None;
+                            mic_q.clear();
+                            last_reopen_try = Instant::now();
+                        }
                     }
                 }
 
@@ -913,9 +1137,10 @@ fn run_replay_supervisor(
                     break;
                 }
                 next_tick += Duration::from_millis(10);
+                blocks_written += 1;
             }
 
-            if next_tick + Duration::from_millis(60) < now {
+            if next_tick + Duration::from_millis(500) < now {
                 next_tick = now + Duration::from_millis(10);
             }
             thread::sleep(Duration::from_millis(4));
@@ -936,6 +1161,11 @@ fn run_replay_supervisor(
             let _ = child.kill();
             let _ = child.wait();
         }
+        active_ffmpeg_pid.store(0, Ordering::Release);
+
+        let stderr_tail = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
 
         {
             let mut sh = shared.lock();
@@ -944,8 +1174,50 @@ fn run_replay_supervisor(
         }
 
         if !pipe_ok && want_active.load(Ordering::Relaxed) && !stop_flag.load(Ordering::Relaxed) {
-            // Brief backoff on display mode / fullscreen switch before auto-restarting capture
-            thread::sleep(Duration::from_millis(500));
+            let last_line = stderr_tail
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("FFmpeg replay process exited unexpectedly")
+                .trim()
+                .to_string();
+
+            if session_started.elapsed() < Duration::from_secs(5) {
+                consecutive_fast_failures += 1;
+                if enc.is_hardware && consecutive_fast_failures >= 2 && !force_cpu_fallback {
+                    force_cpu_fallback = true;
+                    shared.lock().last_error = format!(
+                        "GPU encoder ({}) failed ({last_line}); switching to CPU x264 fallback.",
+                        enc.label
+                    );
+                } else {
+                    shared.lock().last_error = format!("Replay capture error: {last_line}");
+                }
+
+                if consecutive_fast_failures >= 6 {
+                    want_active.store(false, Ordering::Relaxed);
+                    shared.lock().last_error =
+                        format!("Instant Replay paused after repeated errors: {last_line}");
+                    continue;
+                }
+
+                let backoff_ms = (500u64 << (consecutive_fast_failures - 1).min(4)).min(8000);
+                sleep_interruptible(
+                    Duration::from_millis(backoff_ms),
+                    &stop_flag,
+                    &want_active,
+                    &restart_req,
+                );
+            } else {
+                // Ran cleanly for >= 5s (e.g. fullscreen/display mode switch): brief recovery pause
+                consecutive_fast_failures = 0;
+                sleep_interruptible(
+                    Duration::from_millis(500),
+                    &stop_flag,
+                    &want_active,
+                    &restart_req,
+                );
+            }
         }
     }
 
@@ -956,64 +1228,113 @@ fn run_replay_supervisor(
 // Clip Gallery, Thumbnails & 1-Click Discord (< 10 MB) GPU Compressor
 // ============================================================================
 
+/// Formats local wall-clock time as `YYYYMMDD_HHMMSS` using Win32 `GetLocalTime` (< 1 µs,
+/// zero PowerShell subprocess spawn on the clip-save hot path).
 fn format_local_timestamp() -> String {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        if let Ok(out) = Command::new("powershell.exe")
-            .args(["-NoProfile", "-Command", "Get-Date -Format 'yyyyMMdd_HHmmss'"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if s.len() >= 14 {
-                return s;
-            }
-        }
+        use windows::Win32::System::SystemInformation::GetLocalTime;
+        let st = unsafe { GetLocalTime() };
+        format!(
+            "{:04}{:02}{:02}_{:02}{:02}{:02}",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+        )
     }
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!("{secs}")
+    #[cfg(not(windows))]
+    {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("{secs}")
+    }
 }
 
-fn probe_duration_sec(path: &Path) -> f32 {
-    let tools = check_studio_tools();
-    let Some(ffmpeg) = tools.ffmpeg_path else {
-        return 0.0;
-    };
-    let ffprobe = ffmpeg
-        .parent()
-        .map(|d| d.join("ffprobe.exe"))
-        .filter(|p| p.exists());
-    let Some(ffprobe) = ffprobe else {
-        return 0.0;
-    };
-    let mut cmd = Command::new(ffprobe);
-    cmd.args([
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        &path.to_string_lossy(),
-    ]);
+/// Parses `Duration: HH:MM:SS.xx` from `ffmpeg -i` stderr output as a fallback when `ffprobe.exe` is missing.
+pub(crate) fn parse_ffmpeg_duration_stderr(stderr: &str) -> Option<f32> {
+    let idx = stderr.find("Duration:")?;
+    let rest = stderr[idx + "Duration:".len()..].trim_start();
+    let token = rest.split([',', ' ', '\r', '\n']).next()?;
+    let mut parts = token.split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next()?.parse().ok()?;
+    let s: f64 = parts.next()?.parse().ok()?;
+    let total = h * 3600.0 + m * 60.0 + s;
+    if total.is_finite() && total > 0.0 {
+        Some(total as f32)
+    } else {
+        None
+    }
+}
+
+fn probe_duration_opt(path: &Path) -> Option<f32> {
+    if let Some(ffprobe) = find_ffprobe_path() {
+        let mut cmd = Command::new(ffprobe);
+        cmd.args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            &path.to_string_lossy(),
+        ]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Some(d) = run_cmd_output_in_job(&mut cmd)
+            .ok()
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+            })
+            .filter(|d| d.is_finite() && *d > 0.0)
+        {
+            return Some(d);
+        }
+    }
+
+    // Fallback: parse `Duration: HH:MM:SS.xx` from `ffmpeg -i` stderr when ffprobe.exe is absent
+    let ffmpeg = check_studio_tools().ffmpeg_path?;
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.args(["-hide_banner", "-i", &path.to_string_lossy()]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.output()
-        .ok()
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<f32>().ok())
-        .unwrap_or(0.0)
+    let out = run_cmd_output_in_job(&mut cmd).ok()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    parse_ffmpeg_duration_stderr(&stderr)
+}
+
+fn probe_duration_sec(path: &Path) -> f32 {
+    probe_duration_opt(path).unwrap_or(0.0)
+}
+
+fn thumb_cache_key(mp4_path: &Path) -> Option<PathBuf> {
+    let stem = mp4_path.file_stem()?.to_str()?;
+    let meta = fs::metadata(mp4_path).ok();
+    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in size.to_le_bytes().into_iter().chain(mtime.to_le_bytes()) {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Some(clips_thumbs_dir().join(format!("{stem}_{:08x}.png", (hash ^ (hash >> 32)) as u32)))
 }
 
 pub fn ensure_clip_thumbnail(mp4_path: &Path, duration_sec: f32) -> Option<String> {
-    let stem = mp4_path.file_stem()?.to_str()?;
-    let thumb = clips_thumbs_dir().join(format!("{stem}.png"));
+    let thumb = thumb_cache_key(mp4_path)?;
     if thumb.exists() {
         return Some(thumb.to_string_lossy().to_string());
     }
@@ -1041,11 +1362,16 @@ pub fn ensure_clip_thumbnail(mp4_path: &Path, duration_sec: f32) -> Option<Strin
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    if cmd.status().is_ok_and(|s| s.success()) && thumb.exists() {
+    if run_cmd_output_in_job(&mut cmd).is_ok_and(|o| o.status.success()) && thumb.exists() {
         Some(thumb.to_string_lossy().to_string())
     } else {
         None
     }
+}
+
+fn is_discord_clip_name(stem: &str) -> bool {
+    let lower = stem.to_ascii_lowercase();
+    lower.ends_with("_discord") || lower.contains("_discord_")
 }
 
 fn inspect_clip_file(path: &Path, generate_thumb: bool) -> SavedClipInfo {
@@ -1064,15 +1390,16 @@ fn inspect_clip_file(path: &Path, generate_thumb: bool) -> SavedClipInfo {
     let duration_sec = probe_duration_sec(path);
     let thumb_path = if generate_thumb {
         ensure_clip_thumbnail(path, duration_sec)
-    } else {
-        let cand = clips_thumbs_dir().join(format!("{name}.png"));
+    } else if let Some(cand) = thumb_cache_key(path) {
         if cand.exists() {
             Some(cand.to_string_lossy().to_string())
         } else {
             ensure_clip_thumbnail(path, duration_sec)
         }
+    } else {
+        None
     };
-    let is_discord_compressed = name.to_lowercase().ends_with("_discord");
+    let is_discord_compressed = is_discord_clip_name(&name);
 
     SavedClipInfo {
         path: path.to_string_lossy().to_string(),
@@ -1099,6 +1426,10 @@ pub fn list_saved_clips(custom_dir: &str) -> Vec<SavedClipInfo> {
                 && p.extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+                && !p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with('.'))
         })
         .map(|p| {
             let m = fs::metadata(&p)
@@ -1111,12 +1442,226 @@ pub fn list_saved_clips(custom_dir: &str) -> Vec<SavedClipInfo> {
         })
         .collect();
 
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
     files
         .into_iter()
         .take(40)
         .map(|(_, p)| inspect_clip_file(&p, false))
         .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiscordBitratePlan {
+    pub video_kbps: u32,
+    pub max_kbps: u32,
+    pub buf_kbps: u32,
+    pub audio_kbps: u32,
+    pub max_height: Option<u32>,
+}
+
+/// Computes a strict size-budgeted video/audio bitrate & resolution plan for Discord uploads.
+/// Never clamps `video_kbps` above the feasible budget, preventing size-limit overshoots on long clips.
+pub(crate) fn compute_discord_bitrate_plan(
+    dur_sec: f32,
+    target_mib: f32,
+    max_video_kbps: u32,
+) -> Result<DiscordBitratePlan, String> {
+    if !dur_sec.is_finite() || dur_sec <= 0.0 {
+        return Err("Invalid clip duration for Discord compression.".into());
+    }
+    let dur = dur_sec.max(0.5);
+    let total_kbps = (target_mib * 8192.0) / dur;
+    let audio_kbps: u32 = if total_kbps < 260.0 {
+        48
+    } else if dur > 90.0 || total_kbps < 500.0 {
+        64
+    } else if target_mib >= 40.0 && total_kbps >= 1200.0 {
+        128
+    } else {
+        96
+    };
+
+    let raw_video_kbps = total_kbps - audio_kbps as f32;
+    if raw_video_kbps < 100.0 {
+        return Err(format!(
+            "Clip ({dur:.0}s) is too long to compress cleanly under {:.0} MB — trim it shorter or pick a higher Discord tier.",
+            target_mib.ceil()
+        ));
+    }
+
+    let video_kbps = (raw_video_kbps.floor() as u32).clamp(100, max_video_kbps.max(100));
+    let max_kbps = ((video_kbps as f32) * 1.05).round().max(video_kbps as f32) as u32;
+    let buf_kbps = video_kbps;
+    let max_height = if video_kbps < 450 {
+        Some(360)
+    } else if video_kbps < 900 {
+        Some(480)
+    } else if video_kbps < 2200 {
+        Some(720)
+    } else {
+        None
+    };
+
+    Ok(DiscordBitratePlan {
+        video_kbps,
+        max_kbps,
+        buf_kbps,
+        audio_kbps,
+        max_height,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_size_capped_encode(
+    ffmpeg: &Path,
+    src_path: &str,
+    trim: Option<(f32, f32)>,
+    enc: &GpuEncoderInfo,
+    plan: DiscordBitratePlan,
+    tmp_out: &Path,
+) -> Result<(), String> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    if let Some((s0, dur)) = trim {
+        cmd.args(["-ss", &format!("{s0:.3}"), "-t", &format!("{dur:.3}")]);
+    }
+    cmd.args(["-i", src_path]);
+    if let Some(h) = plan.max_height {
+        cmd.args(["-vf", &format!("scale=-2:'min({h},ih)'")]);
+    }
+    // Size-capped encodes intentionally omit NVENC `-cq` so bitrate respects `-b:v`/`-maxrate`
+    // even on high-motion gameplay clips.
+    match enc.codec.as_str() {
+        "h264_nvenc" => {
+            cmd.args([
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p5",
+                "-rc",
+                "vbr",
+                "-b:v",
+                &format!("{}k", plan.video_kbps),
+                "-maxrate",
+                &format!("{}k", plan.max_kbps),
+                "-bufsize",
+                &format!("{}k", plan.buf_kbps),
+                "-pix_fmt",
+                "yuv420p",
+            ]);
+        }
+        "h264_amf" => {
+            cmd.args([
+                "-c:v",
+                "h264_amf",
+                "-rc",
+                "cbr",
+                "-b:v",
+                &format!("{}k", plan.video_kbps),
+                "-maxrate",
+                &format!("{}k", plan.max_kbps),
+                "-bufsize",
+                &format!("{}k", plan.buf_kbps),
+                "-pix_fmt",
+                "yuv420p",
+            ]);
+        }
+        "h264_qsv" => {
+            cmd.args([
+                "-c:v",
+                "h264_qsv",
+                "-b:v",
+                &format!("{}k", plan.video_kbps),
+                "-maxrate",
+                &format!("{}k", plan.max_kbps),
+                "-bufsize",
+                &format!("{}k", plan.buf_kbps),
+                "-pix_fmt",
+                "yuv420p",
+            ]);
+        }
+        _ => {
+            cmd.args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-b:v",
+                &format!("{}k", plan.video_kbps),
+                "-maxrate",
+                &format!("{}k", plan.max_kbps),
+                "-bufsize",
+                &format!("{}k", plan.buf_kbps),
+                "-pix_fmt",
+                "yuv420p",
+            ]);
+        }
+    }
+    cmd.args([
+        "-c:a",
+        "aac",
+        "-b:a",
+        &format!("{}k", plan.audio_kbps),
+        "-movflags",
+        "+faststart",
+        &tmp_out.to_string_lossy(),
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let out = run_cmd_output_in_job(&mut cmd).map_err(|e| format!("Clip encode failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "FFmpeg compression failed.".into()
+        } else {
+            err
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_under_size_limit(
+    ffmpeg: &Path,
+    src_path: &str,
+    trim: Option<(f32, f32)>,
+    enc: &GpuEncoderInfo,
+    mut plan: DiscordBitratePlan,
+    limit_bytes: u64,
+    tmp_out: &Path,
+) -> Result<(), String> {
+    let mut active_enc = enc.clone();
+    let res = run_size_capped_encode(ffmpeg, src_path, trim, &active_enc, plan, tmp_out);
+    if res.is_err() && active_enc.is_hardware {
+        active_enc = cpu_fallback_encoder();
+        run_size_capped_encode(ffmpeg, src_path, trim, &active_enc, plan, tmp_out)?;
+    } else {
+        res?;
+    }
+
+    // Verify encoded file size against Discord limit; if slightly oversized, retry once at 0.85x bitrate
+    if let Ok(meta) = fs::metadata(tmp_out) {
+        if meta.len() >= limit_bytes && meta.len() > 0 {
+            let ratio = (limit_bytes as f64 / meta.len() as f64) * 0.85;
+            let retry_video = ((plan.video_kbps as f64 * ratio).floor() as u32).max(100);
+            if retry_video < plan.video_kbps {
+                plan.video_kbps = retry_video;
+                plan.max_kbps = ((retry_video as f32) * 1.02).round() as u32;
+                plan.buf_kbps = retry_video;
+                if retry_video < 450 {
+                    plan.max_height = Some(360);
+                } else if retry_video < 900 {
+                    plan.max_height = Some(480);
+                }
+                let _ = run_size_capped_encode(ffmpeg, src_path, trim, &active_enc, plan, tmp_out);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Compresses any clip cleanly under `max_mb` (default 10 MB for Discord free tier!) using GPU hardware encoding.
@@ -1130,95 +1675,37 @@ pub fn compress_clip_for_discord(src_path: &str, max_mb: f32) -> Result<SavedCli
         .ffmpeg_path
         .ok_or_else(|| "FFmpeg not installed yet.".to_string())?;
 
-    let dur = probe_duration_sec(src).max(1.0);
+    let dur = probe_duration_opt(src)
+        .ok_or_else(|| "Could not determine clip duration (ffprobe/ffmpeg failed).".to_string())?;
     // Reserve 0.85 MiB safety headroom for MP4 muxing & VBR peaks so output is strictly < max_mb
     let target_mib = (max_mb - 0.85).max(1.5);
-    let audio_kbps: f32 = if dur > 90.0 { 64.0 } else { 96.0 };
-    let total_kbps = (target_mib * 8192.0) / dur;
-    let video_kbps = (total_kbps - audio_kbps).clamp(320.0, 8000.0) as u32;
-    let max_kbps = ((video_kbps as f32) * 1.15) as u32;
-    let buf_kbps = video_kbps;
+    let plan = compute_discord_bitrate_plan(dur, target_mib, 8000)?;
+    let limit_bytes = ((max_mb.max(1.0) as f64) * 1024.0 * 1024.0) as u64 - 32_768;
 
     let stem = src
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("clip")
         .trim_end_matches("_discord");
-    let out_path = src
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(format!("{stem}_discord.mp4"));
+    let parent = src.parent().unwrap_or_else(|| Path::new("."));
+    let out_path = parent.join(format!("{stem}_discord.mp4"));
+    let mut tmp_guard =
+        TempFileGuard::new(parent.join(format!(".{stem}_discord_{}.tmp.mp4", next_unique_id())));
 
     let enc = detect_gpu_encoder();
-    let mut cmd = Command::new(&ffmpeg);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i", src_path]);
-    if video_kbps < 1600 || dur > 45.0 {
-        cmd.args(["-vf", "scale=-2:'min(720,ih)'"]);
-    }
-    match enc.codec.as_str() {
-        "h264_nvenc" => {
-            cmd.args([
-                "-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "26",
-                "-b:v", &format!("{video_kbps}k"),
-                "-maxrate", &format!("{max_kbps}k"),
-                "-bufsize", &format!("{buf_kbps}k"),
-                "-pix_fmt", "yuv420p",
-            ]);
-        }
-        "h264_amf" => {
-            cmd.args([
-                "-c:v", "h264_amf", "-rc", "cbr",
-                "-b:v", &format!("{video_kbps}k"),
-                "-maxrate", &format!("{max_kbps}k"),
-                "-bufsize", &format!("{buf_kbps}k"),
-                "-pix_fmt", "yuv420p",
-            ]);
-        }
-        "h264_qsv" => {
-            cmd.args([
-                "-c:v", "h264_qsv",
-                "-b:v", &format!("{video_kbps}k"),
-                "-maxrate", &format!("{max_kbps}k"),
-                "-bufsize", &format!("{buf_kbps}k"),
-                "-pix_fmt", "yuv420p",
-            ]);
-        }
-        _ => {
-            cmd.args([
-                "-c:v", "libx264", "-preset", "veryfast",
-                "-b:v", &format!("{video_kbps}k"),
-                "-maxrate", &format!("{max_kbps}k"),
-                "-bufsize", &format!("{buf_kbps}k"),
-                "-pix_fmt", "yuv420p",
-            ]);
-        }
-    }
-    cmd.args([
-        "-c:a",
-        "aac",
-        "-b:a",
-        &format!("{}k", audio_kbps as u32),
-        "-movflags",
-        "+faststart",
-        &out_path.to_string_lossy(),
-    ]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    encode_under_size_limit(
+        &ffmpeg,
+        src_path,
+        None,
+        &enc,
+        plan,
+        limit_bytes,
+        tmp_guard.path(),
+    )?;
 
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Discord compression failed: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            "FFmpeg Discord compression failed.".into()
-        } else {
-            err
-        });
-    }
+    fs::rename(tmp_guard.path(), &out_path)
+        .map_err(|e| format!("Failed to finalize Discord clip: {e}"))?;
+    tmp_guard.disarm();
 
     Ok(inspect_clip_file(&out_path, true))
 }
@@ -1235,8 +1722,10 @@ pub fn open_clip_in_player(path: &str) {
 pub fn reveal_clip_in_explorer(path: &str) {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        let sanitized = path.replace('"', "");
         let _ = Command::new("explorer.exe")
-            .args([&format!("/select,{path}")])
+            .raw_arg(format!("/select,\"{sanitized}\""))
             .spawn();
     }
     #[cfg(not(windows))]
@@ -1246,8 +1735,19 @@ pub fn reveal_clip_in_explorer(path: &str) {
 pub fn delete_clip_file(path: &str) -> Result<(), String> {
     let p = Path::new(path);
     if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-        let thumb = clips_thumbs_dir().join(format!("{stem}.png"));
-        let _ = fs::remove_file(thumb);
+        let thumbs_dir = clips_thumbs_dir();
+        let _ = fs::remove_file(thumbs_dir.join(format!("{stem}.png")));
+        let hashed_prefix = format!("{stem}_");
+        if let Ok(rd) = fs::read_dir(&thumbs_dir) {
+            for e in rd.flatten() {
+                let tp = e.path();
+                if let Some(fname) = tp.file_name().and_then(|n| n.to_str()) {
+                    if fname.starts_with(&hashed_prefix) && fname.ends_with(".png") {
+                        let _ = fs::remove_file(&tp);
+                    }
+                }
+            }
+        }
     }
     fs::remove_file(p).map_err(|e| format!("Could not delete clip: {e}"))
 }
@@ -1338,16 +1838,22 @@ impl DiscordTier {
         if self == DiscordTier::NitroOriginal {
             return format!("{dur:.1}s · 1080p60 High Quality (NVENC)");
         }
-        let audio_kbps = if dur > 90.0 { 64.0 } else { 128.0 };
-        let v_kbps = ((self.target_mib() * 8192.0) / dur - audio_kbps).clamp(320.0, 14_000.0);
-        let res = if v_kbps < 900.0 {
-            "480p"
-        } else if v_kbps < 2200.0 {
-            "720p"
-        } else {
-            "1080p"
-        };
-        format!("{dur:.1}s · {res} · ~{:.1} Mbps (< {})", v_kbps / 1000.0, self.label())
+        match compute_discord_bitrate_plan(dur, self.target_mib(), 14_000) {
+            Ok(plan) => {
+                let res = match plan.max_height {
+                    Some(360) => "360p",
+                    Some(480) => "480p",
+                    Some(720) => "720p",
+                    _ => "1080p",
+                };
+                format!(
+                    "{dur:.1}s · {res} · ~{:.1} Mbps (< {})",
+                    plan.video_kbps as f32 / 1000.0,
+                    self.label()
+                )
+            }
+            Err(_) => format!("{dur:.1}s · Too long for {} (trim shorter)", self.label()),
+        }
     }
 }
 
@@ -1370,36 +1876,22 @@ pub struct ClipEditorMedia {
     pub audio_samples_48k: Arc<Vec<f32>>,
 }
 
-/// Loads a clip into the Clips Video Editor: extracts 12 filmstrip thumbnails in one fast GPU/FFmpeg pass,
-/// fetches the first 640×360 preview frame, and decodes the clip's audio for synchronized playback.
-pub fn load_clip_for_editor(mp4_path: &str) -> Result<ClipEditorMedia, String> {
-    let p = Path::new(mp4_path);
-    if !p.exists() {
-        return Err("Clip file not found.".into());
-    }
-    let tools = check_studio_tools();
-    let ffmpeg = tools
-        .ffmpeg_path
-        .ok_or_else(|| "FFmpeg not installed yet.".to_string())?;
-
-    let size_bytes = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-    let name = p
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Clip")
-        .to_string();
-    let duration_sec = probe_duration_sec(p).max(0.5);
-
-    // 1. Extract FILMSTRIP_COUNT evenly-spaced 160x90 RGB24 frames in ONE fast FFmpeg invocation
+fn extract_filmstrip_frames(
+    ffmpeg: &Path,
+    mp4_path: &str,
+    duration_sec: f32,
+    keyframes_only: bool,
+) -> Vec<RgbFrame> {
     let fps = (FILMSTRIP_COUNT as f32 / duration_sec).clamp(0.05, 30.0);
     let vf = format!(
         "fps={fps:.4},scale={FILMSTRIP_W}:{FILMSTRIP_H}:force_original_aspect_ratio=decrease,pad={FILMSTRIP_W}:{FILMSTRIP_H}:(ow-iw)/2:(oh-ih)/2:color=#0E1016"
     );
-    let mut cmd = Command::new(&ffmpeg);
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    if keyframes_only {
+        cmd.args(["-skip_frame", "nokey"]);
+    }
     cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
         "-i",
         mp4_path,
         "-vf",
@@ -1420,7 +1912,7 @@ pub fn load_clip_for_editor(mp4_path: &str) -> Result<ClipEditorMedia, String> {
 
     let mut filmstrip = Vec::new();
     let frame_bytes = (FILMSTRIP_W * FILMSTRIP_H * 3) as usize;
-    if let Ok(out) = cmd.output() {
+    if let Ok(out) = run_cmd_output_in_job(&mut cmd) {
         if out.status.success() {
             let count = out.stdout.len() / frame_bytes;
             for i in 0..count.min(FILMSTRIP_COUNT) {
@@ -1439,6 +1931,39 @@ pub fn load_clip_for_editor(mp4_path: &str) -> Result<ClipEditorMedia, String> {
                 });
             }
         }
+    }
+    filmstrip
+}
+
+/// Loads a clip into the Clips Video Editor: extracts 12 filmstrip thumbnails in one fast GPU/FFmpeg pass,
+/// fetches the first 640×360 preview frame, and decodes the clip's audio for synchronized playback.
+pub fn load_clip_for_editor(mp4_path: &str) -> Result<ClipEditorMedia, String> {
+    let p = Path::new(mp4_path);
+    if !p.exists() {
+        return Err("Clip file not found.".into());
+    }
+    let tools = check_studio_tools();
+    let ffmpeg = tools
+        .ffmpeg_path
+        .ok_or_else(|| "FFmpeg not installed yet.".to_string())?;
+
+    let size_bytes = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let name = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Clip")
+        .to_string();
+    let duration_sec = probe_duration_opt(p)
+        .ok_or_else(|| "Could not determine clip duration (ffprobe/ffmpeg failed).".to_string())?;
+
+    // 1. Fast keyframe-only filmstrip extraction for longer clips (10x-30x faster), with safe fallback
+    let mut filmstrip = if duration_sec > 8.0 {
+        extract_filmstrip_frames(&ffmpeg, mp4_path, duration_sec, true)
+    } else {
+        Vec::new()
+    };
+    if filmstrip.len() < 3 {
+        filmstrip = extract_filmstrip_frames(&ffmpeg, mp4_path, duration_sec, false);
     }
 
     // 2. First crisp 640x360 preview frame
@@ -1468,6 +1993,11 @@ pub fn extract_preview_frame_rgb(mp4_path: &str, time_sec: f32) -> Result<RgbFra
         .ffmpeg_path
         .ok_or_else(|| "FFmpeg not installed.".to_string())?;
 
+    let seek = if time_sec.is_finite() {
+        time_sec.max(0.0)
+    } else {
+        0.0
+    };
     let vf = format!(
         "scale={PREVIEW_W}:{PREVIEW_H}:force_original_aspect_ratio=decrease,pad={PREVIEW_W}:{PREVIEW_H}:(ow-iw)/2:(oh-ih)/2:color=#0D0F14"
     );
@@ -1477,7 +2007,7 @@ pub fn extract_preview_frame_rgb(mp4_path: &str, time_sec: f32) -> Result<RgbFra
         "-loglevel",
         "error",
         "-ss",
-        &format!("{:.3}", time_sec.max(0.0)),
+        &format!("{seek:.3}"),
         "-i",
         mp4_path,
         "-frames:v",
@@ -1496,7 +2026,8 @@ pub fn extract_preview_frame_rgb(mp4_path: &str, time_sec: f32) -> Result<RgbFra
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let out = cmd.output().map_err(|e| format!("Preview frame seek failed: {e}"))?;
+    let out =
+        run_cmd_output_in_job(&mut cmd).map_err(|e| format!("Preview frame seek failed: {e}"))?;
     let expected = (PREVIEW_W * PREVIEW_H * 3) as usize;
     if !out.status.success() || out.stdout.len() < expected {
         return Err("Could not decode preview frame.".into());
@@ -1504,7 +2035,7 @@ pub fn extract_preview_frame_rgb(mp4_path: &str, time_sec: f32) -> Result<RgbFra
     Ok(RgbFrame {
         width: PREVIEW_W,
         height: PREVIEW_H,
-        time_sec,
+        time_sec: seek,
         rgb: out.stdout[..expected].to_vec(),
     })
 }
@@ -1523,38 +2054,52 @@ struct VideoPlaySlot {
 pub struct ClipVideoPlayer {
     slot: Arc<Mutex<VideoPlaySlot>>,
     stop_flag: Arc<AtomicBool>,
+    child_pid: Arc<AtomicU32>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl ClipVideoPlayer {
     pub fn start(mp4_path: String, start_sec: f32, end_sec: f32) -> Self {
+        let s0 = if start_sec.is_finite() {
+            start_sec.max(0.0)
+        } else {
+            0.0
+        };
+        let s1 = if end_sec.is_finite() {
+            end_sec.max(s0 + 0.1)
+        } else {
+            s0 + 0.1
+        };
         let slot = Arc::new(Mutex::new(VideoPlaySlot {
             latest_frame: None,
             frame_seq: 0,
             playing: true,
-            playhead_sec: start_sec,
+            playhead_sec: s0,
         }));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let child_pid = Arc::new(AtomicU32::new(0));
         let sl = slot.clone();
         let st = stop_flag.clone();
+        let pid_arc = child_pid.clone();
 
         let handle = thread::Builder::new()
             .name("jimpee-clip-video-play".into())
-            .spawn(move || run_video_preview_stream(mp4_path, start_sec, end_sec, sl, st))
+            .spawn(move || run_video_preview_stream(mp4_path, s0, s1, sl, st, pid_arc))
             .ok();
 
         Self {
             slot,
             stop_flag,
+            child_pid,
             handle,
         }
     }
 
     pub fn poll_frame(&self, last_seq: &mut u64) -> (bool, f32, Option<RgbFrame>) {
-        let sl = self.slot.lock();
+        let mut sl = self.slot.lock();
         let frame = if sl.frame_seq != *last_seq {
             *last_seq = sl.frame_seq;
-            sl.latest_frame.clone()
+            sl.latest_frame.take()
         } else {
             None
         };
@@ -1564,6 +2109,10 @@ impl ClipVideoPlayer {
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         self.slot.lock().playing = false;
+        // Terminate FFmpeg BEFORE joining so a blocked `stdout.read_exact()` unblocks immediately
+        // instead of freezing the UI thread for 0.5-3+ seconds on pause/seek/close.
+        let pid = self.child_pid.swap(0, Ordering::AcqRel);
+        terminate_process_by_pid(pid);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -1582,9 +2131,8 @@ fn run_video_preview_stream(
     end_sec: f32,
     slot: Arc<Mutex<VideoPlaySlot>>,
     stop: Arc<AtomicBool>,
+    child_pid: Arc<AtomicU32>,
 ) {
-    use std::io::Read;
-
     let Some(ffmpeg) = check_studio_tools().ffmpeg_path else {
         slot.lock().playing = false;
         return;
@@ -1603,7 +2151,7 @@ fn run_video_preview_stream(
         "-ss",
         &format!("{:.3}", start_sec.max(0.0)),
         "-t",
-        &format!("{:.3}", dur),
+        &format!("{dur:.3}"),
         "-i",
         &mp4_path,
         "-vf",
@@ -1616,7 +2164,9 @@ fn run_video_preview_stream(
         "rgb24",
         "pipe:1",
     ]);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1627,43 +2177,72 @@ fn run_video_preview_stream(
         slot.lock().playing = false;
         return;
     };
+    assign_child_to_kill_job(&child);
+    child_pid.store(child.id(), Ordering::Release);
+
+    if stop.load(Ordering::Relaxed) {
+        let _ = child.kill();
+        let _ = child.wait();
+        child_pid.store(0, Ordering::Release);
+        slot.lock().playing = false;
+        return;
+    }
+
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
+        child_pid.store(0, Ordering::Release);
         slot.lock().playing = false;
         return;
     };
 
     let frame_bytes = (PREVIEW_W * PREVIEW_H * 3) as usize;
     let mut buf = vec![0u8; frame_bytes];
-    let t0 = Instant::now();
+    let mut t0: Option<Instant> = None;
     let mut idx = 0u64;
 
     while !stop.load(Ordering::Relaxed) {
         if stdout.read_exact(&mut buf).is_err() {
             break;
         }
+        // Anchor wall-clock pacing to frame 0 arrival (after FFmpeg startup & keyframe seek)
+        let origin = *t0.get_or_insert_with(Instant::now);
         let target_elapsed = Duration::from_secs_f32(idx as f32 / fps);
-        let now_elapsed = t0.elapsed();
+        let now_elapsed = origin.elapsed();
+
         if target_elapsed > now_elapsed {
             let mut rem = target_elapsed - now_elapsed;
             while rem > Duration::ZERO && !stop.load(Ordering::Relaxed) {
-                let step = rem.min(Duration::from_millis(12));
+                let step = rem.min(Duration::from_millis(10));
                 thread::sleep(step);
                 rem = rem.saturating_sub(step);
             }
+        } else if now_elapsed > target_elapsed + Duration::from_millis(66) {
+            // Drop late frames rather than falling progressively behind audio on heavy clips
+            idx += 1;
+            continue;
         }
+
         if stop.load(Ordering::Relaxed) {
             break;
         }
+
         let playhead = (start_sec + idx as f32 / fps).min(end_sec);
         {
             let mut sl = slot.lock();
+            // Reuse unconsumed frame buffer when available so zero extra 691 KB copies occur
+            let recycled = sl
+                .latest_frame
+                .take()
+                .map(|f| f.rgb)
+                .filter(|v| v.len() == frame_bytes);
+            let outgoing =
+                std::mem::replace(&mut buf, recycled.unwrap_or_else(|| vec![0u8; frame_bytes]));
             sl.latest_frame = Some(RgbFrame {
                 width: PREVIEW_W,
                 height: PREVIEW_H,
                 time_sec: playhead,
-                rgb: buf.clone(),
+                rgb: outgoing,
             });
             sl.frame_seq = sl.frame_seq.wrapping_add(1);
             sl.playhead_sec = playhead;
@@ -1671,9 +2250,95 @@ fn run_video_preview_stream(
         idx += 1;
     }
 
+    child_pid.store(0, Ordering::Release);
     let _ = child.kill();
     let _ = child.wait();
     slot.lock().playing = false;
+}
+
+fn run_nitro_original_encode(
+    ffmpeg: &Path,
+    src_path: &str,
+    s0: f32,
+    dur: f32,
+    enc: &GpuEncoderInfo,
+    tmp_out: &Path,
+) -> Result<(), String> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        &format!("{s0:.3}"),
+        "-t",
+        &format!("{dur:.3}"),
+        "-i",
+        src_path,
+    ]);
+    match enc.codec.as_str() {
+        "h264_nvenc" => {
+            cmd.args([
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p5",
+                "-rc",
+                "vbr",
+                "-cq",
+                "19",
+                "-b:v",
+                "14M",
+                "-maxrate",
+                "20M",
+                "-pix_fmt",
+                "yuv420p",
+            ]);
+        }
+        "h264_amf" => {
+            cmd.args(["-c:v", "h264_amf", "-b:v", "14M", "-pix_fmt", "yuv420p"]);
+        }
+        "h264_qsv" => {
+            cmd.args([
+                "-c:v",
+                "h264_qsv",
+                "-global_quality",
+                "20",
+                "-pix_fmt",
+                "yuv420p",
+            ]);
+        }
+        _ => {
+            cmd.args([
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+            ]);
+        }
+    }
+    cmd.args([
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-movflags",
+        "+faststart",
+        &tmp_out.to_string_lossy(),
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = run_cmd_output_in_job(&mut cmd).map_err(|e| format!("Clip export failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "FFmpeg clip export failed.".into()
+        } else {
+            err
+        });
+    }
+    Ok(())
 }
 
 /// Trims `start_sec .. end_sec` AND GPU-compresses cleanly under the chosen `DiscordTier`
@@ -1693,134 +2358,114 @@ pub fn export_clip_for_discord_tier(
         .ffmpeg_path
         .ok_or_else(|| "FFmpeg not installed yet.".to_string())?;
 
-    let total_dur = probe_duration_sec(src).max(0.5);
-    let s0 = start_sec.clamp(0.0, (total_dur - 0.2).max(0.0));
-    let s1 = end_sec.clamp(s0 + 0.2, total_dur);
-    let dur = (s1 - s0).max(0.2);
+    let total_dur = probe_duration_opt(src)
+        .ok_or_else(|| "Could not determine clip duration (ffprobe/ffmpeg failed).".to_string())?;
+    let (s0, s1) = clamp_trim_range(start_sec, end_sec, total_dur, 0.2_f32.min(total_dur));
+    let dur = (s1 - s0).max(0.1);
 
-    let stem = src
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("clip");
+    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() % 10_000)
         .unwrap_or(0);
-    let out_path = src
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(format!("{stem}_{}_{stamp}.mp4", tier.file_suffix()));
+    let parent = src.parent().unwrap_or_else(|| Path::new("."));
+    let out_path = unique_clip_path(parent, &format!("{stem}_{}_{stamp}", tier.file_suffix()));
+    let mut tmp_guard = TempFileGuard::new(parent.join(format!(
+        ".{stem}_{}_{}.tmp.mp4",
+        tier.file_suffix(),
+        next_unique_id()
+    )));
 
     let enc = detect_gpu_encoder();
-    let mut cmd = Command::new(&ffmpeg);
-    cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-ss",
-        &format!("{s0:.3}"),
-        "-t",
-        &format!("{dur:.3}"),
-        "-i",
-        src_path,
-    ]);
-
     if tier == DiscordTier::NitroOriginal {
-        // High quality trim with GPU hardware encoding (no downscaling)
-        match enc.codec.as_str() {
-            "h264_nvenc" => {
-                cmd.args([
-                    "-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "19",
-                    "-b:v", "14M", "-maxrate", "20M", "-pix_fmt", "yuv420p",
-                ]);
-            }
-            "h264_amf" => {
-                cmd.args(["-c:v", "h264_amf", "-b:v", "14M", "-pix_fmt", "yuv420p"]);
-            }
-            "h264_qsv" => {
-                cmd.args(["-c:v", "h264_qsv", "-global_quality", "20", "-pix_fmt", "yuv420p"]);
-            }
-            _ => {
-                cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p"]);
-            }
-        }
-        cmd.args(["-c:a", "aac", "-b:a", "192k"]);
-    } else {
-        let target_mib = tier.target_mib();
-        let audio_kbps: f32 = if dur > 90.0 { 64.0 } else if target_mib >= 40.0 { 128.0 } else { 96.0 };
-        let total_kbps = (target_mib * 8192.0) / dur;
-        let video_kbps = (total_kbps - audio_kbps).clamp(320.0, 14_000.0) as u32;
-        let max_kbps = ((video_kbps as f32) * 1.12) as u32;
-        let buf_kbps = video_kbps;
-
-        if video_kbps < 900 {
-            cmd.args(["-vf", "scale=-2:'min(480,ih)'"]);
-        } else if video_kbps < 2200 {
-            cmd.args(["-vf", "scale=-2:'min(720,ih)'"]);
-        }
-
-        match enc.codec.as_str() {
-            "h264_nvenc" => {
-                cmd.args([
-                    "-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "24",
-                    "-b:v", &format!("{video_kbps}k"),
-                    "-maxrate", &format!("{max_kbps}k"),
-                    "-bufsize", &format!("{buf_kbps}k"),
-                    "-pix_fmt", "yuv420p",
-                ]);
-            }
-            "h264_amf" => {
-                cmd.args([
-                    "-c:v", "h264_amf",
-                    "-b:v", &format!("{video_kbps}k"),
-                    "-maxrate", &format!("{max_kbps}k"),
-                    "-bufsize", &format!("{buf_kbps}k"),
-                    "-pix_fmt", "yuv420p",
-                ]);
-            }
-            "h264_qsv" => {
-                cmd.args([
-                    "-c:v", "h264_qsv",
-                    "-b:v", &format!("{video_kbps}k"),
-                    "-maxrate", &format!("{max_kbps}k"),
-                    "-bufsize", &format!("{buf_kbps}k"),
-                    "-pix_fmt", "yuv420p",
-                ]);
-            }
-            _ => {
-                cmd.args([
-                    "-c:v", "libx264", "-preset", "veryfast",
-                    "-b:v", &format!("{video_kbps}k"),
-                    "-maxrate", &format!("{max_kbps}k"),
-                    "-bufsize", &format!("{buf_kbps}k"),
-                    "-pix_fmt", "yuv420p",
-                ]);
-            }
-        }
-        cmd.args(["-c:a", "aac", "-b:a", &format!("{}k", audio_kbps as u32)]);
-    }
-
-    cmd.args(["-movflags", "+faststart", &out_path.to_string_lossy()]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Clip export failed: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            "FFmpeg clip export failed.".into()
+        let res = run_nitro_original_encode(&ffmpeg, src_path, s0, dur, &enc, tmp_guard.path());
+        if res.is_err() && enc.is_hardware {
+            run_nitro_original_encode(
+                &ffmpeg,
+                src_path,
+                s0,
+                dur,
+                &cpu_fallback_encoder(),
+                tmp_guard.path(),
+            )?;
         } else {
-            err
-        });
+            res?;
+        }
+    } else {
+        let plan = compute_discord_bitrate_plan(dur, tier.target_mib(), 14_000)?;
+        let limit_bytes = ((tier.limit_mb() as f64) * 1024.0 * 1024.0) as u64 - 32_768;
+        encode_under_size_limit(
+            &ffmpeg,
+            src_path,
+            Some((s0, dur)),
+            &enc,
+            plan,
+            limit_bytes,
+            tmp_guard.path(),
+        )?;
     }
+
+    fs::rename(tmp_guard.path(), &out_path)
+        .map_err(|e| format!("Failed to finalize Discord clip: {e}"))?;
+    tmp_guard.disarm();
 
     let mut info = inspect_clip_file(&out_path, true);
     info.is_discord_compressed = true;
     Ok(info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_local_timestamp_is_fast_and_well_formed() {
+        let ts = format_local_timestamp();
+        #[cfg(windows)]
+        {
+            assert_eq!(ts.len(), 15, "Expected YYYYMMDD_HHMMSS, got {ts}");
+            assert_eq!(ts.as_bytes()[8], b'_');
+            assert!(ts[..8].chars().all(|c| c.is_ascii_digit()));
+            assert!(ts[9..].chars().all(|c| c.is_ascii_digit()));
+        }
+        #[cfg(not(windows))]
+        assert!(!ts.is_empty());
+    }
+
+    #[test]
+    fn parse_ffmpeg_duration_stderr_parses_standard_header() {
+        let sample =
+            "Input #0, mov,mp4:\n  Duration: 00:01:23.45, start: 0.000000, bitrate: 8000 kb/s\n";
+        let dur = parse_ffmpeg_duration_stderr(sample).expect("parsed duration");
+        assert!((dur - 83.45).abs() < 0.01);
+        assert!(parse_ffmpeg_duration_stderr("Duration: N/A, bitrate: N/A").is_none());
+    }
+
+    #[test]
+    fn discord_bitrate_plan_respects_budget_on_long_clips() {
+        // 30s clip at 10 MB (9.1 MiB target) -> ~2484 total kbps
+        let p30 = compute_discord_bitrate_plan(30.0, 9.1, 14_000).expect("30s plan");
+        assert!(p30.video_kbps > 2000 && p30.video_kbps < 2600);
+        assert_eq!(p30.max_height, None);
+
+        // 240s (4-min) clip at 10 MB -> total budget ~310 kbps, MUST NOT clamp video up to 320 kbps!
+        let p240 = compute_discord_bitrate_plan(240.0, 9.1, 14_000).expect("240s plan");
+        let total_240 = p240.video_kbps + p240.audio_kbps;
+        assert!(
+            total_240 <= 315,
+            "4-min 10MB budget must not exceed ~310 kbps, got {total_240}"
+        );
+        assert_eq!(p240.max_height, Some(360));
+
+        // 15-min clip at 10 MB -> mathematically impossible to fit cleanly -> explicit Err
+        assert!(compute_discord_bitrate_plan(900.0, 9.1, 14_000).is_err());
+    }
+
+    #[test]
+    fn discord_clip_name_matches_legacy_and_tier_suffixes() {
+        assert!(is_discord_clip_name("JIMPEE_Clip_2026_discord"));
+        assert!(is_discord_clip_name("JIMPEE_Clip_2026_discord_10mb_4821"));
+        assert!(is_discord_clip_name("JIMPEE_Clip_2026_discord_hq_0012"));
+        assert!(!is_discord_clip_name("JIMPEE_Clip_20260101_120000"));
+    }
 }
