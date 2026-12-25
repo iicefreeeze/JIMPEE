@@ -1,27 +1,39 @@
 # JIMPEE
 
-**100% Native Rust** open-source, bloat-free alternative to SteelSeries GG Sonar for Windows 11.
-**Zero Electron. Zero WebView2. Zero JavaScript. Zero external DLLs.** Single standalone native GPU-accelerated executable.
+**100% Native Rust** open-source, bloat-free audio mixer and creator suite for Windows 11.
+**Zero Electron. Zero WebView2. Zero JavaScript.** Built with native GPU-accelerated `egui`/`eframe`, a real-time WASAPI engine, and a native Windows 11 System Effects APO (`jimpee_apo.dll`).
 
 ## Key Features
-- **Multi-Channel Virtual Mixer:** `MASTER`, `GAME`, `CHAT`, `MEDIA`, `AUX`, and `MIC` strips with per-app drag-and-drop / click WASAPI routing, independent or linked output devices, and live VU metering.
-- **Real-Time ChatMix:** Smooth Game ↔ Chat balance slider directly beneath `GAME` and `CHAT` with global hotkey bindings (`Ctrl+Alt+Left` / `Ctrl+Alt+Right`).
+- **Multi-Channel Virtual Mixer:** `MASTER`, `GAME`, `CHAT`, `MEDIA`, `AUX`, and `MIC` strips with per-app drag-and-drop / click WASAPI routing, Windows default output device switching (`IPolicyConfig`), independent or linked output devices, and live VU metering.
+- **Real-Time ChatMix:** Smooth Game <-> Chat balance slider directly beneath `GAME` and `CHAT` with global hotkey bindings (`Ctrl+Alt+Left` / `Ctrl+Alt+Right`).
 - **Streamer Mode (Dual Mix):** Separate Personal Mix (headset) and Stream Mix (OBS/Discord) faders and mute states.
-- **10-Band Parametric EQ:** Interactive GPU-painted frequency response graph with draggable nodes, Peak / Shelf / Pass filters, built-in gaming & broadcast presets, and local JSON presets.
-- **Playback Audio FX:** Smart Volume (RMS AGC), Bass Boost, Voice Clarity, and Spatial Audio (HRTF binaural virtual surround).
-- **Microphone DSP Chain:**
-  - **AI Noise Cancellation** powered by local **RNNoise (`nnnoiseless`)** at 48 kHz / 10 ms frames with continuous Min–Max suppression slider and live teal waveform visualizer.
-  - **Noise Reduction** fallback (Background + Impact transient suppressor, auto-disabled while AI NC is active).
-  - **Noise Gate** with automatic ambient noise-floor threshold computation + Attack/Hold/Release controls.
-  - **Compressor**, **De-Esser**, **Brickwall Limiter**, **80 Hz High-Pass**, and low-latency **Sidetone** monitoring.
-- **Windows System Tray & Zero-Idle-GPU Mode:** Closing the window hides it to the System Tray and suspends GPU rendering while keeping the real-time WASAPI audio engine and global hotkeys running silently.
+- **10-Band Parametric EQ & Playback FX:** Interactive GPU-painted frequency response graph with draggable nodes, Peak / Shelf / Pass filters, built-in gaming & broadcast presets, local JSON presets, Smart Volume (RMS AGC), Bass Boost, Voice Clarity, and Spatial Audio (HRTF binaural virtual surround).
+- **Direct Mic APO (Zero-Cable Windows 11 Mic DSP):**
+  - Native COM-aggregatable System Effects APO (`jimpee_apo.dll`) injected straight into Windows' `audiodg.exe` onto your physical microphone — Discord, OBS, and games receive processed mic audio with no virtual cables.
+  - **AI Noise Cancellation:** Selectable **RNNoise (Fast)** (`nnnoiseless`) or **DeepFilterNet3 (Strong)** (native neural model when compiled with `audio-dsp/deepfilternet`, or high-aggression ClearCast Pro fallback by default) at 48 kHz with continuous suppression control and live waveform visualizer.
+  - **Full Mic Chain:** Noise Reduction fallback, Auto-Threshold Noise Gate (Attack/Hold/Release), Compressor, De-Esser, Brickwall Limiter, 80 Hz High-Pass, and low-latency Sidetone monitoring.
+- **Soundboard:** Multi-format pad playback (`WAV`, `MP3`, `OGG`, `FLAC`, `M4A` via pure-Rust `symphonia`), auto-level loudness normalization, overlap mode, global hotkeys, and **post-AI-NC direct mic injection** via `soundboard_ipc.bin` so clips stay crisp through noise cancellation and gates.
+- **Clip Studio:** Import local media, record desktop loopback, or fetch YouTube audio/video (`yt-dlp`), trim with waveform preview, apply fade-in/out, gain, normalization, and speed adjustments, and export directly to Soundboard WAV, MP3, or trimmed MP4.
+- **Clips (GPU Instant Replay & Video Editor):** Hardware-accelerated rolling replay buffer (`NVENC` / `AMF` / `QSV` / `libx264` fallback), visual filmstrip clip editor, 1-click Discord `<10 MB` compression, and native Windows Shell OLE drag-and-drop directly into Discord.
+- **System Tray, Zero-Idle-GPU, Auto-Updater & Diagnostics:** Closing to tray suspends GPU rendering while keeping audio & global hotkeys active; single-instance wake guard; SHA-256 verified GitHub Releases auto-updater; and an in-app Bug Report modal with pre-filled sanitized diagnostics.
 
-## Building & Running
+## Runtime Components & Optional Tools
+- **Core binaries:** `jimpee.exe` + `jimpee_apo.dll` + `driver/*.ps1` (statically linked CRT on both `windows-gnu` and `windows-msvc`; no VC++ Redistributable required). See [driver/README.md](driver/README.md) for Direct Mic APO and optional VB-Audio Virtual Cable details.
+- **Optional media tools (Clips & Clip Studio):** Downloaded on demand from within the app into `%LOCALAPPDATA%\JIMPEE\tools` (`ffmpeg.exe`, `ffprobe.exe`, `yt-dlp.exe`).
+
+## Installation (Windows 11)
+1. Download **`JIMPEE-Setup-v<version>.exe`** from [GitHub Releases](https://github.com/iicefreeeze/JIMPEE/releases) and run the per-user installer (no administrator rights required; English & French UI).
+2. Or extract **`JIMPEE-windows-x64.zip`** completely and run **`Install-JIMPEE.cmd`**.
+
+## Building & Packaging from Source
 ```powershell
-# Run all unit tests
-cargo test --workspace
+# Run workspace unit tests (locked to Cargo.lock)
+cargo test --workspace --locked
 
-# Build optimized standalone native executable
-cargo build --release -p jimpee
+# Build optimized release binaries (jimpee.exe + jimpee_apo.dll)
+cargo build --release --locked -p jimpee -p jimpee-apo
+# Outputs: target\release\jimpee.exe and target\release\jimpee_apo.dll
+
+# Package dist/, JIMPEE-windows-x64.zip, NSIS JIMPEE-Setup-v*.exe, and checksums.sha256
+.\scripts\build_release.ps1
 ```
-Run `dist/jimpee.exe` directly — zero dependencies required.

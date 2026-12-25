@@ -7,12 +7,16 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Semantic version to release (e.g. 0.1.3)"
+        description: "Semantic version to release (must match Cargo.toml, e.g. 0.1.3)"
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,29 +25,52 @@ jobs:
   build-and-release:
     name: Build Installer & Publish GitHub Release
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve release version
+      - name: Resolve and validate release version
         id: ver
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RAW_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $raw = "${{ inputs.version }}"
+          $ErrorActionPreference = 'Stop'
+          if ($env:EVENT_NAME -eq "workflow_dispatch") {
+            $raw = $env:RAW_VERSION
           } else {
-            $raw = "${{ github.ref_name }}"
+            $raw = $env:REF_NAME
+          }
+          if ([string]::IsNullOrWhiteSpace($raw)) {
+            throw "Release version input/tag is empty."
           }
           $clean = $raw.Trim().TrimStart('v', 'V')
           if ($clean -notmatch '^\d+\.\d+\.\d+$') {
             throw "Invalid semantic version: '$raw' (expected e.g. 0.1.3 or v0.1.3)"
           }
-          "version=$clean" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "tag=v$clean" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "Release target: v$clean"
+
+          $cargoToml = Get-Content -LiteralPath "Cargo.toml" -Raw
+          $pkgMatch = [regex]::Match($cargoToml, '(?ms)^\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"')
+          if (-not $pkgMatch.Success) {
+            throw "Could not detect [workspace.package] version in Cargo.toml"
+          }
+          $cargoVer = $pkgMatch.Groups[1].Value
+          if ($cargoVer -ne $clean) {
+            throw "Version mismatch: release target is v$clean, but Cargo.toml [workspace.package] is v$cargoVer. Commit the Cargo.toml version bump before releasing."
+          }
+
+          "version=$clean" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=v$clean" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Verified release target v$clean matches Cargo.toml"
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo dependencies & target
         uses: Swatinem/rust-cache@v2
@@ -51,32 +78,62 @@ jobs:
       - name: Ensure NSIS (makensis.exe) is on PATH
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $nsisDir = "C:\Program Files (x86)\NSIS"
-          if (-not (Test-Path (Join-Path $nsisDir "makensis.exe"))) {
+          if (-not (Test-Path -LiteralPath (Join-Path $nsisDir "makensis.exe"))) {
             choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install NSIS via Chocolatey." }
           }
-          if (Test-Path (Join-Path $nsisDir "makensis.exe")) {
-            $nsisDir | Out-File -FilePath $env:GITHUB_PATH -Append
+          if (-not (Test-Path -LiteralPath (Join-Path $nsisDir "makensis.exe"))) {
+            throw "NSIS makensis.exe was not found at $nsisDir after installation."
           }
+          $nsisDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
-      - name: Run headless unit tests
+      - name: Check formatting & Clippy
         run: |
-          cargo test -p audio-dsp -p audio-core -p audio-ipc
-          cargo test -p audio-windows diagnostics::tests
-          cargo test -p audio-windows soundboard::tests
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace --locked
 
       - name: Build release ZIP, NSIS Setup .exe & SHA-256 checksums
         shell: pwsh
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_release.ps1 -Version "${{ steps.ver.outputs.version }}" -SkipTests
+          $ErrorActionPreference = 'Stop'
+          & .\scripts\build_release.ps1 -SkipTests -RequireInstaller -Locked
 
-      - name: Verify release artifacts exist
+      - name: Verify release artifacts & SHA-256 checksums
         shell: pwsh
+        env:
+          REL_VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          $v = "${{ steps.ver.outputs.version }}"
+          $ErrorActionPreference = 'Stop'
+          $v = $env:REL_VERSION
           foreach ($f in @("release\JIMPEE-Setup-v$v.exe", "release\JIMPEE-windows-x64.zip", "release\checksums.sha256")) {
-            if (-not (Test-Path $f)) { throw "Missing expected release artifact: $f" }
-            Get-Item $f | Select-Object Name, Length
+            if (-not (Test-Path -LiteralPath $f)) { throw "Missing expected release artifact: $f" }
+            Get-Item -LiteralPath $f | Select-Object Name, Length
+          }
+
+          $lines = @(Get-Content -LiteralPath "release\checksums.sha256" | Where-Object { $_.Trim() -ne "" })
+          if ($lines.Count -lt 2) {
+            throw "release\checksums.sha256 must list both ZIP and Setup .exe artifacts."
+          }
+          foreach ($line in $lines) {
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') {
+              throw "Malformed checksum line: $line"
+            }
+            $expectedHash = $Matches[1]
+            $fileName = $Matches[2]
+            $artifactPath = Join-Path "release" $fileName
+            if (-not (Test-Path -LiteralPath $artifactPath)) {
+              throw "Checksum references missing file: $artifactPath"
+            }
+            $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $artifactPath).Hash.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+              throw "SHA-256 mismatch for $fileName (expected $expectedHash, got $actualHash)"
+            }
+            Write-Host "Verified SHA-256 OK: $fileName ($actualHash)"
           }
 
       - name: Publish GitHub Release
@@ -89,8 +146,8 @@ jobs:
           body: |
             ## JIMPEE ${{ steps.ver.outputs.tag }}
 
-            **À télécharger : `JIMPEE-Setup-${{ steps.ver.outputs.tag }}.exe`**
-            *(Les utilisateurs déjà installés reçoivent automatiquement le bouton **Update ${{ steps.ver.outputs.tag }}** dans l'application via `JIMPEE-windows-x64.zip`.)*
+            **Download: `JIMPEE-Setup-${{ steps.ver.outputs.tag }}.exe`**
+            *(Existing installations receive the in-app **Update ${{ steps.ver.outputs.tag }}** button automatically via `JIMPEE-windows-x64.zip` with SHA-256 verification.)*
           files: |
             release/JIMPEE-Setup-v${{ steps.ver.outputs.version }}.exe
             release/JIMPEE-windows-x64.zip

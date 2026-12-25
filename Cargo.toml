@@ -13,6 +13,10 @@ members = [
 version = "0.1.3"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/iicefreeeze/JIMPEE"
+homepage = "https://github.com/iicefreeeze/JIMPEE"
+readme = "README.md"
+description = "100% Native Rust open-source audio mixer, AI noise cancellation, Direct Mic APO, Soundboard, Clip Studio, and GPU Instant Replay for Windows 11"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

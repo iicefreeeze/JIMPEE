@@ -14,8 +14,11 @@ body:
       options:
         - Audio / Mixer
         - Mic / AI Noise
+        - Direct Mic APO
         - Soundboard
+        - Studio
         - Clips
+        - Updater / Installer
         - Crash / Freeze
         - Other
     validations:
