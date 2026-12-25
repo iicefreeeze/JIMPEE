@@ -3,6 +3,7 @@ use audio_core::{
 };
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path};
 use std::sync::OnceLock;
 
 #[cfg(windows)]
@@ -12,11 +13,11 @@ use crate::devices::get_device_id;
 #[cfg(windows)]
 use windows::{
     core::{Interface, PCWSTR, PWSTR},
-    Win32::Foundation::CloseHandle,
+    Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER},
     Win32::Media::Audio::{
-        eCapture, eRender, Endpoints::IAudioMeterInformation, IAudioSessionControl2,
-        IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
-        DEVICE_STATE_ACTIVE,
+        eCapture, eRender, AudioSessionStateActive, AudioSessionStateExpired,
+        Endpoints::IAudioMeterInformation, IAudioSessionControl2, IAudioSessionManager2,
+        IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
     },
     Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW},
     Win32::System::Com::{CoCreateInstance, CLSCTX_ALL},
@@ -35,10 +36,26 @@ struct ProcessDetails {
     exe_path: String,
 }
 
+const META_CACHE_MAX_ENTRIES: usize = 1024;
 static META_CACHE: OnceLock<Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
 
+/// Tracks process names whose Windows WASAPI session volume/mute JIMPEE actively modified
+/// in direct session mode so we can restore them cleanly to `1.0` / unmuted when they move
+/// onto a virtual DSP device or are unrouted.
+static MANAGED_DIRECT_PROCESSES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
 #[cfg(windows)]
-fn query_version_string(buf: &[u8], lang_cp: &str, key: &str) -> Option<String> {
+unsafe fn read_u16_vec_unaligned(ptr: *const u8, count: usize) -> Vec<u16> {
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let word = std::ptr::read_unaligned(ptr.add(i * 2) as *const u16);
+        out.push(word);
+    }
+    out
+}
+
+#[cfg(windows)]
+fn query_version_string(buf: &[u32], lang_cp: &str, key: &str) -> Option<String> {
     let sub = format!("\\StringFileInfo\\{lang_cp}\\{key}\0");
     let wide: Vec<u16> = sub.encode_utf16().collect();
     let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -54,12 +71,8 @@ fn query_version_string(buf: &[u8], lang_cp: &str, key: &str) -> Option<String> 
             && !ptr.is_null()
             && len > 1
         {
-            let slice = std::slice::from_raw_parts(ptr as *const u16, len as usize);
-            let trimmed = slice
-                .iter()
-                .take_while(|&&c| c != 0)
-                .copied()
-                .collect::<Vec<u16>>();
+            let slice = read_u16_vec_unaligned(ptr as *const u8, len as usize);
+            let trimmed: Vec<u16> = slice.into_iter().take_while(|&c| c != 0).collect();
             let s = String::from_utf16_lossy(&trimmed).trim().to_string();
             if !s.is_empty() {
                 return Some(s);
@@ -78,7 +91,8 @@ fn read_pe_metadata(exe_path: &str) -> (Option<String>, Option<String>, Option<S
         if size == 0 {
             return (None, None, None);
         }
-        let mut buf = vec![0u8; size as usize];
+        // Allocate as u32 vector for natural 4-byte alignment
+        let mut buf = vec![0u32; (size as usize).div_ceil(4)];
         if GetFileVersionInfoW(
             PCWSTR(wide_path.as_ptr()),
             0,
@@ -105,7 +119,7 @@ fn read_pe_metadata(exe_path: &str) -> (Option<String>, Option<String>, Option<S
             && !ptr.is_null()
             && len >= 4
         {
-            let pair = std::slice::from_raw_parts(ptr as *const u16, 2);
+            let pair = read_u16_vec_unaligned(ptr as *const u8, 2);
             lang_cp = format!("{:04X}{:04X}", pair[0], pair[1]);
         }
 
@@ -123,7 +137,7 @@ fn read_pe_metadata(exe_path: &str) -> (Option<String>, Option<String>, Option<S
     }
 }
 
-fn known_helper_info(proc_lower: &str, exe_path: &str) -> Option<(String, String)> {
+pub(crate) fn known_helper_info(proc_lower: &str, exe_path: &str) -> Option<(String, String)> {
     match proc_lower {
         "amplibraryagent.exe" => Some((
             "Apple Music".into(),
@@ -137,32 +151,80 @@ fn known_helper_info(proc_lower: &str, exe_path: &str) -> Option<(String, String
         "steam.exe" => Some(("Steam".into(), "Steam gaming client (Valve)".into())),
         "discord.exe" => Some(("Discord".into(), "Discord voice & chat app".into())),
         "spotify.exe" => Some(("Spotify".into(), "Spotify music streaming client".into())),
-        "obs64.exe" | "obs32.exe" => Some(("OBS Studio".into(), "OBS Studio broadcast audio".into())),
+        "obs64.exe" | "obs32.exe" => {
+            Some(("OBS Studio".into(), "OBS Studio broadcast audio".into()))
+        }
         "chrome.exe" => Some(("Google Chrome".into(), "Google Chrome web browser".into())),
         "msedge.exe" => Some(("Microsoft Edge".into(), "Microsoft Edge web browser".into())),
-        "firefox.exe" => Some(("Mozilla Firefox".into(), "Mozilla Firefox web browser".into())),
+        "firefox.exe" => Some((
+            "Mozilla Firefox".into(),
+            "Mozilla Firefox web browser".into(),
+        )),
         "brave.exe" => Some(("Brave Browser".into(), "Brave web browser".into())),
         "opera.exe" => Some(("Opera Browser".into(), "Opera web browser".into())),
-        "vlc.exe" => Some(("VLC Media Player".into(), "VideoLAN VLC media player".into())),
+        "vlc.exe" => Some((
+            "VLC Media Player".into(),
+            "VideoLAN VLC media player".into(),
+        )),
         "msedgewebview2.exe" => Some((
             "WebView2 App".into(),
             "Embedded Microsoft Edge WebView2 audio component".into(),
         )),
         _ => {
-            // Try extracting Windows Store app package name from WindowsApps path
-            let lower_path = exe_path.to_lowercase();
-            if let Some(pos) = lower_path.find("\\windowsapps\\") {
-                let after = &exe_path[pos + "\\windowsapps\\".len()..];
-                if let Some(pkg) = after.split('\\').next() {
-                    let clean_pkg = pkg.split('_').next().unwrap_or(pkg);
-                    return Some((
-                        clean_pkg.to_string(),
-                        format!("Windows Store app ({clean_pkg})"),
-                    ));
+            // Safely extract Windows Store app package name via Path::components() so Unicode
+            // characters whose byte length changes under .to_lowercase() (e.g. 'İ') never panic.
+            let mut comps = Path::new(exe_path).components();
+            while let Some(c) = comps.next() {
+                if let Component::Normal(seg) = c {
+                    if seg.to_string_lossy().eq_ignore_ascii_case("WindowsApps") {
+                        if let Some(Component::Normal(pkg_os)) = comps.next() {
+                            let pkg = pkg_os.to_string_lossy();
+                            let clean_pkg = pkg.split('_').next().unwrap_or(&pkg);
+                            if !clean_pkg.is_empty() {
+                                return Some((
+                                    clean_pkg.to_string(),
+                                    format!("Windows Store app ({clean_pkg})"),
+                                ));
+                            }
+                        }
+                        break;
+                    }
                 }
             }
             None
         }
+    }
+}
+
+#[cfg(windows)]
+fn query_process_image_path(pid: u32) -> String {
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut cap = 512usize;
+        let mut result = String::new();
+        while cap <= 4096 {
+            let mut buf = vec![0u16; cap];
+            let mut size = buf.len() as u32;
+            match QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut size,
+            ) {
+                Ok(()) if size > 0 => {
+                    result = String::from_utf16_lossy(&buf[..size as usize]);
+                    break;
+                }
+                Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {
+                    cap *= 2;
+                }
+                _ => break,
+            }
+        }
+        let _ = CloseHandle(handle);
+        result
     }
 }
 
@@ -178,23 +240,7 @@ fn resolve_process_details(pid: u32) -> ProcessDetails {
         };
     }
 
-    let mut full_path = String::new();
-    unsafe {
-        if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-            let mut buf = [0u16; 512];
-            let mut size = buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(
-                handle,
-                PROCESS_NAME_WIN32,
-                PWSTR(buf.as_mut_ptr()),
-                &mut size,
-            );
-            let _ = CloseHandle(handle);
-            if ok.is_ok() && size > 0 {
-                full_path = String::from_utf16_lossy(&buf[..size as usize]);
-            }
-        }
-    }
+    let full_path = query_process_image_path(pid);
 
     if full_path.is_empty() {
         return ProcessDetails {
@@ -214,7 +260,7 @@ fn resolve_process_details(pid: u32) -> ProcessDetails {
         .unwrap_or(file_name)
         .to_uppercase();
 
-    // Check cached PE metadata (drop lock BEFORE `if let` so `else` branch never deadlocks!)
+    // Check cached PE metadata (drop lock BEFORE `if let` so `else` branch never deadlocks)
     let cache = META_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let cached_hit = { cache.lock().get(&full_path).cloned() };
     let (friendly_app, description) = if let Some(hit) = cached_hit {
@@ -244,7 +290,11 @@ fn resolve_process_details(pid: u32) -> ProcessDetails {
             };
             (app, summary)
         };
-        cache.lock().insert(full_path.clone(), computed.clone());
+        let mut guard = cache.lock();
+        if guard.len() >= META_CACHE_MAX_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(full_path.clone(), computed.clone());
         computed
     };
 
@@ -258,6 +308,9 @@ fn resolve_process_details(pid: u32) -> ProcessDetails {
 }
 
 /// Enumerates active WASAPI audio sessions across active render and capture endpoints.
+/// Skips `AudioSessionStateExpired` zombies and when multiple sessions share `(process_name, is_capture)`,
+/// prefers `AudioSessionStateActive` and highest peak level so multi-process apps (Discord, browsers)
+/// report their live audio PID and meters.
 pub fn list_audio_sessions(
     app_routes: &HashMap<String, ChannelId>,
     virtual_endpoint_map: &HashMap<ChannelId, String>,
@@ -271,8 +324,7 @@ pub fn list_audio_sessions(
     #[cfg(windows)]
     {
         let _com = ComGuard::init_mta();
-        let mut sessions = Vec::new();
-        let mut seen_keys: HashSet<(String, bool)> = HashSet::new();
+        let mut best_by_key: HashMap<(String, bool), (bool, AudioSessionInfo)> = HashMap::new();
 
         let dev_to_channel: HashMap<&str, ChannelId> = virtual_endpoint_map
             .iter()
@@ -283,7 +335,7 @@ pub fn list_audio_sessions(
             let Ok(enumerator) =
                 CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
             else {
-                return sessions;
+                return Vec::new();
             };
 
             for (flow, is_capture) in [(eRender, false), (eCapture, true)] {
@@ -309,6 +361,12 @@ pub fn list_audio_sessions(
                         let Ok(ctrl) = session_enum.GetSession(s_idx) else {
                             continue;
                         };
+                        let state = ctrl.GetState().ok();
+                        if state == Some(AudioSessionStateExpired) {
+                            continue;
+                        }
+                        let is_active = state == Some(AudioSessionStateActive);
+
                         let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
                             continue;
                         };
@@ -318,9 +376,6 @@ pub fn list_audio_sessions(
                         }
                         let details = resolve_process_details(pid);
                         if details.process_name.contains("jimpee") {
-                            continue;
-                        }
-                        if !seen_keys.insert((details.process_name.clone(), is_capture)) {
                             continue;
                         }
 
@@ -346,7 +401,8 @@ pub fn list_audio_sessions(
                                 .or_else(|| dev_to_channel.get(device_id.as_str()).copied())
                         };
 
-                        sessions.push(AudioSessionInfo {
+                        let key = (details.process_name.clone(), is_capture);
+                        let candidate = AudioSessionInfo {
                             pid,
                             process_name: details.process_name,
                             display_name: details.display_name,
@@ -359,21 +415,38 @@ pub fn list_audio_sessions(
                             volume,
                             muted,
                             peak,
-                        });
+                        };
+
+                        match best_by_key.get_mut(&key) {
+                            None => {
+                                best_by_key.insert(key, (is_active, candidate));
+                            }
+                            Some((prev_active, prev_info)) => {
+                                let replace = (is_active && !*prev_active)
+                                    || (is_active == *prev_active
+                                        && candidate.peak > prev_info.peak);
+                                if replace {
+                                    *prev_active = is_active;
+                                    *prev_info = candidate;
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
+
+        let mut sessions: Vec<AudioSessionInfo> =
+            best_by_key.into_values().map(|(_, info)| info).collect();
         sessions.sort_by(|a, b| a.friendly_app.cmp(&b.friendly_app));
         sessions
     }
 }
 
 /// Applies JIMPEE mixer volumes, mutes, and ChatMix directly to active WASAPI render sessions.
-pub fn sync_session_volumes(
-    cfg: &JimpeeConfig,
-    virtual_endpoint_map: &HashMap<ChannelId, String>,
-) {
+/// Skips redundant COM writes when values already match, and restores sessions back to `1.0` /
+/// unmuted when transitioning onto a virtual DSP device or becoming unassigned.
+pub fn sync_session_volumes(cfg: &JimpeeConfig, virtual_endpoint_map: &HashMap<ChannelId, String>) {
     #[cfg(not(windows))]
     {
         let _ = (cfg, virtual_endpoint_map);
@@ -382,7 +455,11 @@ pub fn sync_session_volumes(
     #[cfg(windows)]
     {
         let _com = ComGuard::init_mta();
-        let master = cfg.channels.get(&ChannelId::Master).cloned().unwrap_or_default();
+        let master = cfg
+            .channels
+            .get(&ChannelId::Master)
+            .cloned()
+            .unwrap_or_default();
         let (cm_game, cm_chat) = compute_chatmix_gains(cfg.chatmix);
 
         let dev_to_channel: HashMap<&str, ChannelId> = virtual_endpoint_map
@@ -390,14 +467,15 @@ pub fn sync_session_volumes(
             .map(|(ch, id)| (id.as_str(), *ch))
             .collect();
 
+        let managed = MANAGED_DIRECT_PROCESSES.get_or_init(|| Mutex::new(HashSet::new()));
+
         unsafe {
             let Ok(enumerator) =
                 CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
             else {
                 return;
             };
-            let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
-            else {
+            let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
                 return;
             };
             let dev_count = collection.GetCount().unwrap_or(0);
@@ -420,6 +498,9 @@ pub fn sync_session_volumes(
                     let Ok(ctrl) = session_enum.GetSession(s_idx) else {
                         continue;
                     };
+                    if ctrl.GetState().ok() == Some(AudioSessionStateExpired) {
+                        continue;
+                    }
                     let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
                         continue;
                     };
@@ -434,10 +515,18 @@ pub fn sync_session_volumes(
                         .copied()
                         .or_else(|| dev_to_channel.get(device_id.as_str()).copied());
 
-                    if let Some(ch) = channel {
-                        if ch == ChannelId::Mic || ch == ChannelId::Master || is_dsp_virtual_dev {
-                            continue;
+                    let direct_apply = match channel {
+                        Some(ch)
+                            if ch != ChannelId::Mic
+                                && ch != ChannelId::Master
+                                && !is_dsp_virtual_dev =>
+                        {
+                            Some(ch)
                         }
+                        _ => None,
+                    };
+
+                    if let Some(ch) = direct_apply {
                         let ch_state = cfg.channels.get(&ch).cloned().unwrap_or_default();
                         let cm = match ch {
                             ChannelId::Game => cm_game,
@@ -451,9 +540,34 @@ pub fn sync_session_volumes(
                             ch_state.muted,
                             cm,
                         );
+                        let target_mute = master.muted || ch_state.muted;
+
                         if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
-                            let _ = vol.SetMasterVolume(target_vol, std::ptr::null());
-                            let _ = vol.SetMute(master.muted || ch_state.muted, std::ptr::null());
+                            let cur_vol = vol.GetMasterVolume().unwrap_or(-1.0);
+                            if (cur_vol - target_vol).abs() > 0.005 {
+                                let _ = vol.SetMasterVolume(target_vol, std::ptr::null());
+                            }
+                            let cur_mute =
+                                vol.GetMute().map(|b| b.as_bool()).unwrap_or(!target_mute);
+                            if cur_mute != target_mute {
+                                let _ = vol.SetMute(target_mute, std::ptr::null());
+                            }
+                        }
+                        managed.lock().insert(details.process_name);
+                    } else {
+                        // If JIMPEE previously managed this process in direct mode and it has now
+                        // moved onto a virtual DSP device or been unrouted, restore unity volume once.
+                        let was_managed = managed.lock().remove(&details.process_name);
+                        if was_managed {
+                            if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
+                                let cur_vol = vol.GetMasterVolume().unwrap_or(1.0);
+                                if (cur_vol - 1.0).abs() > 0.005 {
+                                    let _ = vol.SetMasterVolume(1.0, std::ptr::null());
+                                }
+                                if vol.GetMute().map(|b| b.as_bool()).unwrap_or(false) {
+                                    let _ = vol.SetMute(false, std::ptr::null());
+                                }
+                            }
                         }
                     }
                 }

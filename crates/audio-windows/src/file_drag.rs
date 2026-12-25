@@ -5,6 +5,18 @@
 #[cfg(windows)]
 use std::path::Path;
 
+/// Strips the Windows extended-length path prefix (`\\?\`) while converting canonicalized
+/// UNC paths (`\\?\UNC\server\share`) properly back to `\\server\share`.
+pub(crate) fn strip_extended_path_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
 #[cfg(windows)]
 #[windows::core::implement(windows::Win32::System::Ole::IDropSource)]
 struct SimpleDropSource;
@@ -36,6 +48,39 @@ impl windows::Win32::System::Ole::IDropSource_Impl for SimpleDropSource_Impl {
     }
 }
 
+/// RAII guard for an `HGLOBAL` allocation; frees the handle unless ownership is transferred
+/// to the Windows Clipboard via a successful `SetClipboardData`.
+#[cfg(windows)]
+struct GlobalMemGuard {
+    hmem: Option<windows::Win32::Foundation::HGLOBAL>,
+}
+
+#[cfg(windows)]
+impl GlobalMemGuard {
+    fn new(hmem: windows::Win32::Foundation::HGLOBAL) -> Self {
+        Self { hmem: Some(hmem) }
+    }
+
+    fn raw(&self) -> windows::Win32::Foundation::HGLOBAL {
+        self.hmem.expect("HGLOBAL already disarmed")
+    }
+
+    fn disarm(&mut self) {
+        self.hmem = None;
+    }
+}
+
+#[cfg(windows)]
+impl Drop for GlobalMemGuard {
+    fn drop(&mut self) {
+        if let Some(hmem) = self.hmem.take() {
+            unsafe {
+                let _ = windows::Win32::Foundation::GlobalFree(hmem);
+            }
+        }
+    }
+}
+
 /// Builds a native Windows Shell `IDataObject` for a file path (identical to dragging from Explorer).
 #[cfg(windows)]
 pub(crate) fn create_shell_file_data_object(
@@ -48,9 +93,7 @@ pub(crate) fn create_shell_file_data_object(
 
     let canonical = std::fs::canonicalize(path)
         .map_err(|e| format!("File not found for drag-and-drop: {e}"))?;
-    // Strip Windows extended-length prefix \\?\ which confuses some Shell APIs
-    let clean_str = canonical.to_string_lossy().to_string();
-    let clean_str = clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str);
+    let clean_str = strip_extended_path_prefix(&canonical.to_string_lossy());
     let wide: Vec<u16> = clean_str.encode_utf16().chain(std::iter::once(0)).collect();
 
     unsafe {
@@ -85,7 +128,7 @@ pub fn start_native_file_drag(path: &str) -> Result<bool, String> {
 
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::DRAGDROP_S_DROP;
+        use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, RPC_E_CHANGED_MODE};
         use windows::Win32::System::Ole::{
             DoDragDrop, IDropSource, OleInitialize, OleUninitialize, DROPEFFECT, DROPEFFECT_COPY,
         };
@@ -95,20 +138,33 @@ pub fn start_native_file_drag(path: &str) -> Result<bool, String> {
         }
 
         unsafe {
-            let ole_hr = OleInitialize(None);
-            let need_uninit = ole_hr.is_ok();
+            if let Err(e) = OleInitialize(None) {
+                if e.code() == RPC_E_CHANGED_MODE {
+                    return Err(
+                        "Native drag-and-drop requires an OLE STA thread (RPC_E_CHANGED_MODE)."
+                            .into(),
+                    );
+                }
+                return Err(format!("OleInitialize failed: {e}"));
+            }
 
             let res = (|| -> Result<bool, String> {
                 let data_obj = create_shell_file_data_object(path)?;
                 let drop_source: IDropSource = SimpleDropSource.into();
                 let mut effect = DROPEFFECT(0);
                 let hr = DoDragDrop(&data_obj, &drop_source, DROPEFFECT_COPY, &mut effect);
-                Ok(hr == DRAGDROP_S_DROP && (effect.0 & DROPEFFECT_COPY.0) != 0)
+                if hr == DRAGDROP_S_DROP {
+                    Ok((effect.0 & DROPEFFECT_COPY.0) != 0)
+                } else if hr == DRAGDROP_S_CANCEL {
+                    Ok(false)
+                } else if hr.is_err() {
+                    Err(format!("DoDragDrop failed: 0x{:08X}", hr.0 as u32))
+                } else {
+                    Ok(false)
+                }
             })();
 
-            if need_uninit {
-                OleUninitialize();
-            }
+            OleUninitialize();
             res
         }
     }
@@ -134,8 +190,7 @@ pub fn copy_file_to_clipboard(path: &str) -> Result<(), String> {
 
         let canonical =
             std::fs::canonicalize(path).map_err(|e| format!("Clip file not found: {e}"))?;
-        let clean_str = canonical.to_string_lossy().to_string();
-        let clean_str = clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str);
+        let clean_str = strip_extended_path_prefix(&canonical.to_string_lossy());
         // Double-null-terminated UTF-16 path list
         let wide: Vec<u16> = clean_str.encode_utf16().chain([0u16, 0u16]).collect();
 
@@ -145,9 +200,11 @@ pub fn copy_file_to_clipboard(path: &str) -> Result<(), String> {
         const CF_HDROP: u32 = 15;
 
         unsafe {
-            let hmem = GlobalAlloc(GHND, total_bytes)
-                .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
-            let ptr = GlobalLock(hmem) as *mut u8;
+            let hmem =
+                GlobalAlloc(GHND, total_bytes).map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+            let mut mem_guard = GlobalMemGuard::new(hmem);
+
+            let ptr = GlobalLock(mem_guard.raw()) as *mut u8;
             if ptr.is_null() {
                 return Err("GlobalLock failed.".into());
             }
@@ -164,17 +221,51 @@ pub fn copy_file_to_clipboard(path: &str) -> Result<(), String> {
                 ptr.add(header_size),
                 wide.len() * 2,
             );
-            let _ = GlobalUnlock(hmem);
+            let _ = GlobalUnlock(mem_guard.raw());
 
-            OpenClipboard(HWND(std::ptr::null_mut()))
-                .map_err(|e| format!("Could not open Windows clipboard: {e}"))?;
-            let _ = EmptyClipboard();
-            let set_res = SetClipboardData(CF_HDROP, HANDLE(hmem.0));
+            // Retry OpenClipboard briefly to handle transient locks by Discord / clipboard managers
+            let mut opened = false;
+            let mut last_open_err = None;
+            for attempt in 0..4 {
+                match OpenClipboard(HWND(std::ptr::null_mut())) {
+                    Ok(()) => {
+                        opened = true;
+                        break;
+                    }
+                    Err(e) => {
+                        last_open_err = Some(e);
+                        if attempt < 3 {
+                            std::thread::sleep(std::time::Duration::from_millis(15));
+                        }
+                    }
+                }
+            }
+            if !opened {
+                return Err(format!(
+                    "Could not open Windows clipboard: {}",
+                    last_open_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "busy".into())
+                ));
+            }
+
+            let empty_res = EmptyClipboard();
+            if let Err(e) = empty_res {
+                let _ = CloseClipboard();
+                return Err(format!("EmptyClipboard failed: {e}"));
+            }
+
+            let set_res = SetClipboardData(CF_HDROP, HANDLE(mem_guard.raw().0));
             let _ = CloseClipboard();
 
-            set_res
-                .map(|_| ())
-                .map_err(|e| format!("SetClipboardData(CF_HDROP) failed: {e}"))
+            match set_res {
+                Ok(_) => {
+                    // Ownership transferred to the Windows clipboard — do not GlobalFree.
+                    mem_guard.disarm();
+                    Ok(())
+                }
+                Err(e) => Err(format!("SetClipboardData(CF_HDROP) failed: {e}")),
+            }
         }
     }
 }

@@ -17,10 +17,9 @@ pub use clips::{
     clips_output_dir, compress_clip_for_discord, delete_clip_file, detect_gpu_encoder,
     export_clip_for_discord_tier, extract_preview_frame_rgb, list_saved_clips,
     load_clip_for_editor, open_clip_in_player, play_clip_saved_chime, reveal_clip_in_explorer,
-    ClipEditorMedia, ClipRecorder, ClipVideoPlayer, ClipsRuntimeState, DiscordTier,
-    GpuEncoderInfo, RgbFrame, SavedClipInfo,
+    ClipEditorMedia, ClipRecorder, ClipVideoPlayer, ClipsRuntimeState, DiscordTier, GpuEncoderInfo,
+    RgbFrame, SavedClipInfo,
 };
-pub use file_drag::{copy_file_to_clipboard, start_native_file_drag};
 pub use devices::{
     auto_map_virtual_endpoints, classify_virtual_device, default_physical_capture_device,
     default_physical_render_device, list_audio_devices,
@@ -34,6 +33,7 @@ pub use driver_setup::{
     uninstall_mic_apo, windows_boot_unix_secs,
 };
 pub use engine::AudioEngine;
+pub use file_drag::{copy_file_to_clipboard, start_native_file_drag};
 pub use hotkeys::{GlobalHotkeyManager, HotkeyAction};
 pub use policy::{set_default_audio_endpoint, set_process_audio_endpoint};
 pub use sessions::{list_audio_sessions, sync_session_volumes};
@@ -50,13 +50,405 @@ pub use studio::{
 };
 pub use updater::{
     check_for_updates, download_and_apply_update, is_newer_version, is_start_with_windows_enabled,
-    open_url_in_browser, parse_github_release_json, parse_sha256_for_asset,
-    set_start_with_windows, UpdateCheckResult, UpdateInfo, CURRENT_VERSION, GITHUB_REPO,
+    open_url_in_browser, parse_github_release_json, parse_sha256_for_asset, set_start_with_windows,
+    UpdateCheckResult, UpdateInfo, CURRENT_VERSION, GITHUB_REPO,
 };
 pub use window_ops::{
     find_process_main_hwnd, is_window_visible, post_close_window, restore_and_focus_window,
     SingleInstanceGuard, SingleInstanceStatus,
 };
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use audio_core::{AudioDeviceInfo, ChannelId, DeviceFlow};
+    use std::fs;
+
+    /// Builds a minimal synthetic uncompressed ZIP file in memory for testing zip-slip/symlink rejection.
+    fn build_minimal_zip(entries: &[(&str, &[u8], u16, u32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+
+        for &(name, data, ver_made_by, ext_attr) in entries {
+            let local_offset = out.len() as u32;
+            let name_bytes = name.as_bytes();
+            let name_len = name_bytes.len() as u16;
+            let data_len = data.len() as u32;
+
+            // Local file header (PK\x03\x04)
+            out.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // stored
+            out.extend_from_slice(&0u16.to_le_bytes()); // time
+            out.extend_from_slice(&0u16.to_le_bytes()); // date
+            out.extend_from_slice(&0u32.to_le_bytes()); // crc
+            out.extend_from_slice(&data_len.to_le_bytes());
+            out.extend_from_slice(&data_len.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            // Central directory header (PK\x01\x02)
+            cd.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+            cd.extend_from_slice(&ver_made_by.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&data_len.to_le_bytes());
+            cd.extend_from_slice(&data_len.to_le_bytes());
+            cd.extend_from_slice(&name_len.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&ext_attr.to_le_bytes());
+            cd.extend_from_slice(&local_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&cd);
+
+        // End of central directory (PK\x05\x06)
+        out.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn updater_semver_json_and_strict_checksum_matching() {
+        assert!(is_newer_version("0.1.0", "v0.2.0"));
+        assert!(is_newer_version("0.9.0", "0.10.0"));
+        assert!(is_newer_version("0.1.0", "1.0.0"));
+        assert!(!is_newer_version("0.2.0", "v0.2.0"));
+        assert!(!is_newer_version("0.3.0", "v0.2.9"));
+
+        let sample_json = r#"{
+            "tag_name": "v0.2.0",
+            "name": "JIMPEE v0.2.0",
+            "body": "- Added Clip Studio\n- Added Soundboard Post-AI-NC",
+            "html_url": "https://github.com/iicefreeeze/JIMPEE/releases/tag/v0.2.0",
+            "assets": [
+                {
+                    "name": "JIMPEE-windows-x64.zip",
+                    "browser_download_url": "https://github.com/iicefreeeze/JIMPEE/releases/download/v0.2.0/JIMPEE-windows-x64.zip"
+                },
+                {
+                    "name": "checksums.sha256",
+                    "browser_download_url": "https://github.com/iicefreeeze/JIMPEE/releases/download/v0.2.0/checksums.sha256"
+                }
+            ]
+        }"#;
+        let info = parse_github_release_json(sample_json, "0.1.0").expect("parse release json");
+        assert!(info.is_newer);
+        assert_eq!(info.latest_version, "0.2.0");
+        assert_eq!(info.asset_name, "JIMPEE-windows-x64.zip");
+        assert!(info.sha256_url.is_some());
+
+        let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        // Exact match and leading `*` / `./` accepted
+        assert_eq!(
+            parse_sha256_for_asset(
+                &format!("{h}  JIMPEE-windows-x64.zip\n"),
+                "JIMPEE-windows-x64.zip"
+            )
+            .as_deref(),
+            Some(h)
+        );
+        assert_eq!(
+            parse_sha256_for_asset(
+                &format!("{h} *./JIMPEE-windows-x64.zip\n"),
+                "JIMPEE-windows-x64.zip"
+            )
+            .as_deref(),
+            Some(h)
+        );
+        // Reject loose ends_with spoofing and hash-only fallback lines
+        assert!(parse_sha256_for_asset(
+            &format!("{h}  evil-JIMPEE-windows-x64.zip\n"),
+            "JIMPEE-windows-x64.zip"
+        )
+        .is_none());
+        assert!(parse_sha256_for_asset(&format!("{h}\n"), "JIMPEE-windows-x64.zip").is_none());
+    }
+
+    #[test]
+    fn updater_sha256_matches_nist_fips_180_4_vectors() {
+        assert_eq!(
+            updater::sha256_bytes(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            updater::sha256_bytes(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            updater::sha256_bytes(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn updater_rejects_traversal_untrusted_hosts_fail_open_and_unsafe_urls() {
+        // Asset name validation
+        assert!(updater::is_safe_asset_name("JIMPEE-windows-x64.zip"));
+        assert!(!updater::is_safe_asset_name("..\\evil.zip"));
+        assert!(!updater::is_safe_asset_name("../evil.zip"));
+        assert!(!updater::is_safe_asset_name("C:\\evil.zip"));
+        assert!(!updater::is_safe_asset_name(".hidden.zip"));
+        assert!(!updater::is_safe_asset_name("evil\u{2019});calc;#.zip"));
+
+        // GitHub host allowlist
+        assert!(updater::is_allowed_github_url(
+            "https://github.com/iicefreeeze/JIMPEE/releases/download/v1.0.0/JIMPEE.zip"
+        ));
+        assert!(updater::is_allowed_github_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        ));
+        assert!(!updater::is_allowed_github_url(
+            "http://github.com/iicefreeeze/JIMPEE/releases/download/v1.0.0/JIMPEE.zip"
+        ));
+        assert!(!updater::is_allowed_github_url(
+            "https://evil.example.com/github.com/JIMPEE.zip"
+        ));
+        assert!(!updater::is_allowed_github_url(
+            "https://github.com@evil.example.com/JIMPEE.zip"
+        ));
+
+        // Browser URL validation
+        assert!(updater::is_safe_browser_url(
+            "https://github.com/iicefreeeze/JIMPEE/issues/new"
+        ));
+        assert!(updater::is_safe_browser_url("http://127.0.0.1:8080/test"));
+        assert!(!updater::is_safe_browser_url(
+            "file:///C:/Windows/System32/calc.exe"
+        ));
+        assert!(!updater::is_safe_browser_url(
+            r"\\attacker\share\payload.exe"
+        ));
+        assert!(!updater::is_safe_browser_url("ms-msdt:/id PCWDiagnostic"));
+        assert!(!updater::is_safe_browser_url("https://github.com/foo bar"));
+        assert!(!updater::is_safe_browser_url("https://github.com/foo\nbar"));
+
+        // Fail-closed: missing sha256_url MUST abort immediately without touching network
+        let missing_sha = UpdateInfo {
+            current_version: "0.1.0".into(),
+            latest_version: "0.2.0".into(),
+            release_name: "v0.2.0".into(),
+            notes: String::new(),
+            asset_name: "JIMPEE-windows-x64.zip".into(),
+            zip_url: "https://github.com/iicefreeeze/JIMPEE/releases/download/v0.2.0/JIMPEE-windows-x64.zip".into(),
+            sha256_url: None,
+            html_url: "https://github.com/iicefreeeze/JIMPEE/releases".into(),
+            is_newer: true,
+        };
+        let err = download_and_apply_update(&missing_sha, |_, _| {}).unwrap_err();
+        assert!(
+            err.contains("SHA-256"),
+            "Expected fail-closed SHA-256 error, got: {err}"
+        );
+
+        // ZIP central directory validator: accepts clean archive, rejects zip-slip & Unix symlink
+        let tmp = std::env::temp_dir().join(format!("jimpee_zip_sec_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+
+        let clean_zip = tmp.join("clean.zip");
+        fs::write(
+            &clean_zip,
+            build_minimal_zip(&[("jimpee.exe", b"MZ", 0, 0)]),
+        )
+        .unwrap();
+        assert!(updater::validate_zip_archive(&clean_zip).is_ok());
+
+        let slip_zip = tmp.join("slip.zip");
+        fs::write(
+            &slip_zip,
+            build_minimal_zip(&[("../evil.exe", b"MZ", 0, 0)]),
+        )
+        .unwrap();
+        assert!(updater::validate_zip_archive(&slip_zip).is_err());
+
+        let symlink_zip = tmp.join("sym.zip");
+        let unix_symlink_attr = (0o120777u32) << 16;
+        fs::write(
+            &symlink_zip,
+            build_minimal_zip(&[("jimpee.exe", b"/etc/passwd", 3 << 8, unix_symlink_attr)]),
+        )
+        .unwrap();
+        assert!(updater::validate_zip_archive(&symlink_zip).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sessions_known_helper_handles_unicode_windowsapps_without_panic() {
+        // Turkish capital I-with-dot (U+0130, 2 UTF-8 bytes) lowercases to 3 UTF-8 bytes;
+        // previously caused a UTF-8 byte-offset slicing panic.
+        let tricky = "C:\\İ\\İ\\WindowsApps\\AppleInc.AppleMusicWin_1.2.3_x64\\Helper.exe";
+        let res = sessions::known_helper_info("helper.exe", tricky);
+        assert_eq!(
+            res,
+            Some((
+                "AppleInc.AppleMusicWin".into(),
+                "Windows Store app (AppleInc.AppleMusicWin)".into()
+            ))
+        );
+
+        let known = sessions::known_helper_info("discord.exe", r"C:\Apps\Discord.exe");
+        assert_eq!(known.as_ref().map(|x| x.0.as_str()), Some("Discord"));
+    }
+
+    #[test]
+    fn file_drag_strips_extended_and_unc_prefixes_cleanly() {
+        assert_eq!(
+            file_drag::strip_extended_path_prefix(r"\\?\C:\Users\Alice\clip.mp4"),
+            r"C:\Users\Alice\clip.mp4"
+        );
+        assert_eq!(
+            file_drag::strip_extended_path_prefix(r"\\?\UNC\nas\clips\highlight.mp4"),
+            r"\\nas\clips\highlight.mp4"
+        );
+        assert_eq!(
+            file_drag::strip_extended_path_prefix(r"D:\Clips\test.mp4"),
+            r"D:\Clips\test.mp4"
+        );
+    }
+
+    #[test]
+    fn diagnostics_redacts_case_insensitive_username_profile_and_hostname() {
+        let sample = "Path C:\\Users\\johnd\\AppData, device JOHNDOE's AirPods, host DESKTOP-ALPHA, audio media disabled";
+        let redacted = diagnostics::redact_pii_with(
+            sample,
+            Some("JohnDoe"),
+            Some(r"C:\Users\johnd"),
+            Some("desktop-alpha"),
+        );
+        assert!(!redacted.to_lowercase().contains("johndoe"));
+        assert!(!redacted.to_lowercase().contains("johnd"));
+        assert!(!redacted.to_lowercase().contains("desktop-alpha"));
+        assert!(redacted.contains("<USER>"));
+        assert!(redacted.contains("<HOST>"));
+
+        // Short 2-letter username ("ed") must NOT mangle words like "disabled" or "media"
+        let short_sample = "User ed opened C:\\Users\\ed\\file, audio disabled, media enabled";
+        let short_redacted =
+            diagnostics::redact_pii_with(short_sample, Some("Ed"), Some(r"C:\Users\ed"), None);
+        assert!(short_redacted.contains("disabled"));
+        assert!(short_redacted.contains("media"));
+        assert!(short_redacted.contains(r"C:\Users\<USER>\file"));
+        assert!(short_redacted.contains("User <USER> opened"));
+    }
+
+    #[test]
+    fn driver_setup_validates_device_id_format() {
+        assert!(driver_setup::is_valid_audio_device_id(
+            "{0.0.1.00000000}.{12345678-1234-1234-1234-1234567890ab}"
+        ));
+        assert!(!driver_setup::is_valid_audio_device_id(""));
+        assert!(!driver_setup::is_valid_audio_device_id("-Command calc.exe"));
+        assert!(!driver_setup::is_valid_audio_device_id("{bad}; calc.exe"));
+    }
+
+    #[test]
+    fn policy_formats_swd_device_id_without_double_wrapping() {
+        let raw = "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}";
+        let wrapped = policy::format_render_swd_device_id(raw);
+        assert!(wrapped.starts_with(r"\\?\SWD#MMDEVAPI#"));
+        assert_eq!(policy::format_render_swd_device_id(&wrapped), wrapped);
+    }
+
+    #[test]
+    fn devices_classify_and_automap_virtual_endpoints() {
+        assert_eq!(
+            classify_virtual_device("JIMPEE Game (Virtual)", DeviceFlow::Render),
+            (true, Some(ChannelId::Game))
+        );
+        assert_eq!(
+            classify_virtual_device("Realtek Speakers", DeviceFlow::Render),
+            (false, None)
+        );
+        let devs = vec![
+            AudioDeviceInfo {
+                id: "v1".into(),
+                name: "CABLE-A Input (VB-Audio)".into(),
+                flow: DeviceFlow::Render,
+                is_default: false,
+                is_virtual: true,
+                suggested_channel: Some(ChannelId::Game),
+            },
+            AudioDeviceInfo {
+                id: "v2".into(),
+                name: "Virtual Audio Output".into(),
+                flow: DeviceFlow::Render,
+                is_default: false,
+                is_virtual: true,
+                suggested_channel: None,
+            },
+        ];
+        let map = auto_map_virtual_endpoints(&devs);
+        assert_eq!(map.get(&ChannelId::Game).map(|d| d.id.as_str()), Some("v1"));
+        assert_eq!(map.get(&ChannelId::Chat).map(|d| d.id.as_str()), Some("v2"));
+    }
+
+    #[test]
+    fn engine_soft_clip_is_smooth_and_bounded() {
+        assert_eq!(engine::soft_clip(0.5), 0.5);
+        assert_eq!(engine::soft_clip(-0.9), -0.9);
+        assert_eq!(engine::soft_clip(f32::NAN), 0.0);
+        let hi = engine::soft_clip(10.0);
+        assert!(hi > 0.99 && hi <= 1.0);
+        let lo = engine::soft_clip(-10.0);
+        assert!((-1.0..-0.99).contains(&lo));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hotkeys_parse_hotkey_supports_extended_keys_and_minus() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_F13, VK_F24, VK_LEFT, VK_NUMPAD1, VK_OEM_MINUS,
+            VK_SPACE,
+        };
+        let (mods, vk) = hotkeys::parse_hotkey("Ctrl+Alt+Left").expect("Ctrl+Alt+Left");
+        assert_eq!(mods, MOD_NOREPEAT.0 | MOD_CONTROL.0 | MOD_ALT.0);
+        assert_eq!(vk, VK_LEFT.0 as u32);
+
+        let (mods_m, vk_m) = hotkeys::parse_hotkey("Ctrl+-").expect("Ctrl+-");
+        assert_eq!(mods_m, MOD_NOREPEAT.0 | MOD_CONTROL.0);
+        assert_eq!(vk_m, VK_OEM_MINUS.0 as u32);
+
+        assert_eq!(
+            hotkeys::parse_hotkey("F13").map(|x| x.1),
+            Some(VK_F13.0 as u32)
+        );
+        assert_eq!(
+            hotkeys::parse_hotkey("F24").map(|x| x.1),
+            Some(VK_F24.0 as u32)
+        );
+        assert_eq!(
+            hotkeys::parse_hotkey("Numpad1").map(|x| x.1),
+            Some(VK_NUMPAD1.0 as u32)
+        );
+        assert_eq!(
+            hotkeys::parse_hotkey("Ctrl+Space").map(|x| x.1),
+            Some(VK_SPACE.0 as u32)
+        );
+        assert!(hotkeys::parse_hotkey("").is_none());
+        assert!(hotkeys::parse_hotkey("Ctrl+Alt").is_none());
+    }
+}
 
 #[cfg(all(test, windows))]
 mod tests {
@@ -64,9 +456,13 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
+    #[ignore = "requires Windows audio endpoints"]
     fn wasapi_devices_and_sessions_enumerate_cleanly() {
         let devices = list_audio_devices();
-        assert!(!devices.is_empty(), "Expected at least one Windows audio device");
+        assert!(
+            !devices.is_empty(),
+            "Expected at least one Windows audio device"
+        );
         assert!(
             default_physical_render_device(&devices).is_some(),
             "Expected a default physical playback device"
@@ -102,13 +498,17 @@ mod tests {
         assert_eq!(edited.len(), 48_000);
         // Normalized peak should be close to -1 dBFS (~0.891)
         let peak = edited.iter().fold(0.0_f32, |a, &x| a.max(x.abs()));
-        assert!((peak - 0.891).abs() < 0.05, "Expected normalized peak ~0.891, got {peak}");
+        assert!(
+            (peak - 0.891).abs() < 0.05,
+            "Expected normalized peak ~0.891, got {peak}"
+        );
         // Fade-in starts near 0, fade-out ends near 0
         assert!(edited[0].abs() < 0.01);
         assert!(edited[edited.len() - 1].abs() < 0.01);
 
         // Roundtrip through 16-bit WAV -> symphonia decoder
-        let tmp = std::env::temp_dir().join(format!("jimpee_studio_test_{}.wav", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("jimpee_studio_test_{}.wav", std::process::id()));
         write_wav_16bit(&tmp, &edited, 48_000).expect("write wav");
         let decoded = decode_audio_to_48k_mono(&tmp.to_string_lossy()).expect("decode wav");
         assert_eq!(decoded.len(), 48_000);
@@ -116,6 +516,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires external tools/GPU/network"]
     fn soundboard_all_codecs_decode_wav_mp3_ogg_flac_m4a() {
         let tools = check_studio_tools();
         let ffmpeg = tools
@@ -128,9 +529,16 @@ mod tests {
         let src_wav = dir.join("tone.wav");
         let status = std::process::Command::new(&ffmpeg)
             .args([
-                "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
                 "sine=frequency=440:sample_rate=44100:duration=1",
-                "-ac", "2", &src_wav.to_string_lossy(),
+                "-ac",
+                "2",
+                &src_wav.to_string_lossy(),
             ])
             .status()
             .expect("ffmpeg wav gen");
@@ -167,13 +575,17 @@ mod tests {
                 pcm.len()
             );
             assert!(peak > 0.05, "Expected audible peak for .{ext}, got {peak}");
-            println!("[PASS] Codec .{ext}: decoded {} samples @ 48kHz, peak={peak:.3}", pcm.len());
+            println!(
+                "[PASS] Codec .{ext}: decoded {} samples @ 48kHz, peak={peak:.3}",
+                pcm.len()
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
+    #[ignore = "requires external tools/GPU/network"]
     fn studio_ytdlp_download_edit_and_all_exports_end_to_end() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
@@ -191,12 +603,29 @@ mod tests {
         // Create a real 3-second H.264 + AAC test video
         let st = std::process::Command::new(&ffmpeg)
             .args([
-                "-loglevel", "error", "-y",
-                "-f", "lavfi", "-i", "testsrc=duration=3:size=640x360:rate=30",
-                "-f", "lavfi", "-i", "sine=frequency=523.25:sample_rate=48000:duration=3",
-                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "128k",
-                "-movflags", "+faststart",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=3:size=640x360:rate=30",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=523.25:sample_rate=48000:duration=3",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
                 &sample_mp4.to_string_lossy(),
             ])
             .status()
@@ -204,7 +633,6 @@ mod tests {
         assert!(st.success(), "Failed to build synthetic test MP4");
         let mp4_bytes = Arc::new(std::fs::read(&sample_mp4).expect("read test mp4"));
 
-        // Serve the test MP4 over a real local HTTP server so yt-dlp executes its full download pipeline
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind localhost");
         listener.set_nonblocking(true).ok();
         let port = listener.local_addr().unwrap().port();
@@ -237,39 +665,34 @@ mod tests {
 
         let url = format!("http://127.0.0.1:{port}/jimpee_test_video.mp4");
 
-        // 1. Test Audio Only download mode (yt-dlp -> FFmpeg 48kHz mono WAV -> waveform)
         let mut progress_hits = 0usize;
         let audio_media = download_youtube_media(&url, false, None, |p, msg| {
             progress_hits += 1;
             println!("  [Audio DL {:.0}%] {msg}", p * 100.0);
         })
         .expect("Audio-only yt-dlp download failed");
-        assert!(progress_hits >= 2, "Expected progress updates during Audio download");
+        assert!(progress_hits >= 2);
         assert!(!audio_media.has_video);
-        assert!(
-            (audio_media.duration_sec - 3.0).abs() < 0.3,
-            "Expected ~3.0s audio duration, got {}",
-            audio_media.duration_sec
-        );
+        assert!((audio_media.duration_sec - 3.0).abs() < 0.3);
         assert_eq!(audio_media.waveform_peaks.len(), 512);
-        let max_peak = audio_media.waveform_peaks.iter().copied().fold(0.0_f32, f32::max);
-        assert!(max_peak > 0.05, "Expected non-zero waveform peaks, got {max_peak}");
+        let max_peak = audio_media
+            .waveform_peaks
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max);
+        assert!(max_peak > 0.05);
         let _ = std::fs::remove_file(&audio_media.source_path);
-        println!("[PASS] Studio Audio-Only Download: {:.2}s, peak={max_peak:.2}", audio_media.duration_sec);
 
-        // 2. Test Video + Audio MP4 download mode
         let video_media = download_youtube_media(&url, true, None, |p, msg| {
             println!("  [Video DL {:.0}%] {msg}", p * 100.0);
         })
         .expect("Video+Audio yt-dlp download failed");
         assert!(video_media.has_video);
         assert!((video_media.duration_sec - 3.0).abs() < 0.3);
-        println!("[PASS] Studio Video+Audio MP4 Download: {:.2}s", video_media.duration_sec);
 
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();
 
-        // 3. Test Studio editing params: trim 0.5s..2.0s (1.5s) at 1.25x speed (= 1.20s), normalize + fades
         let params = StudioEditParams {
             start_sec: 0.5,
             end_sec: 2.0,
@@ -281,66 +704,65 @@ mod tests {
             loop_preview: false,
         };
 
-        // 3a. Export directly to Soundboard WAV
         let sb_wav = export_clip_for_soundboard(&video_media, &params, "JIMPEE_E2E_Test")
             .expect("export_clip_for_soundboard failed");
         let sb_pcm = decode_audio_to_48k_mono(&sb_wav).expect("decode exported soundboard wav");
         let sb_dur = sb_pcm.len() as f32 / 48_000.0;
-        assert!(
-            (sb_dur - 1.20).abs() < 0.08,
-            "Expected ~1.20s Soundboard WAV at 1.25x, got {sb_dur:.2}s"
-        );
+        assert!((sb_dur - 1.20).abs() < 0.08);
         let _ = std::fs::remove_file(&sb_wav);
-        println!("[PASS] Export to Soundboard WAV: {sb_dur:.2}s decoded cleanly");
 
-        // 3b. Export MP3
         let mp3_path = export_clip_mp3(&video_media, &params, "JIMPEE_E2E_Test")
             .expect("export_clip_mp3 failed");
         let mp3_pcm = decode_audio_to_48k_mono(&mp3_path).expect("decode exported mp3");
-        assert!(mp3_pcm.len() > 48_000, "Exported MP3 too short");
+        assert!(mp3_pcm.len() > 48_000);
         let _ = std::fs::remove_file(&mp3_path);
-        println!("[PASS] Export MP3: {} samples decoded cleanly", mp3_pcm.len());
 
-        // 3c. Export Trimmed Video MP4 + verify via ffprobe
         let mp4_path = export_trimmed_video(&video_media, &params, "JIMPEE_E2E_Test")
             .expect("export_trimmed_video failed");
         let ffprobe = ffmpeg.parent().unwrap().join("ffprobe.exe");
         let probe_out = std::process::Command::new(&ffprobe)
             .args([
-                "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0",
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "csv=p=0",
                 &mp4_path,
             ])
             .output()
             .expect("ffprobe trimmed mp4");
         let streams = String::from_utf8_lossy(&probe_out.stdout);
-        assert!(streams.contains("video"), "Exported MP4 missing video stream: {streams}");
-        assert!(streams.contains("audio"), "Exported MP4 missing audio stream: {streams}");
+        assert!(streams.contains("video"));
+        assert!(streams.contains("audio"));
         let mp4_size = std::fs::metadata(&mp4_path).map(|m| m.len()).unwrap_or(0);
-        assert!(mp4_size > 10_000, "Exported MP4 unexpectedly tiny: {mp4_size}");
+        assert!(mp4_size > 10_000);
         let _ = std::fs::remove_file(&mp4_path);
         let _ = std::fs::remove_file(&video_media.source_path);
         let _ = std::fs::remove_dir_all(&dir);
-        println!("[PASS] Export Trimmed Video MP4: {mp4_size} bytes (video + audio verified by ffprobe)");
     }
 
     #[test]
+    #[ignore = "requires Windows audio hardware and global hotkeys"]
     fn soundboard_live_playback_pacing_overlap_stop_and_ipc() {
         use audio_core::{SoundClip, SoundboardConfig};
         use std::time::{Duration, Instant};
 
-        // Write a tiny 0.35s quiet test WAV (-30 dB tone)
-        let tmp_wav = std::env::temp_dir().join(format!("jimpee_sb_live_{}.wav", std::process::id()));
+        let tmp_wav =
+            std::env::temp_dir().join(format!("jimpee_sb_live_{}.wav", std::process::id()));
         let len = (0.35 * 48_000.0) as usize;
         let samples: Vec<f32> = (0..len)
             .map(|i| 0.03 * (2.0 * std::f32::consts::PI * 330.0 * i as f32 / 48_000.0).sin())
             .collect();
         write_wav_16bit(&tmp_wav, &samples, 48_000).expect("write test wav");
 
-        let mut cfg = SoundboardConfig::default();
-        cfg.monitor_enabled = true;
-        cfg.monitor_volume = 0.02; // Whisper-quiet so live WASAPI monitor path executes cleanly
-        cfg.mic_volume = 0.85;
-        cfg.overlap_sounds = false;
+        let mut cfg = SoundboardConfig {
+            monitor_enabled: true,
+            monitor_volume: 0.02,
+            mic_volume: 0.85,
+            overlap_sounds: false,
+            ..Default::default()
+        };
 
         let player = SoundboardPlayer::start(&cfg, None);
         let clip_a = SoundClip {
@@ -360,7 +782,6 @@ mod tests {
             color_index: 1,
         };
 
-        // 1. Play clip A and verify accurate drift-free wall-clock pacing (~0.35s)
         let t0 = Instant::now();
         player.play_clip(clip_a.clone());
         let mut saw_playing = false;
@@ -374,38 +795,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let elapsed = t0.elapsed().as_secs_f32();
-        assert!(saw_playing, "Soundboard clip A never entered playing state");
-        assert!(
-            elapsed >= 0.25 && elapsed <= 0.70,
-            "Drift-free pacing check failed: 0.35s clip finished in {elapsed:.3}s"
-        );
-        println!(
-            "[PASS] Soundboard live playback + WASAPI monitor + drift-free pacing: 0.35s clip finished in {elapsed:.3}s (APO SB ready={})",
-            player.runtime_state().apo_soundboard_ready
-        );
+        assert!(saw_playing);
+        assert!((0.25..=0.70).contains(&elapsed));
 
-        // 2. Test Overlap = true (both clips playing simultaneously) & stop_all()
         cfg.overlap_sounds = true;
         player.update_settings(&cfg, None);
         player.play_clip(clip_a.clone());
         player.play_clip(clip_b.clone());
         std::thread::sleep(Duration::from_millis(45));
-        let rt_overlap = player.runtime_state();
-        assert_eq!(
-            rt_overlap.playing_progress.len(),
-            2,
-            "Expected 2 overlapping voices, got {:?}",
-            rt_overlap.playing_progress
-        );
+        assert_eq!(player.runtime_state().playing_progress.len(), 2);
         player.stop_all();
         std::thread::sleep(Duration::from_millis(20));
-        assert!(
-            player.runtime_state().playing_progress.is_empty(),
-            "stop_all() must immediately clear all active voices"
-        );
-        println!("[PASS] Soundboard overlap (2 simultaneous voices) + instant stop_all()");
+        assert!(player.runtime_state().playing_progress.is_empty());
 
-        // 3. Test StudioPreviewPlayer live playback + playhead advance + stop
         let preview = StudioPreviewPlayer::start(None);
         let media = LoadedStudioMedia {
             title: "Preview Test".into(),
@@ -415,36 +817,30 @@ mod tests {
             samples_48k: std::sync::Arc::new(samples),
             waveform_peaks: vec![0.03; 512],
         };
-        let mut p_params = StudioEditParams::default();
-        p_params.start_sec = 0.05;
-        p_params.end_sec = 0.35;
-        p_params.normalize = false;
+        let p_params = StudioEditParams {
+            start_sec: 0.05,
+            end_sec: 0.35,
+            normalize: false,
+            ..Default::default()
+        };
         preview.play_selection(&media, &p_params, None);
         std::thread::sleep(Duration::from_millis(90));
         let st = preview.state();
-        assert!(st.is_playing, "StudioPreviewPlayer should be playing");
-        assert!(
-            st.playhead_sec > 0.06,
-            "Expected playhead to advance past 0.06s, got {}",
-            st.playhead_sec
-        );
+        assert!(st.is_playing);
+        assert!(st.playhead_sec > 0.06);
         preview.stop();
-        assert!(!preview.state().is_playing, "StudioPreviewPlayer should stop immediately");
-        println!(
-            "[PASS] StudioPreviewPlayer WASAPI playback + live playhead ({:.3}s) + stop",
-            st.playhead_sec
-        );
+        assert!(!preview.state().is_playing);
 
-        // 4. Test GlobalHotkeyManager registration with Soundboard clip hotkeys + StopSoundboard
         let hk_cfg = audio_core::HotkeyConfig::default();
-        let mut sb_hk_cfg = SoundboardConfig::default();
-        sb_hk_cfg.stop_hotkey = "Ctrl+Alt+S".into();
-        sb_hk_cfg.clips = vec![clip_a, clip_b];
+        let sb_hk_cfg = SoundboardConfig {
+            stop_hotkey: "Ctrl+Alt+S".into(),
+            clips: vec![clip_a, clip_b],
+            ..Default::default()
+        };
         let clips_hk_cfg = audio_core::ClipsConfig::default();
         let hk_mgr = GlobalHotkeyManager::start(hk_cfg, sb_hk_cfg, clips_hk_cfg, |_| {});
         hk_mgr.signal_stop();
         drop(hk_mgr);
-        println!("[PASS] GlobalHotkeyManager Soundboard hotkeys (F8, Numpad1, Ctrl+Alt+S) registered cleanly");
 
         drop(player);
         drop(preview);
@@ -452,78 +848,48 @@ mod tests {
     }
 
     #[test]
-    fn updater_semver_json_checksum_and_live_github_check() {
-        assert!(is_newer_version("0.1.0", "v0.2.0"));
-        assert!(is_newer_version("0.9.0", "0.10.0"));
-        assert!(is_newer_version("0.1.0", "1.0.0"));
-        assert!(!is_newer_version("0.2.0", "v0.2.0"));
-        assert!(!is_newer_version("0.3.0", "v0.2.9"));
-
-        let sample_json = r#"{
-            "tag_name": "v0.2.0",
-            "name": "JIMPEE v0.2.0",
-            "body": "- Added Clip Studio\n- Added Soundboard Post-AI-NC",
-            "html_url": "https://github.com/iicefreeeze/JIMPEE/releases/tag/v0.2.0",
-            "assets": [
-                {
-                    "name": "JIMPEE-windows-x64.zip",
-                    "browser_download_url": "https://github.com/iicefreeeze/JIMPEE/releases/download/v0.2.0/JIMPEE-windows-x64.zip"
-                },
-                {
-                    "name": "checksums.sha256",
-                    "browser_download_url": "https://github.com/iicefreeeze/JIMPEE/releases/download/v0.2.0/checksums.sha256"
-                }
-            ]
-        }"#;
-        let info = parse_github_release_json(sample_json, "0.1.0").expect("parse release json");
-        assert!(info.is_newer);
-        assert_eq!(info.latest_version, "0.2.0");
-        assert_eq!(info.asset_name, "JIMPEE-windows-x64.zip");
-        assert!(info.sha256_url.is_some());
-
-        let checksums = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  JIMPEE-windows-x64.zip\n";
-        let hash = parse_sha256_for_asset(checksums, "JIMPEE-windows-x64.zip").expect("parse sha256");
-        assert_eq!(
-            hash,
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        );
-
-        // Live check against iicefreeeze/JIMPEE (succeeds cleanly whether 0 releases or >=1 release)
+    #[ignore = "requires live GitHub network access"]
+    fn updater_live_github_check() {
         let live = check_for_updates(GITHUB_REPO, CURRENT_VERSION);
         match &live {
             UpdateCheckResult::UpToDate(v) => println!("[PASS] Live GitHub check: UpToDate (v{v})"),
-            UpdateCheckResult::Available(u) => println!("[PASS] Live GitHub check: Available (v{})", u.latest_version),
-            UpdateCheckResult::NoReleasesYet => println!("[PASS] Live GitHub check: Connected to {GITHUB_REPO} (no releases published yet)"),
+            UpdateCheckResult::Available(u) => {
+                println!(
+                    "[PASS] Live GitHub check: Available (v{})",
+                    u.latest_version
+                )
+            }
+            UpdateCheckResult::NoReleasesYet => {
+                println!("[PASS] Live GitHub check: Connected to {GITHUB_REPO} (no releases yet)")
+            }
             UpdateCheckResult::Error(e) => panic!("Live GitHub check failed unexpectedly: {e}"),
         }
     }
 
     #[test]
+    #[ignore = "requires external tools/GPU/network"]
     fn clips_gpu_instant_replay_save_thumbnail_and_discord_10mb_end_to_end() {
         let enc = detect_gpu_encoder();
-        println!(
-            "[INFO] Detected Clip GPU Encoder: {} ({}, hw={})",
-            enc.label, enc.codec, enc.is_hardware
-        );
         assert!(!enc.codec.is_empty());
 
         let tmp_dir = std::env::temp_dir().join(format!("jimpee_clips_e2e_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).unwrap();
 
-        let mut cfg = audio_core::ClipsConfig::default();
-        cfg.enabled = true;
-        cfg.buffer_seconds = 15;
-        cfg.fps = 60;
-        cfg.max_height = 1080;
-        cfg.quality = "Balanced".into();
-        cfg.capture_desktop_audio = true;
-        cfg.capture_mic_audio = true;
-        cfg.save_sound = false;
-        cfg.output_dir = tmp_dir.to_string_lossy().to_string();
+        let cfg = audio_core::ClipsConfig {
+            enabled: true,
+            buffer_seconds: 15,
+            fps: 60,
+            max_height: 1080,
+            quality: "Balanced".into(),
+            capture_desktop_audio: true,
+            capture_mic_audio: true,
+            save_sound: false,
+            output_dir: tmp_dir.to_string_lossy().to_string(),
+            ..Default::default()
+        };
 
         let rec = ClipRecorder::new(&cfg, None, None);
-        // Wait for GPU ddagrab + NVENC + WASAPI audio to record ~5.5 seconds (>=2 HLS segments)
         let start = std::time::Instant::now();
         while start.elapsed() < std::time::Duration::from_secs(6) {
             let rt = rec.runtime_state();
@@ -534,77 +900,64 @@ mod tests {
         }
 
         let rt = rec.runtime_state();
-        assert!(rt.running, "ClipRecorder should be running (last_error={})", rt.last_error);
-
-        let save_t0 = std::time::Instant::now();
-        let saved = rec.save_replay().expect("save_replay failed");
-        let save_ms = save_t0.elapsed().as_millis();
-        println!(
-            "[PASS] Instant Replay Saved in {save_ms} ms: '{}' ({:.2}s, {} bytes, thumb={:?})",
-            saved.name, saved.duration_sec, saved.size_bytes, saved.thumb_path
-        );
-        assert!(saved.size_bytes > 20_000, "Saved MP4 unexpectedly small: {}", saved.size_bytes);
-        assert!(saved.duration_sec >= 1.5, "Saved MP4 too short: {}", saved.duration_sec);
         assert!(
-            saved.thumb_path.as_ref().is_some_and(|p| std::path::Path::new(p).exists()),
-            "Thumbnail PNG was not generated"
+            rt.running,
+            "ClipRecorder should be running (last_error={})",
+            rt.last_error
         );
 
-        // Verify both H.264 video + AAC audio streams exist via ffprobe
+        let saved = rec.save_replay().expect("save_replay failed");
+        assert!(saved.size_bytes > 20_000);
+        assert!(saved.duration_sec >= 1.5);
+        assert!(saved
+            .thumb_path
+            .as_ref()
+            .is_some_and(|p| std::path::Path::new(p).exists()));
+
         let ffmpeg = check_studio_tools().ffmpeg_path.unwrap();
         let ffprobe = ffmpeg.parent().unwrap().join("ffprobe.exe");
         let probe = std::process::Command::new(&ffprobe)
             .args([
-                "-v", "error", "-show_entries", "stream=codec_type,codec_name", "-of", "csv=p=0",
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,codec_name",
+                "-of",
+                "csv=p=0",
                 &saved.path,
             ])
             .output()
             .expect("ffprobe saved clip");
         let streams = String::from_utf8_lossy(&probe.stdout);
-        println!("[PASS] Saved Replay Streams:\n{}", streams.trim());
-        assert!(streams.contains("video"), "Replay MP4 missing video stream: {streams}");
-        assert!(streams.contains("audio"), "Replay MP4 missing audio stream: {streams}");
+        assert!(streams.contains("video"));
+        assert!(streams.contains("audio"));
 
-        // Verify gallery listing discovers the saved clip
         let listed = list_saved_clips(&cfg.output_dir);
         assert_eq!(listed.len(), 1);
 
-        // Test 1-click Discord <10MB GPU compression & Clip Video Editor backend (filmstrip + seek + tier export + OLE IDataObject)
         let editor_media = load_clip_for_editor(&saved.path).expect("load_clip_for_editor failed");
-        assert!(
-            !editor_media.filmstrip.is_empty(),
-            "Expected non-empty filmstrip frames"
-        );
-        assert!(editor_media.initial_preview.is_some(), "Expected initial preview frame");
-        let seek_frame = extract_preview_frame_rgb(&saved.path, 1.0).expect("extract_preview_frame_rgb failed");
+        assert!(!editor_media.filmstrip.is_empty());
+        assert!(editor_media.initial_preview.is_some());
+        let seek_frame =
+            extract_preview_frame_rgb(&saved.path, 1.0).expect("extract_preview_frame_rgb failed");
         assert_eq!(seek_frame.width, 640);
         assert_eq!(seek_frame.height, 360);
-        println!(
-            "[PASS] Clip Video Editor: {} filmstrip tiles + 640x360 seek frame + {} audio samples",
-            editor_media.filmstrip.len(),
-            editor_media.audio_samples_48k.len()
-        );
 
-        let disc = export_clip_for_discord_tier(&saved.path, 0.5, saved.duration_sec.min(3.5), DiscordTier::Free10Mb)
-            .expect("export_clip_for_discord_tier failed");
-        println!(
-            "[PASS] Discord 10MB Tier Export: '{}' ({:.2}s, {:.2} MB, under_10mb={})",
-            disc.name,
-            disc.duration_sec,
-            disc.size_bytes as f64 / (1024.0 * 1024.0),
-            disc.size_bytes < 10 * 1024 * 1024
-        );
+        let disc = export_clip_for_discord_tier(
+            &saved.path,
+            0.5,
+            saved.duration_sec.min(3.5),
+            DiscordTier::Free10Mb,
+        )
+        .expect("export_clip_for_discord_tier failed");
         assert!(disc.is_discord_compressed);
         assert!(disc.size_bytes > 10_000 && disc.size_bytes < 10 * 1024 * 1024);
 
-        // Verify native Windows Shell IDataObject creation for OLE DoDragDrop to Discord
         let _com = crate::com::ComGuard::init_mta();
         let data_obj = crate::file_drag::create_shell_file_data_object(&disc.path)
             .expect("Native Shell IDataObject for DoDragDrop failed");
         drop(data_obj);
-        println!("[PASS] Native Windows Shell IDataObject (OLE DoDragDrop to Discord) created cleanly");
 
-        // Clean shutdown & cleanup
         drop(rec);
         delete_clip_file(&saved.path).expect("delete saved clip");
         delete_clip_file(&disc.path).expect("delete discord clip");
@@ -624,7 +977,13 @@ mod tests {
             SingleInstanceStatus::SignaledExisting => {}
             SingleInstanceStatus::Primary(_) => panic!("Expected SignaledExisting"),
         }
-        assert!(primary.poll_wake_signal(), "Primary must receive wake signal");
-        assert!(!primary.poll_wake_signal(), "Auto-reset event must clear after poll");
+        assert!(
+            primary.poll_wake_signal(),
+            "Primary must receive wake signal"
+        );
+        assert!(
+            !primary.poll_wake_signal(),
+            "Auto-reset event must clear after poll"
+        );
     }
 }

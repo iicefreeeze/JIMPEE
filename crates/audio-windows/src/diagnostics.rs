@@ -1,11 +1,16 @@
 use crate::clips::detect_gpu_encoder;
+use crate::com::{program_data_dir, system32_binary};
 use crate::updater::CURRENT_VERSION;
 use audio_core::{AudioDeviceInfo, DeviceFlow, DriverStatus, JimpeeConfig, MicApoStatus};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::Command;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const MAX_LOG_TAIL_BYTES: u64 = 64 * 1024;
 
 /// Safe, sanitized system & app diagnostic report for GitHub Issues.
 /// Never includes passwords, cookies, API tokens, or local user paths.
@@ -103,6 +108,10 @@ pub fn collect_diagnostics(
     }
 }
 
+fn sanitize_code_fence_text(s: &str) -> String {
+    s.replace("```", "` ` `")
+}
+
 /// Formats a clean GitHub-flavored Markdown issue body.
 pub fn format_github_issue_markdown(
     category: &str,
@@ -141,7 +150,7 @@ pub fn format_github_issue_markdown(
         if !d.devices_summary.is_empty() {
             out.push_str("\n<details>\n<summary>Audio Devices</summary>\n\n```\n");
             for dev in &d.devices_summary {
-                out.push_str(dev);
+                out.push_str(&sanitize_code_fence_text(dev));
                 out.push('\n');
             }
             out.push_str("```\n</details>\n");
@@ -149,7 +158,7 @@ pub fn format_github_issue_markdown(
 
         if !d.recent_logs.trim().is_empty() {
             out.push_str("\n<details>\n<summary>Recent APO / Diagnostic Logs</summary>\n\n```\n");
-            out.push_str(d.recent_logs.trim());
+            out.push_str(&sanitize_code_fence_text(d.recent_logs.trim()));
             out.push_str("\n```\n</details>\n");
         }
     }
@@ -158,7 +167,7 @@ pub fn format_github_issue_markdown(
 }
 
 /// Builds a pre-filled `https://github.com/<repo>/issues/new?...` URL.
-/// Returns `(url, was_truncated)`. If the body is too long for a browser URL (~6500 chars),
+/// Returns `(url, was_truncated)`. If the body is too long for a browser URL,
 /// the body is safely truncated and `was_truncated = true` so the caller can also copy the full
 /// markdown report to the clipboard.
 pub fn build_github_issue_url(
@@ -177,9 +186,7 @@ pub fn build_github_issue_url(
     };
 
     let enc_title = percent_encode(&full_title);
-    let base = format!(
-        "https://github.com/{repo}/issues/new?labels=bug&title={enc_title}&body="
-    );
+    let base = format!("https://github.com/{repo}/issues/new?labels=bug&title={enc_title}&body=");
 
     const MAX_URL_LEN: usize = 2000;
     let enc_body = percent_encode(markdown_body);
@@ -230,35 +237,165 @@ fn extract_device_guid_only(device_id: &str) -> String {
     "present".to_string()
 }
 
-/// Replaces the current Windows username and `C:\Users\<name>` segments with `<USER>`
-/// so diagnostic logs never leak personal folder names.
-pub fn redact_usernames(input: &str) -> String {
+/// Case-insensitive substring replacement operating safely on UTF-8 char boundaries.
+/// When `word_bounded` is true, only replaces matches whose adjacent characters are not
+/// alphanumeric (prevents short usernames like `"ad"` or `"ed"` from mangling words like `"audio"`).
+fn replace_case_insensitive(
+    input: &str,
+    needle: &str,
+    replacement: &str,
+    word_bounded: bool,
+) -> String {
+    if needle.is_empty() || input.is_empty() {
+        return input.to_string();
+    }
+    let needle_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_chars.is_empty() {
+        return input.to_string();
+    }
+
+    let chars: Vec<(usize, char)> = input.char_indices().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let mut matched_end = None;
+        let mut ci = i;
+        let mut ni = 0usize;
+        while ci < chars.len() && ni < needle_chars.len() {
+            let mut lower_iter = chars[ci].1.to_lowercase();
+            let mut ok = true;
+            for lc in &mut lower_iter {
+                if ni >= needle_chars.len() || lc != needle_chars[ni] {
+                    ok = false;
+                    break;
+                }
+                ni += 1;
+            }
+            if !ok {
+                break;
+            }
+            ci += 1;
+            if ni == needle_chars.len() {
+                matched_end = Some(ci);
+                break;
+            }
+        }
+
+        if let Some(end_idx) = matched_end {
+            let left_ok = !word_bounded || i == 0 || !chars[i - 1].1.is_alphanumeric();
+            let right_ok =
+                !word_bounded || end_idx >= chars.len() || !chars[end_idx].1.is_alphanumeric();
+            if left_ok && right_ok {
+                out.push_str(replacement);
+                i = end_idx;
+                continue;
+            }
+        }
+
+        out.push(chars[i].1);
+        i += 1;
+    }
+
+    out
+}
+
+pub(crate) fn redact_pii_with(
+    input: &str,
+    username: Option<&str>,
+    userprofile: Option<&str>,
+    computername: Option<&str>,
+) -> String {
     let mut out = input.to_string();
-    if let Ok(user) = std::env::var("USERNAME") {
-        let u = user.trim();
-        if u.len() >= 2 {
-            out = out.replace(&format!("C:\\Users\\{u}"), "C:\\Users\\<USER>");
-            out = out.replace(&format!("c:\\Users\\{u}"), "C:\\Users\\<USER>");
-            out = out.replace(&format!("C:/Users/{u}"), "C:/Users/<USER>");
-            out = out.replace(u, "<USER>");
+
+    if let Some(profile) = userprofile.map(str::trim).filter(|s| s.len() >= 4) {
+        let slash_profile = profile.replace('\\', "/");
+        out = replace_case_insensitive(&out, profile, r"C:\Users\<USER>", false);
+        if slash_profile != profile {
+            out = replace_case_insensitive(&out, &slash_profile, "C:/Users/<USER>", false);
+        }
+        if let Some(leaf) = Path::new(profile).file_name().and_then(|s| s.to_str()) {
+            let leaf = leaf.trim();
+            if leaf.len() >= 2 {
+                out = replace_case_insensitive(
+                    &out,
+                    &format!(r"\Users\{leaf}"),
+                    r"\Users\<USER>",
+                    false,
+                );
+                out = replace_case_insensitive(
+                    &out,
+                    &format!("/Users/{leaf}"),
+                    "/Users/<USER>",
+                    false,
+                );
+                out = replace_case_insensitive(&out, leaf, "<USER>", leaf.len() < 4);
+            }
         }
     }
+
+    if let Some(user) = username.map(str::trim).filter(|s| s.len() >= 2) {
+        out = replace_case_insensitive(&out, &format!(r"\Users\{user}"), r"\Users\<USER>", false);
+        out = replace_case_insensitive(&out, &format!("/Users/{user}"), "/Users/<USER>", false);
+        out = replace_case_insensitive(&out, user, "<USER>", user.len() < 4);
+    }
+
+    if let Some(host) = computername.map(str::trim).filter(|s| s.len() >= 3) {
+        out = replace_case_insensitive(&out, host, "<HOST>", host.len() < 5);
+    }
+
     out
+}
+
+/// Replaces the current Windows username, profile folder, and computer name case-insensitively
+/// so diagnostic logs never leak personal folder or machine names.
+pub fn redact_usernames(input: &str) -> String {
+    let user = std::env::var("USERNAME").ok();
+    let profile = std::env::var("USERPROFILE").ok();
+    let host = std::env::var("COMPUTERNAME").ok();
+    redact_pii_with(input, user.as_deref(), profile.as_deref(), host.as_deref())
+}
+
+/// Reads at most the tail `max_bytes` of a file safely without loading huge logs into memory.
+pub(crate) fn read_tail_lossy(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
+    }
+    let mut buf = Vec::with_capacity((len - start).min(max_bytes) as usize);
+    file.read_to_end(&mut buf).ok()?;
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if start > 0 {
+        // Drop potentially partial first line when seeking mid-file
+        if let Some(nl) = text.find('\n') {
+            text = text[nl + 1..].to_string();
+        }
+    }
+    Some(text)
 }
 
 fn collect_recent_logs() -> String {
     let mut combined = String::new();
+    let data_dir = program_data_dir().join("JIMPEE");
     let candidates = [
-        ("apo_install_diag.log", Path::new(r"C:\ProgramData\JIMPEE\apo_install_diag.log")),
-        ("apo_trace.log", Path::new(r"C:\ProgramData\JIMPEE\apo_trace.log")),
+        (
+            "apo_install_diag.log",
+            data_dir.join("apo_install_diag.log"),
+        ),
+        ("apo_trace.log", data_dir.join("apo_trace.log")),
     ];
 
     for (label, path) in candidates {
-        if let Ok(content) = std::fs::read_to_string(path) {
+        if let Some(content) = read_tail_lossy(&path, MAX_LOG_TAIL_BYTES) {
             let lines: Vec<&str> = content.lines().collect();
             let start = lines.len().saturating_sub(20);
             if !lines[start..].is_empty() {
-                combined.push_str(&format!("--- {label} (last {} lines) ---\n", lines.len() - start));
+                combined.push_str(&format!(
+                    "--- {label} (last {} lines) ---\n",
+                    lines.len() - start
+                ));
                 for line in &lines[start..] {
                     combined.push_str(&redact_usernames(line));
                     combined.push('\n');
@@ -279,7 +416,7 @@ fn query_windows_version_summary() -> String {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let out = Command::new("reg.exe")
+        let out = Command::new(system32_binary("reg.exe"))
             .args([
                 "query",
                 r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
@@ -359,7 +496,9 @@ mod tests {
             "Short body with spaces & symbols = ok",
         );
         assert!(!truncated);
-        assert!(url.starts_with("https://github.com/iicefreeeze/JIMPEE/issues/new?labels=bug&title="));
+        assert!(
+            url.starts_with("https://github.com/iicefreeeze/JIMPEE/issues/new?labels=bug&title=")
+        );
         assert!(url.contains("%5BMic%20%2F%20AI%20Noise%5D"));
 
         let huge_body = "A".repeat(12_000);

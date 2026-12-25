@@ -35,7 +35,8 @@ pub fn classify_virtual_device(name: &str, flow: DeviceFlow) -> (bool, Option<Ch
 
     let suggested = match flow {
         DeviceFlow::Render => {
-            if lower.contains("game") || lower.contains("gaming") || lower.contains("cable-a input") {
+            if lower.contains("game") || lower.contains("gaming") || lower.contains("cable-a input")
+            {
                 Some(ChannelId::Game)
             } else if lower.contains("chat") || lower.contains("cable-b input") {
                 Some(ChannelId::Chat)
@@ -105,8 +106,10 @@ pub fn list_audio_devices() -> Vec<AudioDeviceInfo> {
                 return results;
             };
 
-            for (data_flow, flow) in [(eRender, DeviceFlow::Render), (eCapture, DeviceFlow::Capture)]
-            {
+            for (data_flow, flow) in [
+                (eRender, DeviceFlow::Render),
+                (eCapture, DeviceFlow::Capture),
+            ] {
                 let default_id = enumerator
                     .GetDefaultAudioEndpoint(data_flow, eConsole)
                     .ok()
@@ -141,10 +144,15 @@ pub fn list_audio_devices() -> Vec<AudioDeviceInfo> {
 }
 
 /// Auto-maps detected virtual playback endpoints (and processed mic output) to JIMPEE channels.
-pub fn auto_map_virtual_endpoints(devices: &[AudioDeviceInfo]) -> HashMap<ChannelId, AudioDeviceInfo> {
+pub fn auto_map_virtual_endpoints(
+    devices: &[AudioDeviceInfo],
+) -> HashMap<ChannelId, AudioDeviceInfo> {
     let mut mapped = HashMap::new();
     // Priority 1: explicitly named JIMPEE / Sonar / VB-Cable A-D endpoints
-    for dev in devices.iter().filter(|d| d.flow == DeviceFlow::Render && d.is_virtual) {
+    for dev in devices
+        .iter()
+        .filter(|d| d.flow == DeviceFlow::Render && d.is_virtual)
+    {
         if let Some(ch) = dev.suggested_channel {
             mapped.entry(ch).or_insert_with(|| dev.clone());
         }

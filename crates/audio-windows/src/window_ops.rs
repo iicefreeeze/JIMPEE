@@ -11,11 +11,12 @@ mod win {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
-        CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, WAIT_OBJECT_0,
-        WPARAM,
+        CloseHandle, GetLastError, BOOL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HWND,
+        LPARAM, WAIT_OBJECT_0, WPARAM,
     };
     use windows::Win32::System::Threading::{
-        CreateEventW, GetCurrentProcessId, SetEvent, WaitForSingleObject,
+        CreateEventW, GetCurrentProcessId, OpenEventW, SetEvent, WaitForSingleObject,
+        EVENT_MODIFY_STATE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetWindowTextW,
@@ -66,10 +67,7 @@ mod win {
                 target_title: title_exact.to_string(),
                 found_hwnd: 0,
             };
-            let _ = EnumWindows(
-                Some(enum_proc),
-                LPARAM((&mut ctx as *mut EnumCtx) as isize),
-            );
+            let _ = EnumWindows(Some(enum_proc), LPARAM((&mut ctx as *mut EnumCtx) as isize));
             ctx.found_hwnd
         }
     }
@@ -95,7 +93,6 @@ mod win {
             if !IsWindow(h).as_bool() {
                 return false;
             }
-            let _ = AllowSetForegroundWindow(ASFW_ANY);
             let _ = ShowWindowAsync(h, SW_SHOW);
             if IsIconic(h).as_bool() {
                 let _ = ShowWindowAsync(h, SW_RESTORE);
@@ -157,6 +154,9 @@ mod win {
                 match CreateEventW(None, false, false, PCWSTR(wide.as_ptr())) {
                     Ok(handle) if !handle.is_invalid() => {
                         if GetLastError() == ERROR_ALREADY_EXISTS {
+                            // Grant foreground activation permission from this launching foreground
+                            // process before waking the primary instance.
+                            let _ = AllowSetForegroundWindow(ASFW_ANY);
                             let _ = SetEvent(handle);
                             let _ = CloseHandle(handle);
                             SingleInstanceStatus::SignaledExisting
@@ -164,7 +164,29 @@ mod win {
                             SingleInstanceStatus::Primary(SingleInstanceGuard { handle })
                         }
                     }
-                    _ => SingleInstanceStatus::Primary(SingleInstanceGuard {
+                    Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                        // Event already exists with a higher-privilege (e.g. elevated Admin) DACL.
+                        // Try signaling via minimal EVENT_MODIFY_STATE access; never launch a duplicate.
+                        let _ = AllowSetForegroundWindow(ASFW_ANY);
+                        if let Ok(handle) =
+                            OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide.as_ptr()))
+                        {
+                            let _ = SetEvent(handle);
+                            let _ = CloseHandle(handle);
+                        } else {
+                            log::warn!(
+                                "Existing JIMPEE instance detected with elevated permissions ({e}); refusing duplicate launch."
+                            );
+                        }
+                        SingleInstanceStatus::SignaledExisting
+                    }
+                    Err(e) => {
+                        log::warn!("CreateEventW({event_name}) failed unexpectedly: {e}");
+                        SingleInstanceStatus::Primary(SingleInstanceGuard {
+                            handle: HANDLE::default(),
+                        })
+                    }
+                    Ok(_) => SingleInstanceStatus::Primary(SingleInstanceGuard {
                         handle: HANDLE::default(),
                     }),
                 }
