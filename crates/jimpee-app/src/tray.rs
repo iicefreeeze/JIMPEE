@@ -118,9 +118,4 @@ impl TrayController {
     pub fn remove(&mut self) {
         self._tray = None;
     }
-
-    /// Polls any pending tray icon clicks or context menu actions without blocking.
-    pub fn poll_actions(&self) -> Vec<TrayAction> {
-        self.ids.poll_actions()
-    }
 }

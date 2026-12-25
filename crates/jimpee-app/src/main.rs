@@ -21,21 +21,21 @@ use audio_core::{
 use audio_windows::{
     check_driver_status, check_for_updates, check_mic_apo_status, check_studio_tools,
     clips_output_dir, collect_diagnostics, copy_file_to_clipboard, default_physical_capture_device,
-    delete_clip_file,
-    download_and_apply_update, download_youtube_media, export_clip_for_discord_tier,
-    export_clip_for_soundboard, export_clip_mp3, extract_preview_frame_rgb,
-    find_process_main_hwnd, install_mic_apo, install_studio_tools, install_virtual_drivers,
-    is_start_with_windows_enabled, list_audio_devices, list_audio_sessions, list_saved_clips,
-    load_clip_for_editor, load_local_media, open_clip_in_player, open_url_in_browser,
-    pick_cookies_txt_file, pick_sound_files, pick_studio_media_file, post_close_window,
-    restore_and_focus_window, reveal_clip_in_explorer, saved_cookies_txt_path,
-    set_process_audio_endpoint, set_start_with_windows, start_native_file_drag,
-    sync_session_volumes, uninstall_mic_apo, windows_boot_unix_secs, AudioEngine, ClipEditorMedia, ClipRecorder,
-    ClipVideoPlayer, ClipsRuntimeState, DiscordTier, GlobalHotkeyManager, HotkeyAction,
+    default_physical_render_device, delete_clip_file, download_and_apply_update,
+    download_youtube_media, export_clip_for_discord_tier, export_clip_for_soundboard,
+    export_clip_mp3, extract_preview_frame_rgb, find_process_main_hwnd, install_mic_apo,
+    install_studio_tools, install_virtual_drivers, is_start_with_windows_enabled,
+    list_audio_devices, list_audio_sessions, list_saved_clips, load_clip_for_editor,
+    load_local_media, open_clip_in_player, open_url_in_browser, pick_cookies_txt_file,
+    pick_sound_files, pick_studio_media_file, post_close_window, restore_and_focus_window,
+    reveal_clip_in_explorer, saved_cookies_txt_path, set_process_audio_endpoint,
+    set_start_with_windows, start_native_file_drag, sync_session_volumes, uninstall_mic_apo,
+    windows_boot_unix_secs, AudioEngine, ClipEditorMedia, ClipRecorder, ClipVideoPlayer,
+    ClipsRuntimeState, DiagnosticSnapshot, DiscordTier, GlobalHotkeyManager, HotkeyAction,
     LoadedStudioMedia, RgbFrame, SavedClipInfo, SingleInstanceGuard, SingleInstanceStatus,
     SoundboardPlayer, SoundboardRuntimeState, StudioEditParams, StudioLoopbackRecorder,
-    StudioPreviewPlayer, StudioPreviewState, StudioRecordState, StudioToolsStatus,
-    UpdateCheckResult, CURRENT_VERSION, GITHUB_REPO,
+    StudioPreviewPlayer, StudioPreviewState, StudioToolsStatus, UpdateCheckResult, CURRENT_VERSION,
+    GITHUB_REPO,
 };
 use bug_report_modal::{render_bug_report_modal, BugReportAction, BugReportUiState};
 use channel_dsp_view::{render_channel_dsp_view, ChannelViewEvent};
@@ -48,16 +48,65 @@ use eq_widget::EqUiState;
 use mic_view::{render_mic_view, MicUiState, MicViewEvent};
 use mixer_view::{render_mixer_view, MixerEvent, MixerUiState};
 use parking_lot::Mutex;
-use settings_modal::{render_settings_modal, SettingsAction, UpdaterUiState};
+use settings_modal::{render_settings_modal, SettingsAction, UpdateUiStatus, UpdaterUiState};
 use soundboard_view::{render_soundboard_view, SoundboardEvent, SoundboardUiState};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use studio_view::{render_studio_view, StudioEvent, StudioUiState};
 use theme::*;
 use tray::{TrayAction, TrayController};
+
+/// Process-wide serializer for `save_config` so UI, hotkey, tray, and APO threads never race on `config.json.tmp`.
+static CONFIG_SAVE_LOCK: Mutex<()> = Mutex::new(());
+static CONFIG_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+static CONFIG_SAVED_SEQ: AtomicU64 = AtomicU64::new(0);
+static NEXT_CLIP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn save_config_serialized(cfg: &JimpeeConfig) {
+    let seq = CONFIG_SAVE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let _guard = CONFIG_SAVE_LOCK.lock();
+    if let Err(e) = save_config(cfg) {
+        log::warn!("Failed to save JIMPEE config: {e}");
+    } else {
+        CONFIG_SAVED_SEQ.fetch_max(seq, Ordering::Release);
+    }
+}
+
+fn spawn_save_config_serialized(cfg: JimpeeConfig) {
+    let seq = CONFIG_SAVE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let _ = std::thread::Builder::new()
+        .name("jimpee-config-save".into())
+        .spawn(move || {
+            let _guard = CONFIG_SAVE_LOCK.lock();
+            if seq < CONFIG_SAVED_SEQ.load(Ordering::Acquire) {
+                return;
+            }
+            if let Err(e) = save_config(&cfg) {
+                log::warn!("Failed to save JIMPEE config: {e}");
+            } else {
+                CONFIG_SAVED_SEQ.fetch_max(seq, Ordering::Release);
+            }
+        });
+}
+
+fn next_sound_clip_id() -> String {
+    let seq = NEXT_CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("clip_{ms}_{seq}")
+}
+
+fn wake_ui_if_visible(ctx: &egui::Context, hidden: &AtomicBool, minimized: &AtomicBool) {
+    if !hidden.load(Ordering::Acquire) && !minimized.load(Ordering::Acquire) {
+        ctx.request_repaint();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppCategory {
@@ -76,15 +125,28 @@ enum ClipsBgMsg {
     GalleryLoaded(Vec<SavedClipInfo>),
     ClipSaved(SavedClipInfo),
     EditorLoaded(ClipEditorMedia),
-    PreviewFrame { gen_id: u64, frame: RgbFrame },
-    DiscordReady { clip: SavedClipInfo, tier: DiscordTier },
+    PreviewFrame {
+        gen_id: u64,
+        frame: RgbFrame,
+    },
+    DiscordReady {
+        clip: SavedClipInfo,
+        tier: DiscordTier,
+    },
+    ToolsReady {
+        status: StudioToolsStatus,
+        recorder: Arc<ClipRecorder>,
+        message: String,
+    },
+    DropPopupFeedback(String),
     Status(String),
     Error(String),
 }
 
 enum StudioBgMsg {
+    Loading(String),
     Progress(f32, String),
-    ToolsUpdated(StudioToolsStatus, String),
+    ToolsChecked(StudioToolsStatus),
     CookiesLoaded,
     MediaLoaded(LoadedStudioMedia),
     ExportedToSoundboard { clip_name: String, wav_path: String },
@@ -97,6 +159,8 @@ enum UpdateBgMsg {
     ApplyProgress(f32, String),
     ApplyReadyToQuit,
     ApplyError(String),
+    StartWithWindowsStatus(bool),
+    StartWithWindowsError(String, bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,7 +282,7 @@ fn spawn_auto_reattach_apo(
             {
                 let mut cfg = cfg_arc.lock();
                 cfg.apo_last_auto_boot = boot;
-                let _ = save_config(&cfg);
+                save_config_serialized(&cfg);
             }
             log::info!("[apo-auto] re-attaching Direct Mic APO to current microphone");
             let res = apo_attach_job(&dev_id, &cfg_arc, &eng_arc);
@@ -254,6 +318,21 @@ fn save_color_image_png(path: &std::path::Path, image: &egui::ColorImage) -> std
     writer.write_image_data(&raw).map_err(std::io::Error::other)
 }
 
+struct HotkeyDeps {
+    config: Arc<Mutex<JimpeeConfig>>,
+    engine: Arc<Mutex<AudioEngine>>,
+    soundboard: Arc<SoundboardPlayer>,
+    clip_recorder: Arc<ClipRecorder>,
+    clips_bg_queue: Arc<Mutex<Vec<ClipsBgMsg>>>,
+    dirty: Arc<AtomicBool>,
+    audio_sync_pending: Arc<AtomicBool>,
+    engine_restart_pending: Arc<AtomicBool>,
+    vol_sync_pending: Arc<AtomicBool>,
+    window_hidden: Arc<AtomicBool>,
+    window_minimized: Arc<AtomicBool>,
+    ctx: egui::Context,
+}
+
 struct JimpeeApp {
     config: Arc<Mutex<JimpeeConfig>>,
     engine: Arc<Mutex<AudioEngine>>,
@@ -264,6 +343,8 @@ struct JimpeeApp {
     clip_video_player: Option<ClipVideoPlayer>,
     clip_video_frame_seq: u64,
     clip_seek_gen: Arc<AtomicU64>,
+    clip_seek_slot: Arc<Mutex<Option<(String, f32, u64)>>>,
+    clip_seek_tx: Option<mpsc::SyncSender<()>>,
     hotkeys: Option<GlobalHotkeyManager>,
     tray: TrayController,
 
@@ -274,10 +355,16 @@ struct JimpeeApp {
     devices: Vec<AudioDeviceInfo>,
     sessions: Vec<AudioSessionInfo>,
     shared_sessions: Arc<Mutex<Vec<AudioSessionInfo>>>,
+    shared_sessions_gen: Arc<AtomicU64>,
+    sessions_gen: u64,
     session_refresh_req: Arc<AtomicBool>,
     vol_sync_pending: Arc<AtomicBool>,
+    audio_sync_pending: Arc<AtomicBool>,
+    engine_restart_pending: Arc<AtomicBool>,
     bg_busy: Arc<AtomicBool>,
     bg_result: Arc<Mutex<Option<BgTaskResult>>>,
+    diag_bg_result: Arc<Mutex<Option<DiagnosticSnapshot>>>,
+    native_drag_busy: Arc<AtomicBool>,
     picked_sound_paths: Arc<Mutex<Vec<String>>>,
     studio_bg_queue: Arc<Mutex<Vec<StudioBgMsg>>>,
     clips_bg_queue: Arc<Mutex<Vec<ClipsBgMsg>>>,
@@ -304,6 +391,7 @@ struct JimpeeApp {
     show_bug_report: bool,
     driver_feedback: String,
     window_hidden: Arc<AtomicBool>,
+    window_minimized: Arc<AtomicBool>,
     main_hwnd: Arc<AtomicIsize>,
     pending_tray_actions: Arc<Mutex<Vec<TrayAction>>>,
     quitting: Arc<AtomicBool>,
@@ -344,7 +432,11 @@ impl JimpeeApp {
         let mut presets = built_in_presets();
         presets.extend(initial_config.custom_presets.clone());
 
-        log::info!("[startup] 6. starting soundboard, hotkeys & tray ({} devices, {} sessions)", devices.len(), sessions.len());
+        log::info!(
+            "[startup] 6. starting soundboard, hotkeys & tray ({} devices, {} sessions)",
+            devices.len(),
+            sessions.len()
+        );
         let monitor_dev_id = initial_config
             .channels
             .get(&ChannelId::Master)
@@ -385,18 +477,28 @@ impl JimpeeApp {
         let config_arc = Arc::new(Mutex::new(initial_config));
         let engine_arc = Arc::new(Mutex::new(engine));
         let hotkey_dirty = Arc::new(AtomicBool::new(false));
+        let window_hidden = Arc::new(AtomicBool::new(false));
+        let window_minimized = Arc::new(AtomicBool::new(false));
+        let vol_sync_pending = Arc::new(AtomicBool::new(false));
+        let audio_sync_pending = Arc::new(AtomicBool::new(false));
+        let engine_restart_pending = Arc::new(AtomicBool::new(false));
         let hotkeys = if preview_mode {
             None
         } else {
-            Some(Self::spawn_hotkeys(
-                config_arc.clone(),
-                engine_arc.clone(),
-                soundboard.clone(),
-                clip_recorder.clone(),
-                clips_bg_queue.clone(),
-                hotkey_dirty.clone(),
-                cc.egui_ctx.clone(),
-            ))
+            Some(Self::spawn_hotkeys(HotkeyDeps {
+                config: config_arc.clone(),
+                engine: engine_arc.clone(),
+                soundboard: soundboard.clone(),
+                clip_recorder: clip_recorder.clone(),
+                clips_bg_queue: clips_bg_queue.clone(),
+                dirty: hotkey_dirty.clone(),
+                audio_sync_pending: audio_sync_pending.clone(),
+                engine_restart_pending: engine_restart_pending.clone(),
+                vol_sync_pending: vol_sync_pending.clone(),
+                window_hidden: window_hidden.clone(),
+                window_minimized: window_minimized.clone(),
+                ctx: cc.egui_ctx.clone(),
+            }))
         };
 
         let mut tray = TrayController::new();
@@ -405,10 +507,12 @@ impl JimpeeApp {
         }
         let quitting = Arc::new(AtomicBool::new(false));
         let shared_sessions = Arc::new(Mutex::new(sessions.clone()));
+        let shared_sessions_gen = Arc::new(AtomicU64::new(0));
         let session_refresh_req = Arc::new(AtomicBool::new(false));
-        let vol_sync_pending = Arc::new(AtomicBool::new(false));
         let bg_busy = Arc::new(AtomicBool::new(false));
         let bg_result: Arc<Mutex<Option<BgTaskResult>>> = Arc::new(Mutex::new(None));
+        let diag_bg_result: Arc<Mutex<Option<DiagnosticSnapshot>>> = Arc::new(Mutex::new(None));
+        let native_drag_busy = Arc::new(AtomicBool::new(false));
         if !preview_mode {
             spawn_auto_reattach_apo(
                 config_arc.clone(),
@@ -427,35 +531,49 @@ impl JimpeeApp {
             studio_ui.cookies_file_loaded = true;
             studio_ui.cookies_browser = "file".into();
         }
-        let mut updater_ui = UpdaterUiState::default();
+        let updater_ui = UpdaterUiState::default();
+
+        // Query Start-with-Windows state asynchronously (respects user's choice instead of forcing ON every launch)
         if !preview_mode {
-            if let Err(e) = set_start_with_windows(true) {
-                log::warn!("Could not ensure Start with Windows: {e}");
-            }
+            let uq = update_bg_queue.clone();
+            let ctx_u = cc.egui_ctx.clone();
+            let hid_u = window_hidden.clone();
+            let min_u = window_minimized.clone();
+            let _ = std::thread::Builder::new()
+                .name("jimpee-startup-reg-check".into())
+                .spawn(move || {
+                    let enabled = is_start_with_windows_enabled();
+                    uq.lock().push(UpdateBgMsg::StartWithWindowsStatus(enabled));
+                    wake_ui_if_visible(&ctx_u, &hid_u, &min_u);
+                });
         }
-        updater_ui.start_with_windows = is_start_with_windows_enabled();
 
         // Silent background GitHub update check 2s after startup (zero startup latency)
         if !preview_mode {
             let uq = update_bg_queue.clone();
             let ctx_u = cc.egui_ctx.clone();
+            let hid_u = window_hidden.clone();
+            let min_u = window_minimized.clone();
             let _ = std::thread::Builder::new()
                 .name("jimpee-auto-update-check".into())
                 .spawn(move || {
                     std::thread::sleep(Duration::from_secs(2));
                     let res = check_for_updates(GITHUB_REPO, CURRENT_VERSION);
                     uq.lock().push(UpdateBgMsg::CheckDone(res));
-                    ctx_u.request_repaint();
+                    wake_ui_if_visible(&ctx_u, &hid_u, &min_u);
                 });
         }
 
-        // Background worker 1: polls WASAPI audio sessions every 2.5s (or on-demand) OFF the UI thread
+        // Background worker 1: polls WASAPI audio sessions every 2.5s ONLY when window is visible (true 0% CPU in tray)
         {
             let cfg_bg = config_arc.clone();
             let eng_bg = engine_arc.clone();
             let sess_bg = shared_sessions.clone();
+            let sess_gen_bg = shared_sessions_gen.clone();
             let req_bg = session_refresh_req.clone();
             let quit_bg = quitting.clone();
+            let hid_bg = window_hidden.clone();
+            let min_bg = window_minimized.clone();
             let ctx_bg = cc.egui_ctx.clone();
             let _ = std::thread::Builder::new()
                 .name("jimpee-session-poller".into())
@@ -463,9 +581,12 @@ impl JimpeeApp {
                     let mut ticks = 0u32;
                     while !quit_bg.load(Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_millis(125));
+                        if hid_bg.load(Ordering::Acquire) || min_bg.load(Ordering::Acquire) {
+                            continue;
+                        }
                         ticks = ticks.wrapping_add(1);
                         let forced = req_bg.swap(false, Ordering::AcqRel);
-                        if forced || ticks % 20 == 0 {
+                        if forced || ticks.is_multiple_of(20) {
                             let routes = cfg_bg.lock().app_routes.clone();
                             let vmap = match eng_bg.try_lock() {
                                 Some(e) => e.virtual_endpoint_map(),
@@ -473,27 +594,34 @@ impl JimpeeApp {
                             };
                             let fresh = list_audio_sessions(&routes, &vmap);
                             *sess_bg.lock() = fresh;
+                            sess_gen_bg.fetch_add(1, Ordering::Release);
                             if forced {
-                                ctx_bg.request_repaint();
+                                wake_ui_if_visible(&ctx_bg, &hid_bg, &min_bg);
                             }
                         }
                     }
                 });
         }
 
-        let window_hidden = Arc::new(AtomicBool::new(false));
         let main_hwnd = Arc::new(AtomicIsize::new(find_process_main_hwnd("JIMPEE")));
         let pending_tray_actions: Arc<Mutex<Vec<TrayAction>>> = Arc::new(Mutex::new(Vec::new()));
         let tray_ids = tray.action_ids();
 
-        // Background worker 2: coalesced WASAPI volume sync + native Win32 tray/single-instance wake
-        // (0% CPU when hidden/minimized; directly restores hidden HWND because Windows drops WM_PAINT on SW_HIDE)
+        // Background worker 2: coalesced WASAPI volume/engine sync + exclusive Win32 tray/single-instance wake
+        // (0% GPU when hidden/minimized; directly restores hidden HWND because Windows drops WM_PAINT on SW_HIDE)
         {
             let cfg_bg = config_arc.clone();
             let eng_bg = engine_arc.clone();
+            let sb_bg = soundboard.clone();
+            let sp_bg = studio_preview.clone();
+            let cr_bg = clip_recorder.clone();
             let sync_bg = vol_sync_pending.clone();
+            let audio_sync_bg = audio_sync_pending.clone();
+            let restart_bg = engine_restart_pending.clone();
+            let req_sess_bg = session_refresh_req.clone();
             let quit_bg = quitting.clone();
             let hidden_bg = window_hidden.clone();
+            let min_bg = window_minimized.clone();
             let hwnd_bg = main_hwnd.clone();
             let tray_q_bg = pending_tray_actions.clone();
             let ctx_bg = cc.egui_ctx.clone();
@@ -523,6 +651,8 @@ impl JimpeeApp {
                                 match act {
                                     TrayAction::ShowWindow => {
                                         hidden_bg.store(false, Ordering::Release);
+                                        min_bg.store(false, Ordering::Release);
+                                        req_sess_bg.store(true, Ordering::Release);
                                         restore_and_focus_window(hwnd);
                                         tray_q_bg.lock().push(TrayAction::ShowWindow);
                                         ctx_bg.request_repaint();
@@ -533,11 +663,29 @@ impl JimpeeApp {
                                         tray_q_bg.lock().push(TrayAction::Quit);
                                         post_close_window(hwnd);
                                         ctx_bg.request_repaint();
+                                        // Fallback exit ONLY if UI thread fails to handle WM_CLOSE within 1.2s;
+                                        // still tears down ffmpeg/audio cleanly so no child process leaks.
                                         let cfg_exit = cfg_bg.clone();
+                                        let eng_exit = eng_bg.clone();
+                                        let sb_exit = sb_bg.clone();
+                                        let sp_exit = sp_bg.clone();
+                                        let cr_exit = cr_bg.clone();
                                         std::thread::spawn(move || {
-                                            std::thread::sleep(Duration::from_millis(600));
+                                            std::thread::sleep(Duration::from_millis(1200));
                                             let c = cfg_exit.lock().clone();
-                                            let _ = save_config(&c);
+                                            save_config_serialized(&c);
+                                            sb_exit.signal_stop();
+                                            sp_exit.signal_stop();
+                                            cr_exit.signal_stop();
+                                            if let Some(eng) = eng_exit.try_lock() {
+                                                eng.signal_stop();
+                                            }
+                                            let t0 = Instant::now();
+                                            while cr_exit.runtime_state().running
+                                                && t0.elapsed() < Duration::from_millis(750)
+                                            {
+                                                std::thread::sleep(Duration::from_millis(25));
+                                            }
                                             std::process::exit(0);
                                         });
                                         return;
@@ -546,6 +694,7 @@ impl JimpeeApp {
                                     | TrayAction::ToggleMasterMute
                                     | TrayAction::ToggleStreamerMode => {
                                         if hidden_bg.load(Ordering::Acquire) {
+                                            let mut need_restart = false;
                                             let cfg_snap = {
                                                 let mut cfg = cfg_bg.lock();
                                                 match act {
@@ -566,22 +715,45 @@ impl JimpeeApp {
                                                     TrayAction::ToggleStreamerMode => {
                                                         cfg.streamer_mode.enabled =
                                                             !cfg.streamer_mode.enabled;
+                                                        need_restart = true;
                                                     }
                                                     _ => {}
                                                 }
                                                 cfg.clone()
                                             };
-                                            if let Some(eng) = eng_bg.try_lock() {
-                                                eng.update_config(cfg_snap.clone());
+                                            if need_restart {
+                                                restart_bg.store(true, Ordering::Release);
+                                            } else {
+                                                audio_sync_bg.store(true, Ordering::Release);
                                             }
                                             sync_bg.store(true, Ordering::Release);
-                                            let _ = save_config(&cfg_snap);
+                                            save_config_serialized(&cfg_snap);
                                         } else {
                                             tray_q_bg.lock().push(act);
-                                            ctx_bg.request_repaint();
+                                            wake_ui_if_visible(&ctx_bg, &hidden_bg, &min_bg);
                                         }
                                     }
                                 }
+                            }
+                        }
+
+                        // Guaranteed delivery of engine restarts (e.g. Streamer Mode via hotkey or hidden tray)
+                        if restart_bg.swap(false, Ordering::AcqRel) {
+                            let cfg_snap = cfg_bg.lock().clone();
+                            let mut eng = eng_bg.lock();
+                            eng.update_config(cfg_snap);
+                            eng.start();
+                            drop(eng);
+                            audio_sync_bg.store(false, Ordering::Release);
+                            sync_bg.store(true, Ordering::Release);
+                            req_sess_bg.store(true, Ordering::Release);
+                            wake_ui_if_visible(&ctx_bg, &hidden_bg, &min_bg);
+                        } else if audio_sync_bg.swap(false, Ordering::AcqRel) {
+                            let cfg_snap = cfg_bg.lock().clone();
+                            if let Some(eng) = eng_bg.try_lock() {
+                                eng.update_config(cfg_snap);
+                            } else {
+                                audio_sync_bg.store(true, Ordering::Release);
                             }
                         }
 
@@ -617,6 +789,8 @@ impl JimpeeApp {
             clip_video_player: None,
             clip_video_frame_seq: 0,
             clip_seek_gen: Arc::new(AtomicU64::new(0)),
+            clip_seek_slot: Arc::new(Mutex::new(None)),
+            clip_seek_tx: None,
             hotkeys,
             tray,
             active_category: AppCategory::Audio,
@@ -631,10 +805,16 @@ impl JimpeeApp {
             devices,
             sessions,
             shared_sessions,
+            shared_sessions_gen,
+            sessions_gen: 0,
             session_refresh_req,
             vol_sync_pending,
+            audio_sync_pending,
+            engine_restart_pending,
             bg_busy,
             bg_result,
+            diag_bg_result,
+            native_drag_busy,
             picked_sound_paths,
             studio_bg_queue,
             clips_bg_queue,
@@ -659,6 +839,7 @@ impl JimpeeApp {
             show_bug_report: false,
             driver_feedback: String::new(),
             window_hidden,
+            window_minimized,
             main_hwnd,
             pending_tray_actions,
             quitting,
@@ -667,15 +848,21 @@ impl JimpeeApp {
         }
     }
 
-    fn spawn_hotkeys(
-        config: Arc<Mutex<JimpeeConfig>>,
-        engine: Arc<Mutex<AudioEngine>>,
-        soundboard: Arc<SoundboardPlayer>,
-        clip_recorder: Arc<ClipRecorder>,
-        clips_bg_queue: Arc<Mutex<Vec<ClipsBgMsg>>>,
-        dirty: Arc<AtomicBool>,
-        ctx: egui::Context,
-    ) -> GlobalHotkeyManager {
+    fn spawn_hotkeys(deps: HotkeyDeps) -> GlobalHotkeyManager {
+        let HotkeyDeps {
+            config,
+            engine,
+            soundboard,
+            clip_recorder,
+            clips_bg_queue,
+            dirty,
+            audio_sync_pending,
+            engine_restart_pending,
+            vol_sync_pending,
+            window_hidden,
+            window_minimized,
+            ctx,
+        } = deps;
         let (hk_cfg, sb_cfg, clips_cfg) = {
             let c = config.lock();
             (c.hotkeys.clone(), c.soundboard.clone(), c.clips.clone())
@@ -684,13 +871,15 @@ impl JimpeeApp {
             match action {
                 HotkeyAction::StopSoundboard => {
                     soundboard.stop_all();
-                    ctx.request_repaint();
+                    wake_ui_if_visible(&ctx, &window_hidden, &window_minimized);
                     return;
                 }
                 HotkeyAction::SaveReplayClip => {
                     let rec = clip_recorder.clone();
                     let cq = clips_bg_queue.clone();
                     let ctx_c = ctx.clone();
+                    let hid_c = window_hidden.clone();
+                    let min_c = window_minimized.clone();
                     let _ = std::thread::Builder::new()
                         .name("jimpee-hotkey-save-clip".into())
                         .spawn(move || {
@@ -698,7 +887,7 @@ impl JimpeeApp {
                                 Ok(info) => cq.lock().push(ClipsBgMsg::ClipSaved(info)),
                                 Err(e) => cq.lock().push(ClipsBgMsg::Error(e)),
                             }
-                            ctx_c.request_repaint();
+                            wake_ui_if_visible(&ctx_c, &hid_c, &min_c);
                         });
                     return;
                 }
@@ -712,13 +901,14 @@ impl JimpeeApp {
                         .cloned();
                     if let Some(c) = clip {
                         soundboard.play_clip(c);
-                        ctx.request_repaint();
+                        wake_ui_if_visible(&ctx, &window_hidden, &window_minimized);
                     }
                     return;
                 }
                 _ => {}
             }
 
+            let mut need_restart = false;
             let mut cfg = config.lock();
             match action {
                 HotkeyAction::ChatMixGame => cfg.chatmix = (cfg.chatmix - 0.1).clamp(-1.0, 1.0),
@@ -735,6 +925,7 @@ impl JimpeeApp {
                 }
                 HotkeyAction::StreamerModeToggle => {
                     cfg.streamer_mode.enabled = !cfg.streamer_mode.enabled;
+                    need_restart = true;
                 }
                 HotkeyAction::StopSoundboard
                 | HotkeyAction::SaveReplayClip
@@ -743,15 +934,20 @@ impl JimpeeApp {
             let snap = cfg.clone();
             drop(cfg);
 
-            let _ = save_config(&snap);
-            if let Some(eng) = engine.try_lock() {
+            save_config_serialized(&snap);
+            if need_restart {
+                engine_restart_pending.store(true, Ordering::Release);
+            } else if let Some(eng) = engine.try_lock() {
                 eng.update_config(snap.clone());
                 let vmap = eng.virtual_endpoint_map();
                 drop(eng);
                 sync_session_volumes(&snap, &vmap);
+            } else {
+                audio_sync_pending.store(true, Ordering::Release);
+                vol_sync_pending.store(true, Ordering::Release);
             }
             dirty.store(true, Ordering::Relaxed);
-            ctx.request_repaint();
+            wake_ui_if_visible(&ctx, &window_hidden, &window_minimized);
         })
     }
 
@@ -759,15 +955,125 @@ impl JimpeeApp {
         if let Some(mut old) = self.hotkeys.take() {
             old.stop();
         }
-        self.hotkeys = Some(Self::spawn_hotkeys(
-            self.config.clone(),
-            self.engine.clone(),
-            self.soundboard.clone(),
-            self.clip_recorder.clone(),
-            self.clips_bg_queue.clone(),
-            self.hotkey_dirty.clone(),
-            ctx.clone(),
-        ));
+        self.hotkeys = Some(Self::spawn_hotkeys(HotkeyDeps {
+            config: self.config.clone(),
+            engine: self.engine.clone(),
+            soundboard: self.soundboard.clone(),
+            clip_recorder: self.clip_recorder.clone(),
+            clips_bg_queue: self.clips_bg_queue.clone(),
+            dirty: self.hotkey_dirty.clone(),
+            audio_sync_pending: self.audio_sync_pending.clone(),
+            engine_restart_pending: self.engine_restart_pending.clone(),
+            vol_sync_pending: self.vol_sync_pending.clone(),
+            window_hidden: self.window_hidden.clone(),
+            window_minimized: self.window_minimized.clone(),
+            ctx: ctx.clone(),
+        }));
+    }
+
+    fn stop_clip_video_player_async(&mut self) {
+        if let Some(vp) = self.clip_video_player.take() {
+            let _ = std::thread::Builder::new()
+                .name("jimpee-clip-vp-drop".into())
+                .spawn(move || drop(vp));
+        }
+    }
+
+    fn enqueue_clip_seek(&mut self, ctx: &egui::Context, path: String, t: f32) {
+        let gen_id = self.clip_seek_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        *self.clip_seek_slot.lock() = Some((path, t, gen_id));
+        if self.clip_seek_tx.is_none() {
+            let (tx, rx) = mpsc::sync_channel::<()>(1);
+            let slot = self.clip_seek_slot.clone();
+            let gen_ref = self.clip_seek_gen.clone();
+            let cq = self.clips_bg_queue.clone();
+            let ctx_c = ctx.clone();
+            let hid_c = self.window_hidden.clone();
+            let min_c = self.window_minimized.clone();
+            let _ = std::thread::Builder::new()
+                .name("jimpee-clip-seek-worker".into())
+                .spawn(move || {
+                    while rx.recv().is_ok() {
+                        loop {
+                            let req = slot.lock().take();
+                            let Some((p, seek_t, g)) = req else {
+                                break;
+                            };
+                            if gen_ref.load(Ordering::Relaxed) != g {
+                                continue;
+                            }
+                            if let Ok(frame) = extract_preview_frame_rgb(&p, seek_t) {
+                                if gen_ref.load(Ordering::Relaxed) == g {
+                                    cq.lock()
+                                        .push(ClipsBgMsg::PreviewFrame { gen_id: g, frame });
+                                    wake_ui_if_visible(&ctx_c, &hid_c, &min_c);
+                                }
+                            }
+                        }
+                    }
+                });
+            self.clip_seek_tx = Some(tx);
+        }
+        if let Some(tx) = &self.clip_seek_tx {
+            let _ = tx.try_send(());
+        }
+    }
+
+    fn request_diagnostics_refresh(&mut self, ctx: &egui::Context) {
+        if self.bug_report_ui.loading_diag {
+            return;
+        }
+        self.bug_report_ui.loading_diag = true;
+        let cfg_snap = self.config.lock().clone();
+        let devices = self.devices.clone();
+        let driver_status = self.driver_status.clone();
+        let apo_status = self.apo_status.clone();
+        let slot = self.diag_bg_result.clone();
+        let ctx_c = ctx.clone();
+        let hid_c = self.window_hidden.clone();
+        let min_c = self.window_minimized.clone();
+        let _ = std::thread::Builder::new()
+            .name("jimpee-diag-collect".into())
+            .spawn(move || {
+                let diag = collect_diagnostics(&cfg_snap, &devices, &driver_status, &apo_status);
+                *slot.lock() = Some(diag);
+                wake_ui_if_visible(&ctx_c, &hid_c, &min_c);
+            });
+    }
+
+    fn request_studio_tools_check(&self, ctx: &egui::Context) {
+        let q = self.studio_bg_queue.clone();
+        let ctx_c = ctx.clone();
+        let hid_c = self.window_hidden.clone();
+        let min_c = self.window_minimized.clone();
+        let _ = std::thread::Builder::new()
+            .name("jimpee-tools-check".into())
+            .spawn(move || {
+                let st = check_studio_tools();
+                q.lock().push(StudioBgMsg::ToolsChecked(st));
+                wake_ui_if_visible(&ctx_c, &hid_c, &min_c);
+            });
+    }
+
+    fn leave_media_playback_on_nav(&mut self, next_cat: AppCategory) {
+        if self.active_category == AppCategory::Clips && next_cat != AppCategory::Clips {
+            self.stop_clip_video_player_async();
+            self.studio_preview.stop();
+            if let Some(ed) = &mut self.clips_ui.editor {
+                ed.is_playing = false;
+            }
+        }
+        if self.active_category == AppCategory::Soundboard && next_cat != AppCategory::Soundboard {
+            self.studio_preview.stop();
+        }
+    }
+
+    fn toggle_streamer_mode(&mut self, ctx: &egui::Context) {
+        {
+            let mut cfg = self.config.lock();
+            cfg.streamer_mode.enabled = !cfg.streamer_mode.enabled;
+        }
+        self.sync_audio(ctx, true);
     }
 
     fn sync_clip_recorder(&mut self, restart_if_running: bool) {
@@ -775,8 +1081,12 @@ impl JimpeeApp {
             let c = self.config.lock();
             (
                 c.clips.clone(),
-                c.channels.get(&ChannelId::Master).and_then(|x| x.device_id.clone()),
-                c.channels.get(&ChannelId::Mic).and_then(|x| x.device_id.clone()),
+                c.channels
+                    .get(&ChannelId::Master)
+                    .and_then(|x| x.device_id.clone()),
+                c.channels
+                    .get(&ChannelId::Mic)
+                    .and_then(|x| x.device_id.clone()),
             )
         };
         self.clip_recorder
@@ -814,7 +1124,12 @@ impl JimpeeApp {
                 if !matches!(ext.as_str(), "mp3" | "wav" | "ogg" | "flac" | "m4a" | "aac") {
                     continue;
                 }
-                if cfg.soundboard.clips.iter().any(|c| c.path.eq_ignore_ascii_case(&p)) {
+                if cfg
+                    .soundboard
+                    .clips
+                    .iter()
+                    .any(|c| c.path.eq_ignore_ascii_case(&p))
+                {
                     continue;
                 }
                 let name = path_obj
@@ -822,22 +1137,15 @@ impl JimpeeApp {
                     .and_then(|s| s.to_str())
                     .unwrap_or("Sound Clip")
                     .to_string();
-                let next_idx = cfg.soundboard.clips.len() as u8;
-                let id = format!(
-                    "clip_{}_{}",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis())
-                        .unwrap_or(0),
-                    next_idx
-                );
+                let color_index = (cfg.soundboard.clips.len() % 6) as u8;
+                let id = next_sound_clip_id();
                 cfg.soundboard.clips.push(SoundClip {
                     id,
                     name,
                     path: p,
                     volume: 1.0,
                     hotkey: String::new(),
-                    color_index: next_idx % 6,
+                    color_index,
                 });
                 added = true;
             }
@@ -912,7 +1220,8 @@ impl JimpeeApp {
             .or_else(|| default_physical_capture_device(&self.devices).map(|d| d.id));
 
         let Some(dev_id) = target_mic_id else {
-            self.driver_feedback = "No physical microphone detected to attach Direct Mic APO.".into();
+            self.driver_feedback =
+                "No physical microphone detected to attach Direct Mic APO.".into();
             return;
         };
 
@@ -989,25 +1298,29 @@ impl JimpeeApp {
     }
 
     fn run_refresh_devices(&mut self, ctx: &egui::Context) {
-        self.spawn_bg_task(ctx, "Refreshing audio devices...", move |cfg_arc, eng_arc| {
-            let devices = list_audio_devices();
-            let driver_status = check_driver_status();
-            let cfg = cfg_arc.lock().clone();
-            let mut eng = eng_arc.lock();
-            eng.update_config(cfg.clone());
-            eng.start();
-            let vmap = eng.virtual_endpoint_map();
-            let live = eng.meter_snapshot().mic_apo_active;
-            drop(eng);
-            sync_session_volumes(&cfg, &vmap);
-            let apo_status = check_mic_apo_status(live);
-            BgTaskResult {
-                feedback: Some("Audio devices refreshed.".into()),
-                devices: Some(devices),
-                driver_status: Some(driver_status),
-                apo_status: Some(apo_status),
-            }
-        });
+        self.spawn_bg_task(
+            ctx,
+            "Refreshing audio devices...",
+            move |cfg_arc, eng_arc| {
+                let devices = list_audio_devices();
+                let driver_status = check_driver_status();
+                let cfg = cfg_arc.lock().clone();
+                let mut eng = eng_arc.lock();
+                eng.update_config(cfg.clone());
+                eng.start();
+                let vmap = eng.virtual_endpoint_map();
+                let live = eng.meter_snapshot().mic_apo_active;
+                drop(eng);
+                sync_session_volumes(&cfg, &vmap);
+                let apo_status = check_mic_apo_status(live);
+                BgTaskResult {
+                    feedback: Some("Audio devices refreshed.".into()),
+                    devices: Some(devices),
+                    driver_status: Some(driver_status),
+                    apo_status: Some(apo_status),
+                }
+            },
+        );
     }
 
     fn sync_audio(&mut self, ctx: &egui::Context, restart_engine: bool) {
@@ -1031,6 +1344,8 @@ impl JimpeeApp {
         } else {
             if let Some(eng) = self.engine.try_lock() {
                 eng.update_config(cfg);
+            } else {
+                self.audio_sync_pending.store(true, Ordering::Release);
             }
             self.vol_sync_pending.store(true, Ordering::Release);
         }
@@ -1041,9 +1356,7 @@ impl JimpeeApp {
         if let Some(ts) = self.last_save_request {
             if ts.elapsed() >= Duration::from_millis(250) {
                 let cfg = self.config.lock().clone();
-                if let Err(e) = save_config(&cfg) {
-                    log::warn!("Failed to save JIMPEE config: {e}");
-                }
+                spawn_save_config_serialized(cfg);
                 self.last_save_request = None;
             }
         }
@@ -1105,13 +1418,15 @@ impl JimpeeApp {
     }
 
     fn process_tray_events(&mut self, ctx: &egui::Context) {
-        let mut actions: Vec<TrayAction> = self.pending_tray_actions.lock().drain(..).collect();
-        actions.extend(self.tray.poll_actions());
+        // Tray events are polled exclusively by `jimpee-vol-tray-worker` (no two-thread race on global channels).
+        let actions: Vec<TrayAction> = self.pending_tray_actions.lock().drain(..).collect();
 
         for act in actions {
             match act {
                 TrayAction::ShowWindow => {
                     self.window_hidden.store(false, Ordering::Release);
+                    self.window_minimized.store(false, Ordering::Release);
+                    self.session_refresh_req.store(true, Ordering::Release);
                     let hwnd = self.main_hwnd.load(Ordering::Acquire);
                     if hwnd != 0 {
                         restore_and_focus_window(hwnd);
@@ -1139,11 +1454,7 @@ impl JimpeeApp {
                     self.sync_audio(ctx, false);
                 }
                 TrayAction::ToggleStreamerMode => {
-                    {
-                        let mut cfg = self.config.lock();
-                        cfg.streamer_mode.enabled = !cfg.streamer_mode.enabled;
-                    }
-                    self.sync_audio(ctx, true);
+                    self.toggle_streamer_mode(ctx);
                 }
                 TrayAction::Quit => {
                     self.quit_immediately();
@@ -1154,12 +1465,17 @@ impl JimpeeApp {
 
     fn quit_immediately(&mut self) -> ! {
         self.quitting.store(true, Ordering::Relaxed);
-        // 1. Persist latest config immediately
-        let cfg = self.config.lock().clone();
-        let _ = save_config(&cfg);
-        // 2. Remove tray icon immediately so no ghost icon lingers in Windows taskbar
+        // 1. Remove tray icon immediately so no ghost icon lingers in Windows taskbar
         self.tray.remove();
-        // 3. Signal background hotkey, soundboard, studio preview & WASAPI audio threads to stop without stalling the UI
+        // 2. Persist latest config immediately via serialized writer
+        let cfg = self.config.lock().clone();
+        save_config_serialized(&cfg);
+        // 3. Stop active video preview & studio recorder so child ffmpeg processes never orphan
+        if let Some(mut vp) = self.clip_video_player.take() {
+            vp.stop();
+        }
+        drop(self.studio_recorder.take());
+        // 4. Signal background hotkey, soundboard, studio preview, clip recorder & WASAPI threads to stop
         self.soundboard.signal_stop();
         self.studio_preview.signal_stop();
         self.clip_recorder.signal_stop();
@@ -1169,8 +1485,16 @@ impl JimpeeApp {
         if let Some(eng) = self.engine.try_lock() {
             eng.signal_stop();
         }
-        // Brief grace period for MMCSS audio threads to release cleanly, then exit immediately
-        std::thread::sleep(Duration::from_millis(35));
+        // 5. Wait for replay ffmpeg child to terminate cleanly if active (up to 800ms; 35ms when replay is off)
+        let t0 = Instant::now();
+        while self.clip_recorder.runtime_state().running
+            && t0.elapsed() < Duration::from_millis(800)
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if t0.elapsed() < Duration::from_millis(35) {
+            std::thread::sleep(Duration::from_millis(35));
+        }
         std::process::exit(0);
     }
 }
@@ -1191,13 +1515,62 @@ impl eframe::App for JimpeeApp {
         if let Some(seq) = &mut self.capture_seq {
             // (category, audio_tab, sb_tab, open_settings, open_clip_editor, filename)
             let shots: [(AppCategory, ActiveTab, SoundboardTab, bool, bool, &str); 7] = [
-                (AppCategory::Audio, ActiveTab::Mixer, SoundboardTab::Pads, false, false, "jimpee_audio_mixer.png"),
-                (AppCategory::Audio, ActiveTab::Mic, SoundboardTab::Pads, false, false, "jimpee_audio_mic.png"),
-                (AppCategory::Soundboard, ActiveTab::Mixer, SoundboardTab::Pads, false, false, "jimpee_soundboard.png"),
-                (AppCategory::Soundboard, ActiveTab::Mixer, SoundboardTab::Studio, false, false, "jimpee_studio.png"),
-                (AppCategory::Clips, ActiveTab::Mixer, SoundboardTab::Pads, false, false, "jimpee_clips.png"),
-                (AppCategory::Clips, ActiveTab::Mixer, SoundboardTab::Pads, false, true, "jimpee_clip_editor.png"),
-                (AppCategory::Audio, ActiveTab::Mixer, SoundboardTab::Pads, true, false, "jimpee_settings.png"),
+                (
+                    AppCategory::Audio,
+                    ActiveTab::Mixer,
+                    SoundboardTab::Pads,
+                    false,
+                    false,
+                    "jimpee_audio_mixer.png",
+                ),
+                (
+                    AppCategory::Audio,
+                    ActiveTab::Mic,
+                    SoundboardTab::Pads,
+                    false,
+                    false,
+                    "jimpee_audio_mic.png",
+                ),
+                (
+                    AppCategory::Soundboard,
+                    ActiveTab::Mixer,
+                    SoundboardTab::Pads,
+                    false,
+                    false,
+                    "jimpee_soundboard.png",
+                ),
+                (
+                    AppCategory::Soundboard,
+                    ActiveTab::Mixer,
+                    SoundboardTab::Studio,
+                    false,
+                    false,
+                    "jimpee_studio.png",
+                ),
+                (
+                    AppCategory::Clips,
+                    ActiveTab::Mixer,
+                    SoundboardTab::Pads,
+                    false,
+                    false,
+                    "jimpee_clips.png",
+                ),
+                (
+                    AppCategory::Clips,
+                    ActiveTab::Mixer,
+                    SoundboardTab::Pads,
+                    false,
+                    true,
+                    "jimpee_clip_editor.png",
+                ),
+                (
+                    AppCategory::Audio,
+                    ActiveTab::Mixer,
+                    SoundboardTab::Pads,
+                    true,
+                    false,
+                    "jimpee_settings.png",
+                ),
             ];
 
             // Handle any completed screenshot event from the OpenGL framebuffer
@@ -1255,6 +1628,24 @@ impl eframe::App for JimpeeApp {
                 vp.focused.unwrap_or(true),
             )
         });
+        self.window_minimized.store(is_minimized, Ordering::Release);
+
+        // Always honor UpdateBgMsg::ApplyReadyToQuit even while minimized/hidden so an active update swap never stalls.
+        let ready_to_quit_for_update = {
+            let mut q = self.update_bg_queue.lock();
+            if let Some(pos) = q
+                .iter()
+                .position(|m| matches!(m, UpdateBgMsg::ApplyReadyToQuit))
+            {
+                q.remove(pos);
+                true
+            } else {
+                false
+            }
+        };
+        if ready_to_quit_for_update {
+            self.quit_immediately();
+        }
 
         if close_requested {
             let keep_in_tray = self.config.lock().minimize_to_tray;
@@ -1265,6 +1656,12 @@ impl eframe::App for JimpeeApp {
                         self.main_hwnd.store(h, Ordering::Release);
                     }
                 }
+                self.stop_clip_video_player_async();
+                self.studio_preview.stop();
+                if let Some(ed) = &mut self.clips_ui.editor {
+                    ed.is_playing = false;
+                }
+                self.clips_ui.drop_popup = None;
                 self.window_hidden.store(true, Ordering::Release);
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -1273,13 +1670,18 @@ impl eframe::App for JimpeeApp {
             }
         }
 
-        // Never spin OpenGL SwapBuffers when hidden in tray or minimized in taskbar (prevents WDDM stall / Not Responding & ~0% idle CPU)
+        // Never spin OpenGL SwapBuffers when hidden in tray or minimized in taskbar (true 0% idle GPU)
         if self.window_hidden.load(Ordering::Acquire) || is_minimized {
             if self.last_save_request.take().is_some() {
                 let cfg = self.config.lock().clone();
-                let _ = save_config(&cfg);
+                spawn_save_config_serialized(cfg);
             }
             return;
+        }
+
+        if let Some(diag) = self.diag_bg_result.lock().take() {
+            self.bug_report_ui.set_diagnostics(diag);
+            self.bug_report_ui.feedback = "Diagnostics ready.".into();
         }
 
         if let Some(eng) = self.engine.try_lock() {
@@ -1301,14 +1703,14 @@ impl eframe::App for JimpeeApp {
                 }
             }
             if !playing {
-                self.clip_video_player = None;
+                self.stop_clip_video_player_async();
                 self.studio_preview.stop();
             } else {
                 ctx.request_repaint_after(Duration::from_millis(25));
             }
         }
 
-        // Drain async Clips messages (gallery scan, saved replay, Discord <10MB compression)
+        // Drain async Clips messages (gallery scan, saved replay, Discord <10MB compression, tools install)
         let clips_msgs: Vec<ClipsBgMsg> = {
             let mut q = self.clips_bg_queue.lock();
             std::mem::take(&mut *q)
@@ -1317,6 +1719,7 @@ impl eframe::App for JimpeeApp {
             match msg {
                 ClipsBgMsg::GalleryLoaded(list) => {
                     self.clips_ui.clips = list;
+                    self.clips_ui.prune_thumbs();
                 }
                 ClipsBgMsg::ClipSaved(info) => {
                     self.clips_ui.busy = false;
@@ -1333,7 +1736,7 @@ impl eframe::App for JimpeeApp {
                     self.clips_ui.busy = false;
                     self.clips_ui.error_msg.clear();
                     self.clips_ui.status_msg.clear();
-                    self.clip_video_player = None;
+                    self.stop_clip_video_player_async();
                     self.studio_preview.stop();
                     self.clips_ui.editor = Some(ClipEditorState::from_media(ctx, media));
                 }
@@ -1363,6 +1766,28 @@ impl eframe::App for JimpeeApp {
                         feedback: String::new(),
                     });
                 }
+                ClipsBgMsg::ToolsReady {
+                    status,
+                    recorder,
+                    message,
+                } => {
+                    self.clip_recorder.signal_stop();
+                    self.clip_recorder = recorder;
+                    self.studio_tools = status;
+                    self.clips_ui.busy = false;
+                    self.studio_ui.busy = false;
+                    self.studio_ui.progress = 1.0;
+                    self.clips_ui.error_msg.clear();
+                    self.studio_ui.error_msg.clear();
+                    self.clips_ui.status_msg = message.clone();
+                    self.studio_ui.status_msg = message;
+                    self.reload_hotkeys(ctx);
+                }
+                ClipsBgMsg::DropPopupFeedback(msg) => {
+                    if let Some(pop) = &mut self.clips_ui.drop_popup {
+                        pop.feedback = msg;
+                    }
+                }
                 ClipsBgMsg::Status(s) => {
                     self.clips_ui.status_msg = s;
                     self.clips_ui.error_msg.clear();
@@ -1374,7 +1799,7 @@ impl eframe::App for JimpeeApp {
             }
         }
 
-        // Drain async Auto-Updater messages
+        // Drain async Auto-Updater & startup registry messages
         let update_msgs: Vec<UpdateBgMsg> = {
             let mut q = self.update_bg_queue.lock();
             std::mem::take(&mut *q)
@@ -1385,12 +1810,17 @@ impl eframe::App for JimpeeApp {
                     self.updater_ui.checking = false;
                     match res {
                         UpdateCheckResult::UpToDate(v) => {
+                            self.updater_ui.status = UpdateUiStatus::UpToDate;
                             self.updater_ui.available = None;
                             self.updater_ui.error_text.clear();
-                            self.updater_ui.status_text =
-                                format!("You're up to date (v{v}).");
+                            self.updater_ui.status_text = format!("You're up to date (v{v}).");
                         }
                         UpdateCheckResult::Available(info) => {
+                            self.updater_ui.status = if info.is_newer {
+                                UpdateUiStatus::Available
+                            } else {
+                                UpdateUiStatus::UpToDate
+                            };
                             self.updater_ui.error_text.clear();
                             self.updater_ui.status_text = format!(
                                 "Version v{} is available (current: v{}).",
@@ -1399,18 +1829,20 @@ impl eframe::App for JimpeeApp {
                             self.updater_ui.available = Some(info);
                         }
                         UpdateCheckResult::NoReleasesYet => {
+                            self.updater_ui.status = UpdateUiStatus::NoReleasesYet;
                             self.updater_ui.available = None;
                             self.updater_ui.error_text.clear();
-                            self.updater_ui.status_text = format!(
-                                "v{CURRENT_VERSION} — No release published on GitHub yet."
-                            );
+                            self.updater_ui.status_text =
+                                format!("v{CURRENT_VERSION} — No release published on GitHub yet.");
                         }
                         UpdateCheckResult::Error(e) => {
+                            self.updater_ui.status = UpdateUiStatus::Error;
                             self.updater_ui.error_text = e;
                         }
                     }
                 }
                 UpdateBgMsg::ApplyProgress(p, txt) => {
+                    self.updater_ui.status = UpdateUiStatus::Applying;
                     self.updater_ui.applying = true;
                     self.updater_ui.progress = p;
                     self.updater_ui.status_text = txt;
@@ -1420,8 +1852,16 @@ impl eframe::App for JimpeeApp {
                     self.quit_immediately();
                 }
                 UpdateBgMsg::ApplyError(e) => {
+                    self.updater_ui.status = UpdateUiStatus::Error;
                     self.updater_ui.applying = false;
                     self.updater_ui.error_text = e;
+                }
+                UpdateBgMsg::StartWithWindowsStatus(enabled) => {
+                    self.updater_ui.start_with_windows = enabled;
+                }
+                UpdateBgMsg::StartWithWindowsError(err, actual) => {
+                    self.updater_ui.error_text = err;
+                    self.updater_ui.start_with_windows = actual;
                 }
             }
         }
@@ -1433,16 +1873,18 @@ impl eframe::App for JimpeeApp {
         };
         for msg in studio_msgs {
             match msg {
+                StudioBgMsg::Loading(txt) => {
+                    self.studio_ui.busy = true;
+                    self.studio_ui.progress = 0.35;
+                    self.studio_ui.error_msg.clear();
+                    self.studio_ui.status_msg = txt;
+                }
                 StudioBgMsg::Progress(p, txt) => {
                     self.studio_ui.progress = p;
                     self.studio_ui.status_msg = txt;
                 }
-                StudioBgMsg::ToolsUpdated(st, msg) => {
+                StudioBgMsg::ToolsChecked(st) => {
                     self.studio_tools = st;
-                    self.studio_ui.busy = false;
-                    self.studio_ui.progress = 1.0;
-                    self.studio_ui.status_msg = msg;
-                    self.studio_ui.error_msg.clear();
                 }
                 StudioBgMsg::CookiesLoaded => {
                     self.studio_ui.cookies_file_loaded = true;
@@ -1460,7 +1902,10 @@ impl eframe::App for JimpeeApp {
                     );
                     self.studio_ui.set_loaded_media(media);
                 }
-                StudioBgMsg::ExportedToSoundboard { clip_name, wav_path } => {
+                StudioBgMsg::ExportedToSoundboard {
+                    clip_name,
+                    wav_path,
+                } => {
                     self.studio_ui.busy = false;
                     self.studio_ui.progress = 1.0;
                     self.studio_ui.error_msg.clear();
@@ -1469,26 +1914,19 @@ impl eframe::App for JimpeeApp {
                         format!("Added '{}' directly to your Soundboard!", clip_name);
                     {
                         let mut cfg = self.config.lock();
-                        let next_idx = cfg.soundboard.clips.len() as u8;
-                        let id = format!(
-                            "clip_{}_{}",
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_millis())
-                                .unwrap_or(0),
-                            next_idx
-                        );
+                        let color_index = (cfg.soundboard.clips.len() % 6) as u8;
+                        let id = next_sound_clip_id();
                         cfg.soundboard.clips.push(SoundClip {
                             id,
                             name: if clip_name.trim().is_empty() {
-                                "YouTube Clip".into()
+                                "Studio Clip".into()
                             } else {
                                 clip_name
                             },
                             path: wav_path,
                             volume: 1.0,
                             hotkey: String::new(),
-                            color_index: next_idx % 6,
+                            color_index,
                         });
                     }
                     self.last_save_request = Some(Instant::now());
@@ -1506,8 +1944,13 @@ impl eframe::App for JimpeeApp {
                 }
             }
         }
-        if let Some(sess) = self.shared_sessions.try_lock() {
-            self.sessions = sess.clone();
+        // Only clone WASAPI sessions when the background poller actually produced a newer snapshot
+        let cur_sess_gen = self.shared_sessions_gen.load(Ordering::Acquire);
+        if cur_sess_gen != self.sessions_gen {
+            if let Some(sess) = self.shared_sessions.try_lock() {
+                self.sessions = sess.clone();
+                self.sessions_gen = cur_sess_gen;
+            }
         }
         // Drain any files selected via the async Explorer picker or dropped onto the window
         let mut pending_files: Vec<String> = {
@@ -1544,6 +1987,7 @@ impl eframe::App for JimpeeApp {
                         });
                 }
             } else {
+                self.leave_media_playback_on_nav(AppCategory::Soundboard);
                 self.active_category = AppCategory::Soundboard;
                 self.soundboard_tab = SoundboardTab::Pads;
                 pending_files.extend(dropped);
@@ -1554,11 +1998,86 @@ impl eframe::App for JimpeeApp {
         }
 
         self.hotkey_dirty.swap(false, Ordering::Relaxed);
-        ctx.request_repaint_after(if is_focused {
-            Duration::from_millis(40)
-        } else {
-            Duration::from_millis(125)
-        });
+
+        // Adaptive Zero-Idle-GPU repaint cadence: only tick continuously when live visual telemetry,
+        // playback, recording, or a pending debounced save requires it — static tabs sleep at 0 FPS.
+        let mut next_repaint: Option<Duration> = None;
+        let mut schedule = |d: Duration| {
+            next_repaint = Some(match next_repaint {
+                Some(cur) => cur.min(d),
+                None => d,
+            });
+        };
+        match self.active_category {
+            AppCategory::Audio => match self.active_tab {
+                ActiveTab::Mixer => {
+                    let any_audio = self.meters.peaks.values().any(|&p| p > 0.002);
+                    if any_audio {
+                        schedule(Duration::from_millis(if is_focused { 40 } else { 125 }));
+                    } else {
+                        schedule(Duration::from_millis(if is_focused { 250 } else { 500 }));
+                    }
+                }
+                ActiveTab::Mic => {
+                    let mic_active = self.meters.mic_telemetry.gate_open
+                        || self.meters.mic_telemetry.vad_probability > 0.05
+                        || self
+                            .meters
+                            .peaks
+                            .get(&ChannelId::Mic)
+                            .copied()
+                            .unwrap_or(0.0)
+                            > 0.002;
+                    if mic_active {
+                        schedule(Duration::from_millis(if is_focused { 40 } else { 125 }));
+                    } else {
+                        schedule(Duration::from_millis(if is_focused { 250 } else { 500 }));
+                    }
+                }
+                ActiveTab::Chat => {
+                    let chat_active = self.meters.chat_vad_probability > 0.05
+                        || self
+                            .meters
+                            .peaks
+                            .get(&ChannelId::Chat)
+                            .copied()
+                            .unwrap_or(0.0)
+                            > 0.002;
+                    if chat_active {
+                        schedule(Duration::from_millis(if is_focused { 40 } else { 125 }));
+                    } else {
+                        schedule(Duration::from_millis(if is_focused { 250 } else { 500 }));
+                    }
+                }
+                ActiveTab::Game | ActiveTab::Media | ActiveTab::Aux => {}
+            },
+            AppCategory::Soundboard => match self.soundboard_tab {
+                SoundboardTab::Pads => {
+                    if !self.sb_runtime.playing_progress.is_empty() {
+                        schedule(Duration::from_millis(40));
+                    }
+                }
+                SoundboardTab::Studio => {
+                    if self.studio_preview_state.is_playing || self.studio_recorder.is_some() {
+                        schedule(Duration::from_millis(40));
+                    }
+                }
+            },
+            AppCategory::Clips => {
+                if self.clip_video_player.is_some() {
+                    schedule(Duration::from_millis(25));
+                } else if self.clips_runtime.running && self.clips_ui.editor.is_none() {
+                    schedule(Duration::from_millis(500));
+                }
+            }
+        }
+        if let Some(ts) = self.last_save_request {
+            let rem = Duration::from_millis(260).saturating_sub(ts.elapsed());
+            schedule(rem.max(Duration::from_millis(25)));
+        }
+        if let Some(d) = next_repaint {
+            ctx.request_repaint_after(d);
+        }
 
         // 1. Sleek Apple-Style Vertical Left Category Sidebar (extensible for future JIMPEE modules)
         egui::SidePanel::left("jimpee_sidebar")
@@ -1611,6 +2130,7 @@ impl eframe::App for JimpeeApp {
                         self.active_category == AppCategory::Audio,
                         SidebarIcon::Audio,
                     ) {
+                        self.leave_media_playback_on_nav(AppCategory::Audio);
                         self.active_category = AppCategory::Audio;
                     }
 
@@ -1623,7 +2143,8 @@ impl eframe::App for JimpeeApp {
                         self.active_category == AppCategory::Soundboard,
                         SidebarIcon::Soundboard,
                     ) {
-                        self.studio_tools = check_studio_tools();
+                        self.leave_media_playback_on_nav(AppCategory::Soundboard);
+                        self.request_studio_tools_check(ctx);
                         self.active_category = AppCategory::Soundboard;
                     }
 
@@ -1636,30 +2157,29 @@ impl eframe::App for JimpeeApp {
                         self.active_category == AppCategory::Clips,
                         SidebarIcon::Clips(self.clips_runtime.running),
                     ) {
-                        self.studio_tools = check_studio_tools();
+                        self.leave_media_playback_on_nav(AppCategory::Clips);
+                        self.request_studio_tools_check(ctx);
                         self.active_category = AppCategory::Clips;
                         self.refresh_clips_gallery(ctx);
                     }
                 });
 
-                // Bottom-anchored Settings & Bug Report buttons
+                // Bottom-anchored Settings & Bug Report buttons (mutually exclusive modals)
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                     ui.add_space(4.0);
                     if widgets::gear_circle_button(ui, "Settings & Shortcuts").clicked() {
                         self.show_settings = !self.show_settings;
+                        if self.show_settings {
+                            self.show_bug_report = false;
+                        }
                     }
                     ui.add_space(6.0);
                     if widgets::bug_circle_button(ui, "Report a Bug (GitHub Issue)").clicked() {
                         self.show_bug_report = !self.show_bug_report;
                         if self.show_bug_report {
-                            let cfg_snap = self.config.lock().clone();
-                            self.bug_report_ui.cached_diag = Some(collect_diagnostics(
-                                &cfg_snap,
-                                &self.devices,
-                                &self.driver_status,
-                                &self.apo_status,
-                            ));
+                            self.show_settings = false;
                             self.bug_report_ui.feedback.clear();
+                            self.request_diagnostics_refresh(ctx);
                         }
                     }
                 });
@@ -1741,6 +2261,7 @@ impl eframe::App for JimpeeApp {
                                         .clicked()
                                     {
                                         self.show_settings = true;
+                                        self.show_bug_report = false;
                                     }
                                 }
                             }
@@ -1767,6 +2288,7 @@ impl eframe::App for JimpeeApp {
                                 .clicked()
                             {
                                 self.show_settings = true;
+                                self.show_bug_report = false;
                             }
                             widgets::status_dot(ui, drv_col, true);
 
@@ -1799,11 +2321,7 @@ impl eframe::App for JimpeeApp {
                                 .on_hover_text("Toggle Dual Personal + Stream Mix")
                                 .clicked()
                             {
-                                {
-                                    let mut cfg = self.config.lock();
-                                    cfg.streamer_mode.enabled = !cfg.streamer_mode.enabled;
-                                }
-                                self.sync_audio(ctx, true);
+                                self.toggle_streamer_mode(ctx);
                             }
                         });
                     }
@@ -1847,7 +2365,7 @@ impl eframe::App for JimpeeApp {
 
                                     if ui.add(btn).clicked() {
                                         if tab == SoundboardTab::Studio {
-                                            self.studio_tools = check_studio_tools();
+                                            self.request_studio_tools_check(ctx);
                                         } else {
                                             self.studio_preview.stop();
                                         }
@@ -1893,6 +2411,7 @@ impl eframe::App for JimpeeApp {
             )
             .show(ctx, |ui| match self.active_category {
                 AppCategory::Clips => {
+                    let modals_open = self.show_settings || self.show_bug_report;
                     let events = {
                         let mut cfg = self.config.lock();
                         render_clips_view(
@@ -1901,6 +2420,7 @@ impl eframe::App for JimpeeApp {
                             &mut cfg.clips,
                             &self.clips_runtime,
                             &self.studio_tools,
+                            modals_open,
                         )
                     };
                     for ev in events {
@@ -1934,6 +2454,7 @@ impl eframe::App for JimpeeApp {
                                     });
                             }
                             ClipsEvent::RefreshGallery => {
+                                self.clips_ui.clear_failed_thumbs();
                                 self.refresh_clips_gallery(ctx);
                             }
                             ClipsEvent::OpenClipsFolder => {
@@ -1942,10 +2463,11 @@ impl eframe::App for JimpeeApp {
                             }
                             ClipsEvent::InstallTools => {
                                 self.clips_ui.busy = true;
+                                self.clips_ui.error_msg.clear();
                                 self.clips_ui.status_msg =
                                     "Downloading portable FFmpeg (no admin required)...".into();
-                                let q = self.studio_bg_queue.clone();
                                 let cq = self.clips_bg_queue.clone();
+                                let cfg_snap = self.config.lock().clone();
                                 let ctx_c = ctx.clone();
                                 let _ = std::thread::Builder::new()
                                     .name("jimpee-clips-tools".into())
@@ -1955,14 +2477,24 @@ impl eframe::App for JimpeeApp {
                                             ctx_c.request_repaint();
                                         }) {
                                             Ok(st) => {
-                                                q.lock().push(StudioBgMsg::ToolsUpdated(
-                                                    st,
-                                                    "FFmpeg installed cleanly!".into(),
+                                                let desk = cfg_snap
+                                                    .channels
+                                                    .get(&ChannelId::Master)
+                                                    .and_then(|c| c.device_id.clone());
+                                                let mic = cfg_snap
+                                                    .channels
+                                                    .get(&ChannelId::Mic)
+                                                    .and_then(|c| c.device_id.clone());
+                                                let recorder = Arc::new(ClipRecorder::new(
+                                                    &cfg_snap.clips,
+                                                    desk,
+                                                    mic,
                                                 ));
-                                                cq.lock().push(ClipsBgMsg::Status(
-                                                    "FFmpeg ready! Toggle Instant Replay ON to start."
-                                                        .into(),
-                                                ));
+                                                cq.lock().push(ClipsBgMsg::ToolsReady {
+                                                    status: st,
+                                                    recorder,
+                                                    message: "FFmpeg ready! Toggle Instant Replay ON to start.".into(),
+                                                });
                                             }
                                             Err(e) => cq.lock().push(ClipsBgMsg::Error(e)),
                                         }
@@ -1970,7 +2502,7 @@ impl eframe::App for JimpeeApp {
                                     });
                             }
                             ClipsEvent::OpenClipEditor(path) => {
-                                self.clip_video_player = None;
+                                self.stop_clip_video_player_async();
                                 self.studio_preview.stop();
                                 self.clips_ui.busy = true;
                                 self.clips_ui.error_msg.clear();
@@ -1990,7 +2522,7 @@ impl eframe::App for JimpeeApp {
                                     });
                             }
                             ClipsEvent::CloseClipEditor => {
-                                self.clip_video_player = None;
+                                self.stop_clip_video_player_async();
                                 self.studio_preview.stop();
                                 self.clips_ui.editor = None;
                                 self.clips_ui.status_msg.clear();
@@ -1998,7 +2530,7 @@ impl eframe::App for JimpeeApp {
                             }
                             ClipsEvent::EditorPlayToggle => {
                                 if self.clip_video_player.is_some() {
-                                    self.clip_video_player = None;
+                                    self.stop_clip_video_player_async();
                                     self.studio_preview.stop();
                                     if let Some(ed) = &mut self.clips_ui.editor {
                                         ed.is_playing = false;
@@ -2034,12 +2566,14 @@ impl eframe::App for JimpeeApp {
                                             samples_48k: ed.media.audio_samples_48k.clone(),
                                             waveform_peaks: Vec::new(),
                                         };
-                                        let mut p = StudioEditParams::default();
-                                        p.start_sec = play_from;
-                                        p.end_sec = ed.end_sec;
-                                        p.normalize = false;
-                                        p.fade_in_ms = 0.0;
-                                        p.fade_out_ms = 0.0;
+                                        let p = StudioEditParams {
+                                            start_sec: play_from,
+                                            end_sec: ed.end_sec,
+                                            normalize: false,
+                                            fade_in_ms: 0.0,
+                                            fade_out_ms: 0.0,
+                                            ..Default::default()
+                                        };
                                         self.studio_preview.play_selection(
                                             &pseudo_media,
                                             &p,
@@ -2050,35 +2584,19 @@ impl eframe::App for JimpeeApp {
                             }
                             ClipsEvent::EditorSeek(t) => {
                                 if self.clip_video_player.is_some() {
-                                    self.clip_video_player = None;
+                                    self.stop_clip_video_player_async();
                                     self.studio_preview.stop();
                                     if let Some(ed) = &mut self.clips_ui.editor {
                                         ed.is_playing = false;
                                     }
                                 }
-                                if let Some(ed) = &self.clips_ui.editor {
-                                    let path = ed.media.path.clone();
-                                    let gen_id =
-                                        self.clip_seek_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                                    let gen_ref = self.clip_seek_gen.clone();
-                                    let cq = self.clips_bg_queue.clone();
-                                    let ctx_c = ctx.clone();
-                                    let _ = std::thread::Builder::new()
-                                        .name("jimpee-clip-seek".into())
-                                        .spawn(move || {
-                                            if gen_ref.load(Ordering::Relaxed) != gen_id {
-                                                return;
-                                            }
-                                            if let Ok(frame) = extract_preview_frame_rgb(&path, t) {
-                                                if gen_ref.load(Ordering::Relaxed) == gen_id {
-                                                    cq.lock().push(ClipsBgMsg::PreviewFrame {
-                                                        gen_id,
-                                                        frame,
-                                                    });
-                                                    ctx_c.request_repaint();
-                                                }
-                                            }
-                                        });
+                                if let Some(path) = self
+                                    .clips_ui
+                                    .editor
+                                    .as_ref()
+                                    .map(|ed| ed.media.path.clone())
+                                {
+                                    self.enqueue_clip_seek(ctx, path, t);
                                 }
                             }
                             ClipsEvent::EditorExportDiscord {
@@ -2087,7 +2605,7 @@ impl eframe::App for JimpeeApp {
                                 end_sec,
                                 tier,
                             } => {
-                                self.clip_video_player = None;
+                                self.stop_clip_video_player_async();
                                 self.studio_preview.stop();
                                 if let Some(ed) = &mut self.clips_ui.editor {
                                     ed.is_playing = false;
@@ -2116,7 +2634,7 @@ impl eframe::App for JimpeeApp {
                             }
                             ClipsEvent::PlayClipExternal(path) => open_clip_in_player(&path),
                             ClipsEvent::EditAudioInSoundboardStudio(path) => {
-                                self.clip_video_player = None;
+                                self.stop_clip_video_player_async();
                                 self.clips_ui.editor = None;
                                 self.active_category = AppCategory::Soundboard;
                                 self.soundboard_tab = SoundboardTab::Studio;
@@ -2138,36 +2656,18 @@ impl eframe::App for JimpeeApp {
                                         ctx_c.request_repaint();
                                     });
                             }
-                            ClipsEvent::DragDropClipToDiscord(path) => {
-                                let res = start_native_file_drag(&path);
-                                if let Some(pop) = &mut self.clips_ui.drop_popup {
-                                    pop.feedback = match res {
-                                        Ok(true) => "Dropped cleanly into target app!".into(),
-                                        Ok(false) => "Drag cancelled — drag onto Discord or click Copy File.".into(),
-                                        Err(e) => e,
-                                    };
-                                }
-                            }
-                            ClipsEvent::CopyClipFileToClipboard(path) => {
-                                let res = copy_file_to_clipboard(&path);
-                                if let Some(pop) = &mut self.clips_ui.drop_popup {
-                                    pop.feedback = match res {
-                                        Ok(()) => "Copied! Press Ctrl+V directly in Discord.".into(),
-                                        Err(e) => e,
-                                    };
-                                }
-                            }
-                            ClipsEvent::CloseDropPopup => {
-                                self.clips_ui.drop_popup = None;
-                            }
                             ClipsEvent::RevealClip(path) => reveal_clip_in_explorer(&path),
                             ClipsEvent::DeleteClip(path) => match delete_clip_file(&path) {
                                 Ok(()) => {
                                     self.clips_ui.clips.retain(|c| c.path != path);
+                                    self.clips_ui.prune_thumbs();
                                     self.clips_ui.status_msg = "Clip deleted.".into();
                                 }
                                 Err(e) => self.clips_ui.error_msg = e,
                             },
+                            ClipsEvent::DragDropClipToDiscord(_)
+                            | ClipsEvent::CopyClipFileToClipboard(_)
+                            | ClipsEvent::CloseDropPopup => {}
                         }
                     }
                 }
@@ -2231,7 +2731,7 @@ impl eframe::App for JimpeeApp {
                         .studio_recorder
                         .as_ref()
                         .map(|r| r.state())
-                        .unwrap_or_else(StudioRecordState::default);
+                        .unwrap_or_default();
                     let st_events = render_studio_view(
                         ui,
                         &mut self.studio_ui,
@@ -2248,6 +2748,8 @@ impl eframe::App for JimpeeApp {
                                 self.studio_ui.status_msg =
                                     "Downloading portable yt-dlp & FFmpeg...".into();
                                 let q = self.studio_bg_queue.clone();
+                                let cq = self.clips_bg_queue.clone();
+                                let cfg_snap = self.config.lock().clone();
                                 let ctx_c = ctx.clone();
                                 let _ = std::thread::Builder::new()
                                     .name("jimpee-studio-tools".into())
@@ -2257,10 +2759,27 @@ impl eframe::App for JimpeeApp {
                                             ctx_c.request_repaint();
                                         });
                                         match res {
-                                            Ok(st) => q.lock().push(StudioBgMsg::ToolsUpdated(
-                                                st,
-                                                "yt-dlp & FFmpeg installed cleanly!".into(),
-                                            )),
+                                            Ok(st) => {
+                                                let desk = cfg_snap
+                                                    .channels
+                                                    .get(&ChannelId::Master)
+                                                    .and_then(|c| c.device_id.clone());
+                                                let mic = cfg_snap
+                                                    .channels
+                                                    .get(&ChannelId::Mic)
+                                                    .and_then(|c| c.device_id.clone());
+                                                let recorder = Arc::new(ClipRecorder::new(
+                                                    &cfg_snap.clips,
+                                                    desk,
+                                                    mic,
+                                                ));
+                                                cq.lock().push(ClipsBgMsg::ToolsReady {
+                                                    status: st,
+                                                    recorder,
+                                                    message: "yt-dlp & FFmpeg installed cleanly!"
+                                                        .into(),
+                                                });
+                                            }
                                             Err(e) => q.lock().push(StudioBgMsg::Error(e)),
                                         }
                                         ctx_c.request_repaint();
@@ -2374,8 +2893,7 @@ impl eframe::App for JimpeeApp {
                                     .name("jimpee-studio-open".into())
                                     .spawn(move || {
                                         if let Some(path) = pick_studio_media_file() {
-                                            q.lock().push(StudioBgMsg::Progress(
-                                                0.4,
+                                            q.lock().push(StudioBgMsg::Loading(
                                                 "Decoding audio waveform...".into(),
                                             ));
                                             ctx_c.request_repaint();
@@ -2484,6 +3002,10 @@ impl eframe::App for JimpeeApp {
                     for ev in events {
                         match ev {
                             MixerEvent::ConfigChanged { restart_engine } => {
+                                if restart_engine {
+                                    self.sync_soundboard_settings();
+                                    self.sync_clip_recorder(true);
+                                }
                                 self.sync_audio(ctx, restart_engine);
                             }
                             MixerEvent::SetDefaultOutput(dev_id) => {
@@ -2499,7 +3021,7 @@ impl eframe::App for JimpeeApp {
                                 process_name,
                                 channel,
                             } => {
-                                {
+                                let master_dev_id = {
                                     let mut cfg = self.config.lock();
                                     let key = process_name.to_lowercase();
                                     if let Some(ch) = channel {
@@ -2507,17 +3029,31 @@ impl eframe::App for JimpeeApp {
                                     } else {
                                         cfg.app_routes.remove(&key);
                                     }
-                                }
-                                if let Some(ch) = channel {
-                                    let ep = self
-                                        .engine
+                                    cfg.channels
+                                        .get(&ChannelId::Master)
+                                        .and_then(|c| c.device_id.clone())
+                                };
+                                let target_ep = if let Some(ch) = channel {
+                                    self.engine
                                         .try_lock()
-                                        .and_then(|e| e.virtual_endpoint_map().get(&ch).cloned());
-                                    if let Some(ep) = ep {
-                                        let _ = std::thread::spawn(move || {
+                                        .and_then(|e| e.virtual_endpoint_map().get(&ch).cloned())
+                                } else {
+                                    // Unassigning: explicitly route PID back to physical Master/default endpoint
+                                    // so Windows doesn't leave the app pinned to the old virtual cable.
+                                    master_dev_id.or_else(|| {
+                                        default_physical_render_device(&self.devices).map(|d| d.id)
+                                    })
+                                };
+                                if let Some(ep) = target_ep {
+                                    let req_sess = self.session_refresh_req.clone();
+                                    let vol_sync = self.vol_sync_pending.clone();
+                                    let _ = std::thread::Builder::new()
+                                        .name("jimpee-route-app".into())
+                                        .spawn(move || {
                                             let _ = set_process_audio_endpoint(pid, &ep);
+                                            vol_sync.store(true, Ordering::Release);
+                                            req_sess.store(true, Ordering::Release);
                                         });
-                                    }
                                 }
                                 self.sync_audio(ctx, false);
                                 self.session_refresh_req.store(true, Ordering::Release);
@@ -2525,6 +3061,7 @@ impl eframe::App for JimpeeApp {
                             MixerEvent::OpenChannel(ch) => {
                                 if ch == ChannelId::Master {
                                     self.show_settings = true;
+                                    self.show_bug_report = false;
                                 } else {
                                     self.active_tab = ActiveTab::from_channel(ch);
                                 }
@@ -2555,7 +3092,10 @@ impl eframe::App for JimpeeApp {
                     };
                     if let Some(e) = ev {
                         match e {
-                            MicViewEvent::Changed => {
+                            MicViewEvent::DspChanged => {
+                                self.sync_audio(ctx, false);
+                            }
+                            MicViewEvent::EqChanged => {
                                 self.config
                                     .lock()
                                     .channels
@@ -2606,7 +3146,10 @@ impl eframe::App for JimpeeApp {
                     };
                     if let Some(e) = ev {
                         match e {
-                            ChannelViewEvent::Changed => {
+                            ChannelViewEvent::DspChanged => {
+                                self.sync_audio(ctx, false);
+                            }
+                            ChannelViewEvent::EqChanged => {
                                 self.config.lock().channels.entry(ch).or_default().preset_name =
                                     "Custom".into();
                                 self.sync_audio(ctx, false);
@@ -2627,15 +3170,25 @@ impl eframe::App for JimpeeApp {
         for ev in popup_events {
             match ev {
                 ClipsEvent::DragDropClipToDiscord(path) => {
-                    let res = start_native_file_drag(&path);
-                    if let Some(pop) = &mut self.clips_ui.drop_popup {
-                        pop.feedback = match res {
-                            Ok(true) => "Dropped cleanly into target app!".into(),
-                            Ok(false) => {
-                                "Drag cancelled — drag onto Discord or click Copy File.".into()
-                            }
-                            Err(e) => e,
-                        };
+                    if !self.native_drag_busy.swap(true, Ordering::AcqRel) {
+                        let busy = self.native_drag_busy.clone();
+                        let cq = self.clips_bg_queue.clone();
+                        let ctx_c = ctx.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("jimpee-native-drag".into())
+                            .spawn(move || {
+                                let msg = match start_native_file_drag(&path) {
+                                    Ok(true) => "Dropped cleanly into target app!".into(),
+                                    Ok(false) => {
+                                        "Drag cancelled — drag onto Discord or click Copy File."
+                                            .into()
+                                    }
+                                    Err(e) => e,
+                                };
+                                cq.lock().push(ClipsBgMsg::DropPopupFeedback(msg));
+                                busy.store(false, Ordering::Release);
+                                ctx_c.request_repaint();
+                            });
                     }
                 }
                 ClipsEvent::CopyClipFileToClipboard(path) => {
@@ -2656,22 +3209,13 @@ impl eframe::App for JimpeeApp {
         }
 
         // Bug Report Floating Modal
-        let bug_actions = render_bug_report_modal(
-            ctx,
-            &mut self.show_bug_report,
-            &mut self.bug_report_ui,
-        );
+        let bug_actions =
+            render_bug_report_modal(ctx, &mut self.show_bug_report, &mut self.bug_report_ui);
         for act in bug_actions {
             match act {
                 BugReportAction::RefreshDiagnostics => {
-                    let cfg_snap = self.config.lock().clone();
-                    self.bug_report_ui.cached_diag = Some(collect_diagnostics(
-                        &cfg_snap,
-                        &self.devices,
-                        &self.driver_status,
-                        &self.apo_status,
-                    ));
-                    self.bug_report_ui.feedback = "Diagnostics refreshed.".into();
+                    self.bug_report_ui.feedback = "Collecting system & audio diagnostics...".into();
+                    self.request_diagnostics_refresh(ctx);
                 }
                 BugReportAction::OpenGitHubIssue {
                     url,
@@ -2726,6 +3270,7 @@ impl eframe::App for JimpeeApp {
                 SettingsAction::UninstallMicApo => self.run_uninstall_mic_apo(ctx),
                 SettingsAction::RefreshDevices => self.run_refresh_devices(ctx),
                 SettingsAction::CheckForUpdates => {
+                    self.updater_ui.status = UpdateUiStatus::Checking;
                     self.updater_ui.checking = true;
                     self.updater_ui.error_text.clear();
                     self.updater_ui.status_text = "Checking GitHub Releases...".into();
@@ -2741,6 +3286,7 @@ impl eframe::App for JimpeeApp {
                 }
                 SettingsAction::InstallUpdate => {
                     if let Some(info) = self.updater_ui.available.clone() {
+                        self.updater_ui.status = UpdateUiStatus::Applying;
                         self.updater_ui.applying = true;
                         self.updater_ui.progress = 0.08;
                         self.updater_ui.error_text.clear();
@@ -2775,10 +3321,18 @@ impl eframe::App for JimpeeApp {
                     open_url_in_browser(&url);
                 }
                 SettingsAction::ToggleStartWithWindows(enabled) => {
-                    if let Err(e) = set_start_with_windows(enabled) {
-                        self.updater_ui.error_text = e;
-                        self.updater_ui.start_with_windows = is_start_with_windows_enabled();
-                    }
+                    let uq = self.update_bg_queue.clone();
+                    let ctx_u = ctx.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("jimpee-startup-reg-set".into())
+                        .spawn(move || {
+                            if let Err(e) = set_start_with_windows(enabled) {
+                                let actual = is_start_with_windows_enabled();
+                                uq.lock()
+                                    .push(UpdateBgMsg::StartWithWindowsError(e, actual));
+                                ctx_u.request_repaint();
+                            }
+                        });
                 }
             }
         }
@@ -2828,8 +3382,15 @@ fn draw_sidebar_item(ui: &mut egui::Ui, label: &str, active: bool, icon: Sidebar
             // 3 vertical mixer faders vector icon
             let stroke = Stroke::new(1.6_f32, fg);
             for (dx, ky) in [(-7.0_f32, -2.5_f32), (0.0, 3.0), (7.0, -4.0)] {
-                p.line_segment([pos2(ic.x + dx, ic.y - 8.0), pos2(ic.x + dx, ic.y + 8.0)], stroke);
-                p.circle_filled(pos2(ic.x + dx, ic.y + ky), 2.5, if active { ACCENT_BLUE } else { fg });
+                p.line_segment(
+                    [pos2(ic.x + dx, ic.y - 8.0), pos2(ic.x + dx, ic.y + 8.0)],
+                    stroke,
+                );
+                p.circle_filled(
+                    pos2(ic.x + dx, ic.y + ky),
+                    2.5,
+                    if active { ACCENT_BLUE } else { fg },
+                );
                 p.circle_stroke(pos2(ic.x + dx, ic.y + ky), 2.5, Stroke::new(1.0_f32, fg));
             }
         }
@@ -2914,7 +3475,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("JIMPEE")
             .with_inner_size([1200.0, 740.0])
-            .with_min_inner_size([760.0, 540.0])
+            .with_min_inner_size([840.0, 560.0])
             .with_icon(icon_data),
         ..Default::default()
     };

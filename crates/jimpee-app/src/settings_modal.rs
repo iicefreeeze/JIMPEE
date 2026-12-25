@@ -6,8 +6,21 @@ use audio_core::{
 use audio_windows::{UpdateInfo, CURRENT_VERSION, GITHUB_REPO};
 use egui::{vec2, Align, Color32, CornerRadius, Layout, Rect, RichText, Sense, Stroke};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpdateUiStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    NoReleasesYet,
+    Applying,
+    Error,
+}
+
 #[derive(Debug, Clone)]
 pub struct UpdaterUiState {
+    pub status: UpdateUiStatus,
     pub checking: bool,
     pub applying: bool,
     pub progress: f32,
@@ -15,11 +28,13 @@ pub struct UpdaterUiState {
     pub error_text: String,
     pub available: Option<UpdateInfo>,
     pub start_with_windows: bool,
+    pub hotkeys_dirty: bool,
 }
 
 impl Default for UpdaterUiState {
     fn default() -> Self {
         Self {
+            status: UpdateUiStatus::Idle,
             checking: false,
             applying: false,
             progress: 0.0,
@@ -27,6 +42,7 @@ impl Default for UpdaterUiState {
             error_text: String::new(),
             available: None,
             start_with_windows: false,
+            hotkeys_dirty: false,
         }
     }
 }
@@ -45,6 +61,7 @@ pub enum SettingsAction {
     ToggleStartWithWindows(bool),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_settings_modal(
     ctx: &egui::Context,
     open: &mut bool,
@@ -60,6 +77,13 @@ pub fn render_settings_modal(
         return actions;
     }
 
+    if modal_escape_pressed(ctx) {
+        *open = false;
+        return actions;
+    }
+
+    let backdrop_clicked = draw_modal_backdrop(ctx, "settings_modal_backdrop");
+
     let render_devs: Vec<&AudioDeviceInfo> = devices
         .iter()
         .filter(|d| d.flow == DeviceFlow::Render)
@@ -69,7 +93,7 @@ pub fn render_settings_modal(
     let win_w = (screen.width() - 48.0).clamp(380.0, 560.0);
     let win_h = (screen.height() - 64.0).clamp(360.0, 540.0);
 
-    egui::Window::new("Settings")
+    let win_resp = egui::Window::new("Settings")
         .open(open)
         .collapsible(false)
         .resizable(false)
@@ -99,19 +123,14 @@ pub fn render_settings_modal(
                             "JIMPEE checks github.com/iicefreeeze/JIMPEE Releases automatically on startup. Updates verify SHA-256 checksums, replace binaries cleanly, and preserve all your settings & Soundboard clips.",
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let (badge_txt, badge_col) = if updater.applying {
-                                ("Updating...", ACCENT_BLUE)
-                            } else if updater.checking {
-                                ("Checking...", ACCENT_CYAN)
-                            } else if let Some(info) = &updater.available {
-                                (
-                                    if info.is_newer { "Update Available" } else { "Up to Date" },
-                                    if info.is_newer { ACCENT_BLUE } else { ACCENT_GREEN },
-                                )
-                            } else if !updater.error_text.is_empty() {
-                                ("Check Failed", ACCENT_AMBER)
-                            } else {
-                                ("Connected", ACCENT_GREEN)
+                            let (badge_txt, badge_col) = match updater.status {
+                                UpdateUiStatus::Applying => ("Updating...", ACCENT_BLUE),
+                                UpdateUiStatus::Checking => ("Checking...", ACCENT_CYAN),
+                                UpdateUiStatus::Available => ("Update Available", ACCENT_BLUE),
+                                UpdateUiStatus::UpToDate => ("Up to Date", ACCENT_GREEN),
+                                UpdateUiStatus::Error => ("Check Failed", ACCENT_AMBER),
+                                UpdateUiStatus::NoReleasesYet => ("No Releases", TEXT_MUTED),
+                                UpdateUiStatus::Idle => ("Ready", TEXT_SECONDARY),
                             };
                             ui.label(RichText::new(badge_txt).size(11.0).color(badge_col));
                             status_dot(ui, badge_col, true);
@@ -295,10 +314,10 @@ pub fn render_settings_modal(
                         {
                             actions.push(SettingsAction::InstallMicApo);
                         }
-                        if !driver_status.missing_channels.is_empty() {
-                            if ui.button("Install Virtual Cable").clicked() {
-                                actions.push(SettingsAction::InstallDrivers);
-                            }
+                        if !driver_status.missing_channels.is_empty()
+                            && ui.button("Install Virtual Cable").clicked()
+                        {
+                            actions.push(SettingsAction::InstallDrivers);
                         }
                         if ui.button("Refresh Devices").clicked() {
                             actions.push(SettingsAction::RefreshDevices);
@@ -442,92 +461,59 @@ pub fn render_settings_modal(
                         });
                     });
                     ui.add_space(6.0);
+                    let mut enter_apply = false;
                     egui::Grid::new("hotkeys_grid")
                         .num_columns(2)
                         .spacing([14.0, 6.0])
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("ChatMix -> Game")
-                                    .size(11.5)
-                                    .color(TEXT_SECONDARY),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut config.hotkeys.chatmix_game)
-                                    .desired_width(170.0),
-                            );
-                            ui.end_row();
-
-                            ui.label(
-                                RichText::new("ChatMix -> Chat")
-                                    .size(11.5)
-                                    .color(TEXT_SECONDARY),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut config.hotkeys.chatmix_chat)
-                                    .desired_width(170.0),
-                            );
-                            ui.end_row();
-
-                            ui.label(
-                                RichText::new("Toggle Mic Mute")
-                                    .size(11.5)
-                                    .color(TEXT_SECONDARY),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut config.hotkeys.mic_mute)
-                                    .desired_width(170.0),
-                            );
-                            ui.end_row();
-
-                            ui.label(
-                                RichText::new("Toggle Master Mute")
-                                    .size(11.5)
-                                    .color(TEXT_SECONDARY),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut config.hotkeys.master_mute)
-                                    .desired_width(170.0),
-                            );
-                            ui.end_row();
-
-                            ui.label(
-                                RichText::new("Toggle Streamer Mode")
-                                    .size(11.5)
-                                    .color(TEXT_SECONDARY),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut config.hotkeys.streamer_mode)
-                                    .desired_width(170.0),
-                            );
-                            ui.end_row();
-
-                            ui.label(
-                                RichText::new("Stop Soundboard")
-                                    .size(11.5)
-                                    .color(TEXT_SECONDARY),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut config.soundboard.stop_hotkey)
-                                    .desired_width(170.0),
-                            );
-                            ui.end_row();
-
-                            ui.label(
-                                RichText::new("Save Instant Replay Clip")
-                                    .size(11.5)
-                                    .color(TEXT_SECONDARY),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut config.clips.save_hotkey)
-                                    .desired_width(170.0),
-                            );
-                            ui.end_row();
+                            let rows: [(&str, &mut String); 7] = [
+                                ("ChatMix -> Game", &mut config.hotkeys.chatmix_game),
+                                ("ChatMix -> Chat", &mut config.hotkeys.chatmix_chat),
+                                ("Toggle Mic Mute", &mut config.hotkeys.mic_mute),
+                                ("Toggle Master Mute", &mut config.hotkeys.master_mute),
+                                ("Toggle Streamer Mode", &mut config.hotkeys.streamer_mode),
+                                ("Stop Soundboard", &mut config.soundboard.stop_hotkey),
+                                ("Save Instant Replay Clip", &mut config.clips.save_hotkey),
+                            ];
+                            for (label, field) in rows {
+                                ui.label(RichText::new(label).size(11.5).color(TEXT_SECONDARY));
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(field).desired_width(170.0),
+                                );
+                                if resp.changed() {
+                                    updater.hotkeys_dirty = true;
+                                }
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    enter_apply = true;
+                                }
+                                ui.end_row();
+                            }
                         });
 
                     ui.add_space(6.0);
-                    if ui.button("Apply Shortcuts").clicked() {
-                        actions.push(SettingsAction::HotkeysChanged);
-                    }
+                    ui.horizontal(|ui| {
+                        let apply_btn = if updater.hotkeys_dirty {
+                            egui::Button::new(
+                                RichText::new("Apply Shortcuts").color(Color32::WHITE),
+                            )
+                            .fill(ACCENT_BLUE)
+                        } else {
+                            egui::Button::new("Apply Shortcuts")
+                        };
+                        if ui.add(apply_btn).clicked() || enter_apply {
+                            updater.hotkeys_dirty = false;
+                            actions.push(SettingsAction::HotkeysChanged);
+                        }
+                        if updater.hotkeys_dirty {
+                            ui.label(
+                                RichText::new("Unsaved shortcut changes")
+                                    .size(10.8)
+                                    .color(ACCENT_AMBER),
+                            );
+                        }
+                    });
                 });
 
                 ui.add_space(10.0);
@@ -588,6 +574,13 @@ pub fn render_settings_modal(
                 });
             });
         });
+
+    if let Some(ir) = win_resp {
+        ctx.move_to_top(ir.response.layer_id);
+    }
+    if backdrop_clicked && !ctx.memory(|m| m.any_popup_open()) {
+        *open = false;
+    }
 
     actions
 }

@@ -6,7 +6,8 @@ use audio_dsp::ChannelDspConfig;
 use egui::{pos2, vec2, Align, Color32, CornerRadius, Layout, Pos2, RichText, Sense, Stroke, Ui};
 
 pub enum ChannelViewEvent {
-    Changed,
+    DspChanged,
+    EqChanged,
     ApplyPreset(String),
     SavePreset(String),
 }
@@ -48,7 +49,7 @@ pub fn render_channel_dsp_view(
                         &cat,
                     ) {
                         event = Some(match eq_ev {
-                            EqEvent::Changed => ChannelViewEvent::Changed,
+                            EqEvent::Changed => ChannelViewEvent::EqChanged,
                             EqEvent::ApplyPreset(id) => ChannelViewEvent::ApplyPreset(id),
                             EqEvent::SavePreset(name) => ChannelViewEvent::SavePreset(name),
                         });
@@ -124,7 +125,7 @@ pub fn render_channel_dsp_view(
                                     if apple_toggle(ui, &mut dsp.ai_noise_cancel.enabled, true)
                                         .changed()
                                     {
-                                        event = Some(ChannelViewEvent::Changed);
+                                        event = Some(ChannelViewEvent::DspChanged);
                                     }
                                 });
                             });
@@ -148,7 +149,6 @@ pub fn render_channel_dsp_view(
                                             let samples = &meters.chat_waveform;
                                             let n = samples.len().max(2);
                                             let mid_y = wave_rect.center().y;
-                                            let time = ui.input(|i| i.time) as f32;
                                             let enabled = dsp.ai_noise_cancel.enabled;
                                             let strength = dsp.ai_noise_cancel.strength;
 
@@ -161,15 +161,16 @@ pub fn render_channel_dsp_view(
                                                         .powf(1.5);
                                                     let raw =
                                                         samples.get(i).copied().unwrap_or(0.0);
-                                                    let live = if raw.abs() > 0.012 {
+                                                    let live = if raw.is_finite() && raw.abs() > 0.012
+                                                    {
                                                         raw
                                                     } else {
-                                                        (t * 24.0 + time * 2.8).sin() * 0.2
+                                                        0.0
                                                     };
                                                     let amp = if enabled {
                                                         live * env * (0.45 + strength * 0.95)
                                                     } else {
-                                                        live * env * 0.10
+                                                        live * env * 0.25
                                                     };
                                                     let y = mid_y
                                                         - amp.clamp(-1.0, 1.0)
@@ -204,7 +205,7 @@ pub fn render_channel_dsp_view(
                                         )
                                         .changed()
                                         {
-                                            event = Some(ChannelViewEvent::Changed);
+                                            event = Some(ChannelViewEvent::DspChanged);
                                         }
                                         ui.label(RichText::new("Max").size(11.0).color(TEXT_MUTED));
                                     });
@@ -387,7 +388,7 @@ pub fn render_channel_dsp_view(
                         r1 |= draw_bass(ui);
                     }
                     if r1 {
-                        event = Some(ChannelViewEvent::Changed);
+                        event = Some(ChannelViewEvent::DspChanged);
                     }
 
                     ui.add_space(12.0);
@@ -571,7 +572,7 @@ pub fn render_channel_dsp_view(
                         r2 |= draw_spatial(ui);
                     }
                     if r2 {
-                        event = Some(ChannelViewEvent::Changed);
+                        event = Some(ChannelViewEvent::DspChanged);
                     }
                 });
             });

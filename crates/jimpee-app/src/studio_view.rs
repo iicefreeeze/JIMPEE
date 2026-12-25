@@ -22,8 +22,12 @@ pub enum StudioEvent {
     OpenLocalFile,
     PlayPreview,
     StopPreview,
-    AddToSoundboard { clip_name: String },
-    ExportMp3 { clip_name: String },
+    AddToSoundboard {
+        clip_name: String,
+    },
+    ExportMp3 {
+        clip_name: String,
+    },
     GoToSoundboard,
 }
 
@@ -328,8 +332,8 @@ pub fn render_studio_view(
                         events.push(StudioEvent::PickCookiesFile);
                     }
 
-                    if !st.cookies_file_loaded {
-                        if ui
+                    if !st.cookies_file_loaded
+                        && ui
                             .add(
                                 egui::Button::new(
                                     RichText::new("Chrome Export Extension")
@@ -342,9 +346,8 @@ pub fn render_studio_view(
                                 "Opens 'Get cookies.txt LOCALLY' in Chrome Web Store so you can export your YouTube cookies.txt in 2 clicks.",
                             )
                             .clicked()
-                        {
-                            events.push(StudioEvent::OpenChromeExtension);
-                        }
+                    {
+                        events.push(StudioEvent::OpenChromeExtension);
                     }
 
                     help_tip(
@@ -405,11 +408,15 @@ pub fn render_studio_view(
             ui.add_space(12.0);
 
             // 2. Interactive Waveform Trim Editor (or Clean Empty State)
-            if let Some(media) = st.loaded.clone() {
+            let st_busy = st.busy;
+            if let Some(media) = st.loaded.as_ref() {
+                let params = &mut st.params;
+                let drag_target = &mut st.drag_target;
+                let clip_name = &mut st.clip_name;
                 let dur = media.duration_sec.max(0.1);
-                st.params.start_sec = st.params.start_sec.clamp(0.0, (dur - 0.05).max(0.0));
-                st.params.end_sec = st.params.end_sec.clamp(st.params.start_sec + 0.05, dur);
-                let sel_dur = (st.params.end_sec - st.params.start_sec) / st.params.speed.clamp(0.5, 2.0);
+                params.start_sec = params.start_sec.clamp(0.0, (dur - 0.05).max(0.0));
+                params.end_sec = params.end_sec.clamp(params.start_sec + 0.05, dur);
+                let sel_dur = (params.end_sec - params.start_sec) / params.speed.clamp(0.5, 2.0);
 
                 apple_card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -445,8 +452,8 @@ pub fn render_studio_view(
                     let (rect, resp) =
                         ui.allocate_exact_size(vec2(wave_w, wave_h), Sense::click_and_drag());
 
-                    let start_x = rect.min.x + (st.params.start_sec / dur) * rect.width();
-                    let end_x = rect.min.x + (st.params.end_sec / dur) * rect.width();
+                    let start_x = rect.min.x + (params.start_sec / dur) * rect.width();
+                    let end_x = rect.min.x + (params.end_sec / dur) * rect.width();
 
                     // Handle dragging start/end trim brackets or clicking to adjust nearest edge
                     if resp.drag_started() {
@@ -454,47 +461,49 @@ pub fn render_studio_view(
                             let d_start = (pos.x - start_x).abs();
                             let d_end = (pos.x - end_x).abs();
                             if d_start <= 18.0 && d_start <= d_end {
-                                st.drag_target = DragTarget::StartHandle;
+                                *drag_target = DragTarget::StartHandle;
                             } else if d_end <= 18.0 {
-                                st.drag_target = DragTarget::EndHandle;
+                                *drag_target = DragTarget::EndHandle;
                             } else if d_start < d_end {
-                                st.drag_target = DragTarget::StartHandle;
+                                *drag_target = DragTarget::StartHandle;
                             } else {
-                                st.drag_target = DragTarget::EndHandle;
+                                *drag_target = DragTarget::EndHandle;
                             }
                         }
                     }
                     if resp.dragged() {
                         if let Some(pos) = resp.interact_pointer_pos() {
-                            let t = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0) * dur;
-                            match st.drag_target {
+                            let t = ((pos.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0)
+                                * dur;
+                            match *drag_target {
                                 DragTarget::StartHandle => {
-                                    st.params.start_sec = t.min(st.params.end_sec - 0.05).max(0.0);
+                                    params.start_sec = t.min(params.end_sec - 0.05).max(0.0);
                                 }
                                 DragTarget::EndHandle => {
-                                    st.params.end_sec = t.max(st.params.start_sec + 0.05).min(dur);
+                                    params.end_sec = t.max(params.start_sec + 0.05).min(dur);
                                 }
                                 _ => {}
                             }
                         }
                     }
                     if resp.drag_stopped() {
-                        st.drag_target = DragTarget::None;
+                        *drag_target = DragTarget::None;
                     }
                     if resp.clicked() {
                         if let Some(pos) = resp.interact_pointer_pos() {
-                            let t = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0) * dur;
-                            if (t - st.params.start_sec).abs() < (t - st.params.end_sec).abs() {
-                                st.params.start_sec = t.min(st.params.end_sec - 0.05).max(0.0);
+                            let t = ((pos.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0)
+                                * dur;
+                            if (t - params.start_sec).abs() < (t - params.end_sec).abs() {
+                                params.start_sec = t.min(params.end_sec - 0.05).max(0.0);
                             } else {
-                                st.params.end_sec = t.max(st.params.start_sec + 0.05).min(dur);
+                                params.end_sec = t.max(params.start_sec + 0.05).min(dur);
                             }
                         }
                     }
 
                     // Recompute handle coordinates after drag update
-                    let start_x = rect.min.x + (st.params.start_sec / dur) * rect.width();
-                    let end_x = rect.min.x + (st.params.end_sec / dur) * rect.width();
+                    let start_x = rect.min.x + (params.start_sec / dur) * rect.width();
+                    let end_x = rect.min.x + (params.end_sec / dur) * rect.width();
 
                     let p = ui.painter();
                     // Recessed dark waveform well
@@ -578,7 +587,8 @@ pub fn render_studio_view(
                             [pos2(hx, rect.min.y), pos2(hx, rect.max.y)],
                             Stroke::new(2.5_f32, col),
                         );
-                        let pill = Rect::from_center_size(pos2(hx, rect.min.y + 13.0), vec2(28.0, 16.0));
+                        let pill =
+                            Rect::from_center_size(pos2(hx, rect.min.y + 13.0), vec2(28.0, 16.0));
                         p.rect_filled(pill, CornerRadius::same(4), col);
                         p.text(
                             pill.center(),
@@ -628,7 +638,7 @@ pub fn render_studio_view(
                         }
 
                         ui.add_space(8.0);
-                        apple_toggle(ui, &mut st.params.loop_preview, true);
+                        apple_toggle(ui, &mut params.loop_preview, true);
                         ui.label(RichText::new("Loop").size(11.8).color(TEXT_SECONDARY));
 
                         ui.add_space(14.0);
@@ -636,19 +646,17 @@ pub fn render_studio_view(
                         // Fine-tune Start (IN)
                         ui.label(RichText::new("In").size(11.5).strong().color(ACCENT_AMBER));
                         if ui.small_button("-0.5s").clicked() {
-                            st.params.start_sec = (st.params.start_sec - 0.5).max(0.0);
+                            params.start_sec = (params.start_sec - 0.5).max(0.0);
                         }
                         if ui.small_button("-0.1s").clicked() {
-                            st.params.start_sec = (st.params.start_sec - 0.1).max(0.0);
+                            params.start_sec = (params.start_sec - 0.1).max(0.0);
                         }
-                        value_pill(ui, &format_time(st.params.start_sec), 62.0);
+                        value_pill(ui, &format_time(params.start_sec), 62.0);
                         if ui.small_button("+0.1s").clicked() {
-                            st.params.start_sec =
-                                (st.params.start_sec + 0.1).min(st.params.end_sec - 0.05);
+                            params.start_sec = (params.start_sec + 0.1).min(params.end_sec - 0.05);
                         }
                         if ui.small_button("+0.5s").clicked() {
-                            st.params.start_sec =
-                                (st.params.start_sec + 0.5).min(st.params.end_sec - 0.05);
+                            params.start_sec = (params.start_sec + 0.5).min(params.end_sec - 0.05);
                         }
 
                         ui.add_space(12.0);
@@ -656,25 +664,23 @@ pub fn render_studio_view(
                         // Fine-tune End (OUT)
                         ui.label(RichText::new("Out").size(11.5).strong().color(ACCENT_BLUE));
                         if ui.small_button("-0.5s").clicked() {
-                            st.params.end_sec =
-                                (st.params.end_sec - 0.5).max(st.params.start_sec + 0.05);
+                            params.end_sec = (params.end_sec - 0.5).max(params.start_sec + 0.05);
                         }
                         if ui.small_button("-0.1s").clicked() {
-                            st.params.end_sec =
-                                (st.params.end_sec - 0.1).max(st.params.start_sec + 0.05);
+                            params.end_sec = (params.end_sec - 0.1).max(params.start_sec + 0.05);
                         }
-                        value_pill(ui, &format_time(st.params.end_sec), 62.0);
+                        value_pill(ui, &format_time(params.end_sec), 62.0);
                         if ui.small_button("+0.1s").clicked() {
-                            st.params.end_sec = (st.params.end_sec + 0.1).min(dur);
+                            params.end_sec = (params.end_sec + 0.1).min(dur);
                         }
                         if ui.small_button("+0.5s").clicked() {
-                            st.params.end_sec = (st.params.end_sec + 0.5).min(dur);
+                            params.end_sec = (params.end_sec + 0.5).min(dur);
                         }
 
                         ui.add_space(8.0);
                         if ui.button("Full Track").clicked() {
-                            st.params.start_sec = 0.0;
-                            st.params.end_sec = dur;
+                            params.start_sec = 0.0;
+                            params.end_sec = dur;
                         }
                     });
                 });
@@ -704,44 +710,104 @@ pub fn render_studio_view(
                             let sw = (ui.available_width() - 165.0).clamp(80.0, 260.0);
 
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Auto-Normalize (-1 dB)").size(11.8).color(TEXT_SECONDARY));
+                                ui.label(
+                                    RichText::new("Auto-Normalize (-1 dB)")
+                                        .size(11.8)
+                                        .color(TEXT_SECONDARY),
+                                );
                                 help_tip(
                                     ui,
                                     "Automatically boosts quiet clips to consistent studio loudness (-1 dBFS peak) without clipping.",
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    apple_toggle(ui, &mut st.params.normalize, true);
+                                    apple_toggle(ui, &mut params.normalize, true);
                                 });
                             });
                             ui.add_space(6.0);
 
                             ui.horizontal(|ui| {
-                                ui.add_sized([72.0, 18.0], egui::Label::new(RichText::new("Gain").size(11.5).color(TEXT_SECONDARY)));
-                                apple_slider(ui, &mut st.params.gain_db, -12.0..=12.0, ACCENT_BLUE, true, sw);
-                                value_pill(ui, &format!("{:+.1} dB", st.params.gain_db), 58.0);
+                                ui.add_sized(
+                                    [72.0, 18.0],
+                                    egui::Label::new(
+                                        RichText::new("Gain").size(11.5).color(TEXT_SECONDARY),
+                                    ),
+                                );
+                                apple_slider(
+                                    ui,
+                                    &mut params.gain_db,
+                                    -12.0..=12.0,
+                                    ACCENT_BLUE,
+                                    true,
+                                    sw,
+                                );
+                                value_pill(ui, &format!("{:+.1} dB", params.gain_db), 58.0);
                             });
                             ui.add_space(4.0);
 
                             ui.horizontal(|ui| {
-                                ui.add_sized([72.0, 18.0], egui::Label::new(RichText::new("Fade In").size(11.5).color(TEXT_SECONDARY)));
-                                apple_slider(ui, &mut st.params.fade_in_ms, 0.0..=1000.0, ACCENT_CYAN, true, sw);
-                                value_pill(ui, &format!("{} ms", st.params.fade_in_ms.round() as i32), 58.0);
+                                ui.add_sized(
+                                    [72.0, 18.0],
+                                    egui::Label::new(
+                                        RichText::new("Fade In").size(11.5).color(TEXT_SECONDARY),
+                                    ),
+                                );
+                                apple_slider(
+                                    ui,
+                                    &mut params.fade_in_ms,
+                                    0.0..=1000.0,
+                                    ACCENT_CYAN,
+                                    true,
+                                    sw,
+                                );
+                                value_pill(
+                                    ui,
+                                    &format!("{} ms", params.fade_in_ms.round() as i32),
+                                    58.0,
+                                );
                             });
                             ui.add_space(4.0);
 
                             ui.horizontal(|ui| {
-                                ui.add_sized([72.0, 18.0], egui::Label::new(RichText::new("Fade Out").size(11.5).color(TEXT_SECONDARY)));
-                                apple_slider(ui, &mut st.params.fade_out_ms, 0.0..=1000.0, ACCENT_CYAN, true, sw);
-                                value_pill(ui, &format!("{} ms", st.params.fade_out_ms.round() as i32), 58.0);
+                                ui.add_sized(
+                                    [72.0, 18.0],
+                                    egui::Label::new(
+                                        RichText::new("Fade Out").size(11.5).color(TEXT_SECONDARY),
+                                    ),
+                                );
+                                apple_slider(
+                                    ui,
+                                    &mut params.fade_out_ms,
+                                    0.0..=1000.0,
+                                    ACCENT_CYAN,
+                                    true,
+                                    sw,
+                                );
+                                value_pill(
+                                    ui,
+                                    &format!("{} ms", params.fade_out_ms.round() as i32),
+                                    58.0,
+                                );
                             });
                             ui.add_space(4.0);
 
                             ui.horizontal(|ui| {
-                                ui.add_sized([72.0, 18.0], egui::Label::new(RichText::new("Speed").size(11.5).color(TEXT_SECONDARY)));
-                                apple_slider(ui, &mut st.params.speed, 0.5..=2.0, ACCENT_PURPLE, true, (sw - 38.0).max(60.0));
-                                value_pill(ui, &format!("{:.2}x", st.params.speed), 48.0);
+                                ui.add_sized(
+                                    [72.0, 18.0],
+                                    egui::Label::new(
+                                        RichText::new("Speed").size(11.5).color(TEXT_SECONDARY),
+                                    ),
+                                );
+                                apple_slider(
+                                    ui,
+                                    &mut params.speed,
+                                    0.5..=2.0,
+                                    ACCENT_PURPLE,
+                                    true,
+                                    (sw - 38.0).max(60.0),
+                                );
+                                value_pill(ui, &format!("{:.2}x", params.speed), 48.0);
                                 if ui.small_button("1x").clicked() {
-                                    st.params.speed = 1.0;
+                                    params.speed = 1.0;
                                 }
                             });
                         });
@@ -760,9 +826,11 @@ pub fn render_studio_view(
                             ui.add_space(8.0);
 
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Clip Name").size(11.5).color(TEXT_SECONDARY));
+                                ui.label(
+                                    RichText::new("Clip Name").size(11.5).color(TEXT_SECONDARY),
+                                );
                                 ui.add(
-                                    egui::TextEdit::singleline(&mut st.clip_name)
+                                    egui::TextEdit::singleline(clip_name)
                                         .desired_width((ui.available_width() - 8.0).max(140.0)),
                                 );
                             });
@@ -778,9 +846,9 @@ pub fn render_studio_view(
                             .fill(ACCENT_GREEN)
                             .corner_radius(CornerRadius::same(9))
                             .min_size(vec2(ui.available_width(), 36.0));
-                            if ui.add_enabled(!st.busy, sb_btn).clicked() {
+                            if ui.add_enabled(!st_busy, sb_btn).clicked() {
                                 events.push(StudioEvent::AddToSoundboard {
-                                    clip_name: st.clip_name.clone(),
+                                    clip_name: clip_name.clone(),
                                 });
                             }
 
@@ -788,16 +856,18 @@ pub fn render_studio_view(
 
                             if ui
                                 .add_enabled(
-                                    !st.busy,
+                                    !st_busy,
                                     egui::Button::new("Export Audio (.mp3)")
                                         .corner_radius(CornerRadius::same(8))
                                         .min_size(vec2(ui.available_width(), 30.0)),
                                 )
-                                .on_hover_text("Saves polished 192 kbps MP3 into Music\\JIMPEE Clips\\")
+                                .on_hover_text(
+                                    "Saves polished 192 kbps MP3 into Music\\JIMPEE Clips\\",
+                                )
                                 .clicked()
                             {
                                 events.push(StudioEvent::ExportMp3 {
-                                    clip_name: st.clip_name.clone(),
+                                    clip_name: clip_name.clone(),
                                 });
                             }
 

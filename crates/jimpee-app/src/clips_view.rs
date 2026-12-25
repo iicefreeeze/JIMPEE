@@ -8,13 +8,18 @@ use egui::{
     pos2, vec2, Align, Align2, Color32, ColorImage, CornerRadius, FontId, Layout, Rect, RichText,
     Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
 };
-use std::collections::HashMap;
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
+use std::sync::mpsc;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub enum ClipsEvent {
     ToggleReplay,
-    ConfigChanged { restart_recorder: bool },
+    ConfigChanged {
+        restart_recorder: bool,
+    },
     HotkeyChanged,
     SaveReplayNow,
     RefreshGallery,
@@ -104,11 +109,8 @@ impl ClipEditorState {
         if let Some(tex) = &mut self.preview_tex {
             tex.set(img, TextureOptions::LINEAR);
         } else {
-            self.preview_tex = Some(ctx.load_texture(
-                "clip_editor_preview",
-                img,
-                TextureOptions::LINEAR,
-            ));
+            self.preview_tex =
+                Some(ctx.load_texture("clip_editor_preview", img, TextureOptions::LINEAR));
         }
     }
 }
@@ -120,6 +122,78 @@ pub struct DiscordDropPopupState {
     pub feedback: String,
 }
 
+type ThumbResult = (String, Result<ColorImage, String>);
+
+#[derive(Default)]
+pub struct ThumbCache {
+    thumbs: HashMap<String, TextureHandle>,
+    pending: HashSet<String>,
+    failed: HashSet<String>,
+    tx: Option<mpsc::Sender<(String, egui::Context)>>,
+    rx_queue: Arc<Mutex<Vec<ThumbResult>>>,
+}
+
+impl ThumbCache {
+    pub fn poll_loaded(&mut self, ctx: &egui::Context) {
+        let ready: Vec<ThumbResult> = {
+            let mut q = self.rx_queue.lock();
+            if q.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *q)
+        };
+        for (path, res) in ready {
+            self.pending.remove(&path);
+            match res {
+                Ok(img) => {
+                    let tex =
+                        ctx.load_texture(format!("clip_thumb_{path}"), img, TextureOptions::LINEAR);
+                    self.thumbs.insert(path, tex);
+                }
+                Err(_) => {
+                    self.failed.insert(path);
+                }
+            }
+        }
+    }
+
+    pub fn ensure_thumb(&mut self, ctx: &egui::Context, path: &str) -> Option<egui::TextureId> {
+        if let Some(tex) = self.thumbs.get(path) {
+            return Some(tex.id());
+        }
+        if self.failed.contains(path) || self.pending.contains(path) {
+            return None;
+        }
+        if self.tx.is_none() {
+            let (tx, rx) = mpsc::channel::<(String, egui::Context)>();
+            let out_q = self.rx_queue.clone();
+            let _ = std::thread::Builder::new()
+                .name("jimpee-thumb-decoder".into())
+                .spawn(move || {
+                    while let Ok((p, c)) = rx.recv() {
+                        let decoded = load_png_color_image(&p);
+                        out_q.lock().push((p, decoded));
+                        c.request_repaint();
+                    }
+                });
+            self.tx = Some(tx);
+        }
+        if let Some(tx) = &self.tx {
+            self.pending.insert(path.to_string());
+            let _ = tx.send((path.to_string(), ctx.clone()));
+        }
+        None
+    }
+
+    pub fn prune(&mut self, keep_paths: &HashSet<&str>) {
+        self.thumbs.retain(|k, _| keep_paths.contains(k.as_str()));
+    }
+
+    pub fn clear_failed(&mut self) {
+        self.failed.clear();
+    }
+}
+
 #[derive(Default)]
 pub struct ClipsUiState {
     pub clips: Vec<SavedClipInfo>,
@@ -128,34 +202,33 @@ pub struct ClipsUiState {
     pub busy: bool,
     pub status_msg: String,
     pub error_msg: String,
-    pub thumbs: HashMap<String, TextureHandle>,
-    pub failed_thumbs: HashMap<String, bool>,
+    pub confirm_delete_path: Option<String>,
+    pub thumb_cache: ThumbCache,
 }
 
 impl ClipsUiState {
-    pub fn ensure_thumb(&mut self, ctx: &egui::Context, path: &str) -> Option<egui::TextureId> {
-        if let Some(tex) = self.thumbs.get(path) {
-            return Some(tex.id());
+    pub fn poll_loaded_thumbs(&mut self, ctx: &egui::Context) {
+        self.thumb_cache.poll_loaded(ctx);
+    }
+
+    pub fn prune_thumbs(&mut self) {
+        let mut keep: HashSet<&str> = self
+            .clips
+            .iter()
+            .filter_map(|c| c.thumb_path.as_deref())
+            .collect();
+        if let Some(tp) = self
+            .drop_popup
+            .as_ref()
+            .and_then(|p| p.clip.thumb_path.as_deref())
+        {
+            keep.insert(tp);
         }
-        if self.failed_thumbs.contains_key(path) {
-            return None;
-        }
-        match load_png_color_image(path) {
-            Ok(img) => {
-                let tex = ctx.load_texture(
-                    format!("clip_thumb_{path}"),
-                    img,
-                    TextureOptions::LINEAR,
-                );
-                let id = tex.id();
-                self.thumbs.insert(path.to_string(), tex);
-                Some(id)
-            }
-            Err(_) => {
-                self.failed_thumbs.insert(path.to_string(), true);
-                None
-            }
-        }
+        self.thumb_cache.prune(&keep);
+    }
+
+    pub fn clear_failed_thumbs(&mut self) {
+        self.thumb_cache.clear_failed();
     }
 }
 
@@ -206,9 +279,11 @@ pub fn render_clips_view(
     cfg: &mut ClipsConfig,
     rt: &ClipsRuntimeState,
     tools: &StudioToolsStatus,
+    modals_open: bool,
 ) -> Vec<ClipsEvent> {
+    st.poll_loaded_thumbs(ui.ctx());
     if st.editor.is_some() {
-        return render_clip_editor_view(ui, st);
+        return render_clip_editor_view(ui, st, modals_open);
     }
     render_clips_gallery_view(ui, st, cfg, rt, tools)
 }
@@ -217,7 +292,11 @@ pub fn render_clips_view(
 // 1. Dedicated Clip Video Editor View (Video Stage + Filmstrip Trim Timeline + Share to Discord)
 // ============================================================================
 
-fn render_clip_editor_view(ui: &mut Ui, st: &mut ClipsUiState) -> Vec<ClipsEvent> {
+fn render_clip_editor_view(
+    ui: &mut Ui,
+    st: &mut ClipsUiState,
+    modals_open: bool,
+) -> Vec<ClipsEvent> {
     let mut events = Vec::new();
     let busy = st.busy;
     let status_msg = st.status_msg.clone();
@@ -227,8 +306,12 @@ fn render_clip_editor_view(ui: &mut Ui, st: &mut ClipsUiState) -> Vec<ClipsEvent
         return events;
     };
 
-    // Spacebar toggles playback cleanly when modal isn't open
-    if !ed.show_share_modal && ui.input(|i| i.key_pressed(egui::Key::Space)) {
+    // Spacebar toggles playback cleanly only when no modal or text input has keyboard focus
+    if !ed.show_share_modal
+        && !modals_open
+        && !ui.ctx().wants_keyboard_input()
+        && ui.input(|i| i.key_pressed(egui::Key::Space))
+    {
         events.push(ClipsEvent::EditorPlayToggle);
     }
 
@@ -295,11 +378,11 @@ fn render_clip_editor_view(ui: &mut Ui, st: &mut ClipsUiState) -> Vec<ClipsEvent
             if !error_msg.is_empty() {
                 ui.label(RichText::new(&error_msg).size(11.2).color(DANGER_RED));
             } else {
-                ui.label(
-                    RichText::new(&status_msg)
-                        .size(11.2)
-                        .color(if busy { ACCENT_CYAN } else { ACCENT_GREEN }),
-                );
+                ui.label(RichText::new(&status_msg).size(11.2).color(if busy {
+                    ACCENT_CYAN
+                } else {
+                    ACCENT_GREEN
+                }));
             }
         }
     });
@@ -319,14 +402,29 @@ fn render_clip_editor_view(ui: &mut Ui, st: &mut ClipsUiState) -> Vec<ClipsEvent
     }
 
     ui.vertical_centered(|ui| {
-        let (stage_r, stage_resp) =
-            ui.allocate_exact_size(vec2(stage_w, stage_h), Sense::click());
+        let (stage_r, stage_resp) = ui.allocate_exact_size(vec2(stage_w, stage_h), Sense::click());
         let p = ui.painter();
-        p.rect_filled(stage_r, CornerRadius::same(12), Color32::from_rgb(10, 12, 16));
+        p.rect_filled(
+            stage_r,
+            CornerRadius::same(12),
+            Color32::from_rgb(10, 12, 16),
+        );
 
-        // While dragging timeline smoothly, show instant nearest filmstrip frame if seek hasn't returned yet
+        // While actively scrubbing the timeline, show the instant nearest filmstrip frame for crisp feedback
         let mut drew_tex = false;
-        if let Some(tex) = &ed.preview_tex {
+        let scrubbing = ed.drag != TimelineDrag::None;
+        if scrubbing && !ed.filmstrip_tex.is_empty() {
+            let frac = (ed.playhead_sec / ed.media.duration_sec.max(0.1)).clamp(0.0, 1.0);
+            let idx = ((frac * (ed.filmstrip_tex.len() - 1) as f32).round() as usize)
+                .min(ed.filmstrip_tex.len() - 1);
+            p.image(
+                ed.filmstrip_tex[idx].id(),
+                stage_r,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            drew_tex = true;
+        } else if let Some(tex) = &ed.preview_tex {
             p.image(
                 tex.id(),
                 stage_r,
@@ -495,7 +593,8 @@ fn render_clip_editor_view(ui: &mut Ui, st: &mut ClipsUiState) -> Vec<ClipsEvent
             let tile_w = tl_r.width() / n as f32;
             for (i, tex) in ed.filmstrip_tex.iter().enumerate() {
                 let x0 = tl_r.min.x + i as f32 * tile_w;
-                let tile_r = Rect::from_min_max(pos2(x0, tl_r.min.y), pos2(x0 + tile_w, tl_r.max.y));
+                let tile_r =
+                    Rect::from_min_max(pos2(x0, tl_r.min.y), pos2(x0 + tile_w, tl_r.max.y));
                 p.image(
                     tex.id(),
                     tile_r,
@@ -538,20 +637,25 @@ fn render_clip_editor_view(ui: &mut Ui, st: &mut ClipsUiState) -> Vec<ClipsEvent
         // Tall draggable IN and OUT trim handles
         let handle_w = 10.0;
         let in_handle = Rect::from_center_size(pos2(in_x, tl_r.center().y), vec2(handle_w, tl_h));
-        let out_handle =
-            Rect::from_center_size(pos2(out_x, tl_r.center().y), vec2(handle_w, tl_h));
+        let out_handle = Rect::from_center_size(pos2(out_x, tl_r.center().y), vec2(handle_w, tl_h));
         p.rect_filled(in_handle, CornerRadius::same(4), ACCENT_BLUE);
         p.rect_filled(out_handle, CornerRadius::same(4), ACCENT_BLUE);
         for hx in [in_x, out_x] {
             p.line_segment(
-                [pos2(hx, tl_r.center().y - 11.0), pos2(hx, tl_r.center().y + 11.0)],
+                [
+                    pos2(hx, tl_r.center().y - 11.0),
+                    pos2(hx, tl_r.center().y + 11.0),
+                ],
                 Stroke::new(2.0_f32, Color32::WHITE),
             );
         }
 
         // Crisp white Playhead cursor line
         p.line_segment(
-            [pos2(play_x, tl_r.min.y - 2.0), pos2(play_x, tl_r.max.y + 2.0)],
+            [
+                pos2(play_x, tl_r.min.y - 2.0),
+                pos2(play_x, tl_r.max.y + 2.0),
+            ],
             Stroke::new(2.2_f32, Color32::WHITE),
         );
         p.circle_filled(pos2(play_x, tl_r.min.y + 4.0), 4.5, Color32::WHITE);
@@ -600,22 +704,33 @@ fn render_clip_editor_view(ui: &mut Ui, st: &mut ClipsUiState) -> Vec<ClipsEvent
 
     // Share / Export to Discord Compression Tier Modal
     if ed.show_share_modal {
+        let ctx = ui.ctx().clone();
+        if modal_escape_pressed(&ctx) {
+            ed.show_share_modal = false;
+        }
+    }
+    if ed.show_share_modal {
+        let ctx = ui.ctx().clone();
+        let backdrop_clicked = draw_modal_backdrop(&ctx, "clip_share_backdrop");
+        let screen = ctx.screen_rect();
+        let modal_w = (screen.width() - 48.0).clamp(340.0, 440.0);
+        let modal_h = (screen.height() - 64.0).clamp(320.0, 395.0);
         let mut open = true;
         let sel_dur = (ed.end_sec - ed.start_sec).max(0.2);
-        egui::Window::new("Share Clip to Discord")
+        let win_resp = egui::Window::new("Share Clip to Discord")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .fixed_size([440.0, 395.0])
+            .fixed_size([modal_w, modal_h])
             .frame(
-                egui::Frame::window(&ui.ctx().style())
+                egui::Frame::window(&ctx.style())
                     .fill(BG_PANEL)
                     .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(egui::Margin::same(18)),
             )
-            .show(ui.ctx(), |ui| {
+            .show(&ctx, |ui| {
                 ui.label(
                     RichText::new("Choose Discord Compression Level")
                         .strong()
@@ -646,7 +761,10 @@ fn render_clip_editor_view(ui: &mut Ui, st: &mut ClipsUiState) -> Vec<ClipsEvent
 
                     let resp = egui::Frame::new()
                         .fill(card_bg)
-                        .stroke(Stroke::new(if active { 1.5_f32 } else { 1.0_f32 }, stroke_col))
+                        .stroke(Stroke::new(
+                            if active { 1.5_f32 } else { 1.0_f32 },
+                            stroke_col,
+                        ))
                         .corner_radius(CornerRadius::same(9))
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
@@ -709,7 +827,10 @@ fn render_clip_editor_view(ui: &mut Ui, st: &mut ClipsUiState) -> Vec<ClipsEvent
                 }
             });
 
-        if !open {
+        if let Some(ir) = win_resp {
+            ctx.move_to_top(ir.response.layer_id);
+        }
+        if !open || (backdrop_clicked && !ctx.memory(|m| m.any_popup_open())) {
             ed.show_share_modal = false;
         }
     }
@@ -730,11 +851,12 @@ pub fn render_discord_drop_popup_viewport(
         return events;
     };
 
+    st.poll_loaded_thumbs(ctx);
     let thumb_id = popup
         .clip
         .thumb_path
         .as_deref()
-        .and_then(|tp| st.ensure_thumb(ctx, tp));
+        .and_then(|tp| st.thumb_cache.ensure_thumb(ctx, tp));
 
     let vp_id = egui::ViewportId::from_hash_of("jimpee_discord_drop_popup");
     let builder = egui::ViewportBuilder::default()
@@ -835,11 +957,7 @@ pub fn render_discord_drop_popup_viewport(
                     FontId::proportional(12.2),
                     Color32::WHITE,
                 );
-                let short_name: String = if popup.clip.name.len() > 36 {
-                    format!("{}...", &popup.clip.name[..34])
-                } else {
-                    popup.clip.name.clone()
-                };
+                let short_name = truncate_end(&popup.clip.name, 36);
                 p.text(
                     pos2(zone_r.center().x, zone_r.max.y - 13.0),
                     Align2::CENTER_CENTER,
@@ -865,9 +983,7 @@ pub fn render_discord_drop_popup_viewport(
                     .min_size(vec2(195.0, 28.0));
 
                     if ui.add(copy_btn).clicked() {
-                        events.push(ClipsEvent::CopyClipFileToClipboard(
-                            popup.clip.path.clone(),
-                        ));
+                        events.push(ClipsEvent::CopyClipFileToClipboard(popup.clip.path.clone()));
                     }
 
                     if ui
@@ -895,11 +1011,7 @@ pub fn render_discord_drop_popup_viewport(
 
                 if !popup.feedback.is_empty() {
                     ui.add_space(5.0);
-                    ui.label(
-                        RichText::new(&popup.feedback)
-                            .size(10.8)
-                            .color(ACCENT_CYAN),
-                    );
+                    ui.label(RichText::new(&popup.feedback).size(10.8).color(ACCENT_CYAN));
                 }
             });
     });
@@ -1249,9 +1361,15 @@ fn render_clips_gallery_view(
                 let gap = 12.0;
                 let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(240.0);
 
-                let clips_snapshot = st.clips.clone();
+                let busy = st.busy;
+                let ClipsUiState {
+                    clips,
+                    thumb_cache,
+                    confirm_delete_path,
+                    ..
+                } = st;
 
-                for row in clips_snapshot.chunks(cols) {
+                for row in clips.chunks(cols) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for clip in row {
@@ -1275,7 +1393,8 @@ fn render_clips_gallery_view(
                                         p.rect_filled(thumb_r, CornerRadius::same(8), BG_WELL);
 
                                         if let Some(tp) = &clip.thumb_path {
-                                            if let Some(tex_id) = st.ensure_thumb(&ctx, tp) {
+                                            if let Some(tex_id) = thumb_cache.ensure_thumb(&ctx, tp)
+                                            {
                                                 p.image(
                                                     tex_id,
                                                     thumb_r,
@@ -1356,11 +1475,7 @@ fn render_clips_gallery_view(
                                         }
 
                                         ui.add_space(7.0);
-                                        let title: String = if clip.name.len() > 32 {
-                                            format!("{}...", &clip.name[..30])
-                                        } else {
-                                            clip.name.clone()
-                                        };
+                                        let title = truncate_end(&clip.name, 32);
                                         ui.label(
                                             RichText::new(title)
                                                 .size(12.0)
@@ -1369,12 +1484,14 @@ fn render_clips_gallery_view(
                                         );
 
                                         ui.add_space(6.0);
+                                        let confirming_this = confirm_delete_path.as_deref()
+                                            == Some(clip.path.as_str());
                                         ui.horizontal_wrapped(|ui| {
                                             ui.spacing_mut().item_spacing.x = 5.0;
                                             ui.spacing_mut().item_spacing.y = 4.0;
                                             if ui
                                                 .add_enabled(
-                                                    !st.busy,
+                                                    !busy,
                                                     egui::Button::new(
                                                         RichText::new("Edit & Share")
                                                             .size(10.8)
@@ -1423,7 +1540,40 @@ fn render_clips_gallery_view(
                                                     clip.path.clone(),
                                                 ));
                                             }
-                                            if ui
+                                            if confirming_this {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("Delete?")
+                                                                .size(10.5)
+                                                                .strong()
+                                                                .color(Color32::WHITE),
+                                                        )
+                                                        .fill(DANGER_RED)
+                                                        .corner_radius(CornerRadius::same(6)),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Click again to permanently delete this MP4 file",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    *confirm_delete_path = None;
+                                                    events.push(ClipsEvent::DeleteClip(
+                                                        clip.path.clone(),
+                                                    ));
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("Cancel").size(10.5),
+                                                        )
+                                                        .corner_radius(CornerRadius::same(6)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    *confirm_delete_path = None;
+                                                }
+                                            } else if ui
                                                 .add(
                                                     egui::Button::new(
                                                         RichText::new("×")
@@ -1432,12 +1582,10 @@ fn render_clips_gallery_view(
                                                     )
                                                     .corner_radius(CornerRadius::same(6)),
                                                 )
-                                                .on_hover_text("Delete clip")
+                                                .on_hover_text("Delete clip (click again to confirm)")
                                                 .clicked()
                                             {
-                                                events.push(ClipsEvent::DeleteClip(
-                                                    clip.path.clone(),
-                                                ));
+                                                *confirm_delete_path = Some(clip.path.clone());
                                             }
                                         });
                                     });

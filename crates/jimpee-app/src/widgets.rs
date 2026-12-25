@@ -1,12 +1,18 @@
 use crate::theme::*;
 use audio_core::ChannelId;
-use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Painter, Rect, Response, Sense, Stroke, Ui};
+use egui::{
+    pos2, vec2, Align2, Color32, CornerRadius, FontId, Painter, Rect, Response, Sense, Stroke, Ui,
+};
 use std::ops::RangeInclusive;
 
 /// Smooth macOS-style pill toggle switch (Apple Green/Blue when ON, refined slate when OFF).
 pub fn apple_toggle(ui: &mut Ui, on: &mut bool, enabled: bool) -> Response {
     let desired = vec2(38.0, 22.0);
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
     let (rect, mut resp) = ui.allocate_exact_size(desired, sense);
 
     if enabled && resp.clicked() {
@@ -86,7 +92,7 @@ pub fn apple_slider(
         if let Some(pos) = resp.interact_pointer_pos() {
             let t = ((pos.x - left_x) / (right_x - left_x).max(1.0)).clamp(0.0, 1.0);
             let next = min + t * span;
-            if (*value - next).abs() > 1e-5 {
+            if !value.is_finite() || (*value - next).abs() > 1e-5 {
                 *value = next;
                 resp.mark_changed();
             }
@@ -95,7 +101,8 @@ pub fn apple_slider(
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let t = ((*value - min) / span).clamp(0.0, 1.0);
+        let safe_val = if value.is_finite() { *value } else { min };
+        let t = ((safe_val - min) / span).clamp(0.0, 1.0);
         let cy = rect.center().y;
         let track_h = 4.0;
 
@@ -103,15 +110,17 @@ pub fn apple_slider(
             pos2(rect.left() + 2.0, cy - track_h * 0.5),
             pos2(rect.right() - 2.0, cy + track_h * 0.5),
         );
-        p.rect_filled(track_rect, CornerRadius::same(2), Color32::from_rgb(44, 47, 56));
+        p.rect_filled(
+            track_rect,
+            CornerRadius::same(2),
+            Color32::from_rgb(44, 47, 56),
+        );
 
         let knob_x = egui::lerp(left_x..=right_x, t);
 
         if enabled {
-            let fill_rect = Rect::from_min_max(
-                track_rect.left_top(),
-                pos2(knob_x, track_rect.bottom()),
-            );
+            let fill_rect =
+                Rect::from_min_max(track_rect.left_top(), pos2(knob_x, track_rect.bottom()));
             p.rect_filled(fill_rect, CornerRadius::same(2), accent);
         }
 
@@ -170,7 +179,7 @@ pub fn apple_vertical_fader(
         if let Some(pos) = resp.interact_pointer_pos() {
             let t = (1.0 - (pos.y - top_y) / usable_h).clamp(0.0, 1.0);
             let snapped = (t * 100.0).round() / 100.0;
-            if (*value - snapped).abs() > 1e-4 {
+            if !value.is_finite() || (*value - snapped).abs() > 1e-4 {
                 *value = snapped;
                 resp.mark_changed();
             }
@@ -191,7 +200,11 @@ pub fn apple_vertical_fader(
             egui::StrokeKind::Inside,
         );
 
-        let val_t = value.clamp(0.0, 1.0);
+        let val_t = if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let thumb_y = egui::lerp(bot_y..=top_y, val_t);
 
         // Soft neutral/accent volume fill
@@ -207,8 +220,13 @@ pub fn apple_vertical_fader(
         );
 
         // Live peak meter smoothly glowing inside the track
-        if !muted && peak > 0.005 {
-            let pk_y = egui::lerp(bot_y..=top_y, peak.clamp(0.0, 1.0));
+        let safe_peak = if peak.is_finite() {
+            peak.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if !muted && safe_peak > 0.005 {
+            let pk_y = egui::lerp(bot_y..=top_y, safe_peak);
             p.rect_filled(
                 Rect::from_min_max(pos2(cx - 1.5, pk_y), pos2(cx + 1.5, bot_y)),
                 CornerRadius::same(2),
@@ -220,7 +238,11 @@ pub fn apple_vertical_fader(
         let knob_w = if width < 32.0 { 20.0 } else { 24.0 };
         let knob_h = 14.0;
         let shadow_rect = Rect::from_center_size(pos2(cx, thumb_y + 1.5), vec2(knob_w, knob_h));
-        p.rect_filled(shadow_rect, CornerRadius::same(7), Color32::from_black_alpha(110));
+        p.rect_filled(
+            shadow_rect,
+            CornerRadius::same(7),
+            Color32::from_black_alpha(110),
+        );
 
         let thumb_rect = Rect::from_center_size(pos2(cx, thumb_y), vec2(knob_w, knob_h));
         let thumb_bg = if muted {
@@ -278,7 +300,11 @@ pub fn value_pill(ui: &mut Ui, text: &str, min_width: f32) {
 
 /// Clean macOS-style Mute pill button.
 pub fn apple_mute_button(ui: &mut Ui, muted: bool, compact: bool) -> Response {
-    let size = if compact { vec2(28.0, 24.0) } else { vec2(38.0, 26.0) };
+    let size = if compact {
+        vec2(28.0, 24.0)
+    } else {
+        vec2(38.0, 26.0)
+    };
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
@@ -411,7 +437,11 @@ pub fn gear_circle_button(ui: &mut Ui, tooltip: &str) -> Response {
         let c = rect.center();
         p.circle_filled(c, 12.0, bg);
         p.circle_stroke(c, 12.0, Stroke::new(1.0_f32, BORDER_HAIRLINE));
-        let fg = if resp.hovered() { Color32::WHITE } else { TEXT_SECONDARY };
+        let fg = if resp.hovered() {
+            Color32::WHITE
+        } else {
+            TEXT_SECONDARY
+        };
         p.circle_stroke(c, 3.0, Stroke::new(1.4_f32, fg));
         for i in 0..6 {
             let a = (i as f32) * std::f32::consts::PI / 3.0;
@@ -471,7 +501,11 @@ pub fn chevron_circle_button(ui: &mut Ui, tooltip: &str) -> Response {
         let c = rect.center();
         p.circle_filled(c, 11.0, bg);
         p.circle_stroke(c, 11.0, Stroke::new(1.0_f32, BORDER_HAIRLINE));
-        let fg = if resp.hovered() { Color32::WHITE } else { TEXT_SECONDARY };
+        let fg = if resp.hovered() {
+            Color32::WHITE
+        } else {
+            TEXT_SECONDARY
+        };
         let s = Stroke::new(1.6_f32, fg);
         p.line_segment([pos2(c.x - 1.8, c.y - 3.6), pos2(c.x + 2.2, c.y)], s);
         p.line_segment([pos2(c.x + 2.2, c.y), pos2(c.x - 1.8, c.y + 3.6)], s);
@@ -492,7 +526,11 @@ pub fn dots_circle_button(ui: &mut Ui, expanded: bool, tooltip: &str) -> Respons
         let c = rect.center();
         p.circle_filled(c, 11.0, bg);
         p.circle_stroke(c, 11.0, Stroke::new(1.0_f32, BORDER_HAIRLINE));
-        let fg = if resp.hovered() { Color32::WHITE } else { TEXT_SECONDARY };
+        let fg = if resp.hovered() {
+            Color32::WHITE
+        } else {
+            TEXT_SECONDARY
+        };
         if expanded {
             let s = Stroke::new(1.6_f32, fg);
             p.line_segment([pos2(c.x - 3.5, c.y + 1.5), pos2(c.x, c.y - 2.0)], s);
@@ -519,60 +557,136 @@ pub fn status_dot(ui: &mut Ui, color: Color32, filled: bool) {
     }
 }
 
+/// UTF-8 char-boundary-safe suffix truncation (`"prefix..."`), keeping at most `max_chars` characters.
+pub fn truncate_end(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 3 {
+        return s.chars().take(max_chars).collect();
+    }
+    let mut out: String = s.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+/// UTF-8 char-boundary-safe prefix truncation (`"...suffix"`), keeping the tail within `max_chars` characters.
+pub fn truncate_start(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 3 {
+        return s.chars().skip(count - max_chars).collect();
+    }
+    let keep = max_chars - 3;
+    let tail: String = s.chars().skip(count - keep).collect();
+    format!("...{tail}")
+}
+
+/// Draws a dimmed modal scrim over the background workspace to block pointer interaction behind open modals.
+/// Returns `true` if the user clicked on the scrim outside the modal.
+pub fn draw_modal_backdrop(ctx: &egui::Context, id_salt: &str) -> bool {
+    let screen = ctx.screen_rect();
+    let mut clicked = false;
+    egui::Area::new(egui::Id::new(id_salt))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .constrain(false)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(135));
+            clicked = resp.clicked();
+        });
+    clicked
+}
+
+/// Returns `true` when Escape was pressed and no combo/dropdown popup is currently open.
+pub fn modal_escape_pressed(ctx: &egui::Context) -> bool {
+    !ctx.memory(|m| m.any_popup_open()) && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+}
+
+/// Parameters for `draggable_app_chip`.
+pub struct AppChipProps<'a> {
+    pub name: &'a str,
+    pub accent: Color32,
+    pub fill: Color32,
+    pub stroke_col: Color32,
+    pub width: f32,
+    pub draggable: bool,
+    pub being_dragged: bool,
+    pub info_title: &'a str,
+    pub info_desc: &'a str,
+    pub process_name: &'a str,
+    pub pid: u32,
+    pub exe_path: &'a str,
+}
+
+/// Result of `draggable_app_chip`, separating clicks on the `?` info badge from routing clicks.
+pub struct AppChipResponse {
+    pub response: Response,
+    pub info_hovered: bool,
+}
+
 /// Custom GPU-painted draggable app chip with `Sense::click_and_drag()`, colored dot,
 /// built-in `?` info badge (shows real app name, publisher, process & path on hover), and 6-dot drag grip.
-pub fn draggable_app_chip(
-    ui: &mut Ui,
-    name: &str,
-    accent: Color32,
-    fill: Color32,
-    stroke_col: Color32,
-    width: f32,
-    draggable: bool,
-    being_dragged: bool,
-    info_title: &str,
-    info_desc: &str,
-    process_name: &str,
-    pid: u32,
-    exe_path: &str,
-) -> Response {
-    let sense = if draggable {
+pub fn draggable_app_chip(ui: &mut Ui, props: &AppChipProps<'_>) -> AppChipResponse {
+    let sense = if props.draggable {
         Sense::click_and_drag()
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(vec2(width.max(72.0), 26.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(vec2(props.width.max(72.0), 26.0), sense);
 
     let q_center = pos2(
-        if draggable {
+        if props.draggable {
             rect.right() - 24.0
         } else {
             rect.right() - 12.0
         },
         rect.center().y,
     );
-    let q_hovered = ui
-        .ctx()
-        .pointer_hover_pos()
+    // Use `resp.hover_pos()` (layer-aware) so modals drawn above the mixer never trigger `?` hover.
+    let q_hovered = resp
+        .hover_pos()
         .is_some_and(|pt| pt.distance(q_center) <= 9.0);
 
-    if draggable && resp.hovered() && !q_hovered {
+    if props.draggable && resp.hovered() && !q_hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let bg = if being_dragged {
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 14)
-        } else if resp.hovered() && draggable {
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44)
+        let bg = if props.being_dragged {
+            Color32::from_rgba_unmultiplied(
+                props.accent.r(),
+                props.accent.g(),
+                props.accent.b(),
+                14,
+            )
+        } else if resp.hovered() && props.draggable {
+            Color32::from_rgba_unmultiplied(
+                props.accent.r(),
+                props.accent.g(),
+                props.accent.b(),
+                44,
+            )
         } else {
-            fill
+            props.fill
         };
-        let border = if resp.hovered() && draggable {
-            accent
+        let border = if resp.hovered() && props.draggable {
+            props.accent
         } else {
-            stroke_col
+            props.stroke_col
         };
 
         p.rect_filled(rect, CornerRadius::same(7), bg);
@@ -584,10 +698,14 @@ pub fn draggable_app_chip(
         );
 
         // Crisp colored leading circle dot
-        p.circle_filled(pos2(rect.left() + 11.0, rect.center().y), 3.3, accent);
+        p.circle_filled(pos2(rect.left() + 11.0, rect.center().y), 3.3, props.accent);
 
         // App name (clipped cleanly before the `?` icon)
-        let text_col = if being_dragged { TEXT_MUTED } else { TEXT_PRIMARY };
+        let text_col = if props.being_dragged {
+            TEXT_MUTED
+        } else {
+            TEXT_PRIMARY
+        };
         let text_max_x = q_center.x - 10.0;
         let clip_rect = Rect::from_min_max(
             pos2(rect.left() + 19.0, rect.top()),
@@ -596,7 +714,7 @@ pub fn draggable_app_chip(
         p.with_clip_rect(clip_rect).text(
             pos2(rect.left() + 20.0, rect.center().y),
             Align2::LEFT_CENTER,
-            name,
+            props.name,
             FontId::proportional(11.2),
             text_col,
         );
@@ -607,7 +725,11 @@ pub fn draggable_app_chip(
         } else {
             Color32::from_rgba_unmultiplied(255, 255, 255, 16)
         };
-        let q_fg = if q_hovered { Color32::WHITE } else { TEXT_SECONDARY };
+        let q_fg = if q_hovered {
+            Color32::WHITE
+        } else {
+            TEXT_SECONDARY
+        };
         p.circle_filled(q_center, 6.5, q_bg);
         p.circle_stroke(
             q_center,
@@ -623,7 +745,7 @@ pub fn draggable_app_chip(
         );
 
         // Subtle 6-dot drag grip on right edge
-        if draggable {
+        if props.draggable {
             let gx = rect.right() - 9.0;
             let gy = rect.center().y;
             let grip_col = if resp.hovered() {
@@ -640,37 +762,36 @@ pub fn draggable_app_chip(
     }
 
     // Rich Apple-style info tooltip when hovering `?` (or hovering the chip while not dragging)
-    if !being_dragged && (q_hovered || resp.hovered()) {
+    if !props.being_dragged && (q_hovered || resp.hovered()) {
         resp.clone().on_hover_ui(|ui| {
             ui.set_max_width(300.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 ui.label(
-                    egui::RichText::new(info_title)
+                    egui::RichText::new(props.info_title)
                         .strong()
                         .size(12.5)
                         .color(TEXT_PRIMARY),
                 );
-                if !info_desc.is_empty() {
+                if !props.info_desc.is_empty() {
                     ui.label(
-                        egui::RichText::new(info_desc)
+                        egui::RichText::new(props.info_desc)
                             .size(11.3)
                             .color(TEXT_SECONDARY),
                     );
                 }
                 ui.add_space(2.0);
                 ui.label(
-                    egui::RichText::new(format!("Process: {process_name}  (PID {pid})"))
-                        .monospace()
-                        .size(10.2)
-                        .color(TEXT_MUTED),
+                    egui::RichText::new(format!(
+                        "Process: {}  (PID {})",
+                        props.process_name, props.pid
+                    ))
+                    .monospace()
+                    .size(10.2)
+                    .color(TEXT_MUTED),
                 );
-                if !exe_path.is_empty() {
-                    let short_path = if exe_path.len() > 54 {
-                        format!("...{}", &exe_path[exe_path.len() - 51..])
-                    } else {
-                        exe_path.to_string()
-                    };
+                if !props.exe_path.is_empty() {
+                    let short_path = truncate_start(props.exe_path, 54);
                     ui.label(
                         egui::RichText::new(short_path)
                             .monospace()
@@ -678,7 +799,7 @@ pub fn draggable_app_chip(
                             .color(TEXT_MUTED),
                     );
                 }
-                if draggable {
+                if props.draggable {
                     ui.add_space(2.0);
                     ui.label(
                         egui::RichText::new("Drag onto any channel strip or click to route")
@@ -690,7 +811,10 @@ pub fn draggable_app_chip(
         });
     }
 
-    resp
+    AppChipResponse {
+        response: resp,
+        info_hovered: q_hovered,
+    }
 }
 
 /// macOS-style rounded card container with subtle hairline border and generous padding.
@@ -744,4 +868,32 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let mix = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t).round() as u8 };
     Color32::from_rgba_unmultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), 255)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_helpers_handle_multibyte_utf8_safely() {
+        let french_path =
+            r"C:\Users\Frédéric_Éléphant\AppData\Local\Programs\日本語アプリ\super_long_app.exe";
+        let head = truncate_end(french_path, 32);
+        assert!(head.ends_with("..."));
+        assert!(head.chars().count() <= 32);
+
+        let tail = truncate_start(french_path, 54);
+        assert!(tail.starts_with("..."));
+        assert!(tail.chars().count() <= 54);
+
+        let emoji = "🎮🔥🎵_clip_name_with_many_émojis_and_accents_éèêë_1234567890";
+        assert_eq!(truncate_end(emoji, 12).chars().count(), 12);
+        assert_eq!(truncate_start(emoji, 12).chars().count(), 12);
+        assert_eq!(truncate_end("abc", 10), "abc");
+        assert_eq!(truncate_start("abc", 10), "abc");
+        assert_eq!(truncate_end("éééé", 2), "éé");
+        assert_eq!(truncate_start("éééé", 2), "éé");
+        assert_eq!(truncate_end("éééé", 0), "");
+        assert_eq!(truncate_start("éééé", 0), "");
+    }
 }

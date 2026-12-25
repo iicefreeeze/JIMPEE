@@ -22,13 +22,15 @@ impl Default for MicUiState {
 }
 
 pub enum MicViewEvent {
-    Changed,
+    DspChanged,
+    EqChanged,
     ApplyPreset(String),
     SavePreset(String),
     InstallMicApo,
     UninstallMicApo,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_mic_view(
     ui: &mut Ui,
     ui_state: &mut MicUiState,
@@ -121,7 +123,7 @@ pub fn render_mic_view(
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
                             if apple_toggle(ui, &mut dsp.sidetone_enabled, true).changed() {
-                                event = Some(MicViewEvent::Changed);
+                                event = Some(MicViewEvent::DspChanged);
                             }
                             ui.label(RichText::new("Sidetone").strong().size(12.5));
                             help_tip(
@@ -138,7 +140,7 @@ pub fn render_mic_view(
                             )
                             .changed()
                             {
-                                event = Some(MicViewEvent::Changed);
+                                event = Some(MicViewEvent::DspChanged);
                             }
                             value_pill(
                                 ui,
@@ -148,7 +150,7 @@ pub fn render_mic_view(
 
                             ui.add_space(10.0);
                             if ui.checkbox(&mut dsp.high_pass_enabled, "80 Hz High-Pass").changed() {
-                                event = Some(MicViewEvent::Changed);
+                                event = Some(MicViewEvent::DspChanged);
                             }
                             help_tip(
                                 ui,
@@ -222,7 +224,7 @@ pub fn render_mic_view(
                                 if apple_toggle(ui, &mut dsp.ai_noise_cancel.enabled, true)
                                     .changed()
                                 {
-                                    event = Some(MicViewEvent::Changed);
+                                    event = Some(MicViewEvent::DspChanged);
                                 }
                                 ui.add_space(10.0);
                                 // Engine selector: RNNoise (Fast) vs DeepFilterNet3 (Strong)
@@ -262,7 +264,7 @@ pub fn render_mic_view(
                                             .corner_radius(CornerRadius::same(5));
                                             if ui.add(btn).on_hover_text(tip).clicked() && !active {
                                                 dsp.ai_noise_cancel.model = model;
-                                                event = Some(MicViewEvent::Changed);
+                                                event = Some(MicViewEvent::DspChanged);
                                             }
                                         }
                                     });
@@ -287,7 +289,6 @@ pub fn render_mic_view(
                                         let samples = &meters.mic_waveform;
                                         let n = samples.len().max(2);
                                         let mid_y = wave_rect.center().y;
-                                        let time = ui.input(|i| i.time) as f32;
                                         let enabled = dsp.ai_noise_cancel.enabled;
                                         let strength = dsp.ai_noise_cancel.strength;
 
@@ -298,15 +299,15 @@ pub fn render_mic_view(
                                                 let env =
                                                     (t * std::f32::consts::PI).sin().powf(1.5);
                                                 let raw = samples.get(i).copied().unwrap_or(0.0);
-                                                let live = if raw.abs() > 0.012 {
+                                                let live = if raw.is_finite() && raw.abs() > 0.012 {
                                                     raw
                                                 } else {
-                                                    (t * 24.0 + time * 3.0).sin() * 0.20
+                                                    0.0
                                                 };
                                                 let amp = if enabled {
                                                     live * env * (0.45 + strength * 0.95)
                                                 } else {
-                                                    live * env * 0.10
+                                                    live * env * 0.25
                                                 };
                                                 let y = mid_y
                                                     - amp.clamp(-1.0, 1.0)
@@ -341,7 +342,7 @@ pub fn render_mic_view(
                                     )
                                     .changed()
                                     {
-                                        event = Some(MicViewEvent::Changed);
+                                        event = Some(MicViewEvent::DspChanged);
                                     }
                                     ui.label(RichText::new("Max").size(11.0).color(TEXT_MUTED));
                                 });
@@ -578,7 +579,7 @@ pub fn render_mic_view(
                                             &mut dsp.noise_gate.attack_ms,
                                             1.0..=50.0,
                                             ACCENT_BLUE,
-                                            true,
+                                            dsp.noise_gate.enabled,
                                             62.0,
                                         )
                                         .changed()
@@ -598,7 +599,7 @@ pub fn render_mic_view(
                                             &mut dsp.noise_gate.hold_ms,
                                             10.0..=300.0,
                                             ACCENT_BLUE,
-                                            true,
+                                            dsp.noise_gate.enabled,
                                             62.0,
                                         )
                                         .changed()
@@ -618,7 +619,7 @@ pub fn render_mic_view(
                                             &mut dsp.noise_gate.release_ms,
                                             20.0..=500.0,
                                             ACCENT_BLUE,
-                                            true,
+                                            dsp.noise_gate.enabled,
                                             62.0,
                                         )
                                         .changed()
@@ -644,7 +645,7 @@ pub fn render_mic_view(
                         r1 |= draw_gate(ui);
                     }
                     if r1 {
-                        event = Some(MicViewEvent::Changed);
+                        event = Some(MicViewEvent::DspChanged);
                     }
 
                     ui.add_space(12.0);
@@ -893,7 +894,7 @@ pub fn render_mic_view(
                         r2 |= draw_deesser(ui);
                     }
                     if r2 {
-                        event = Some(MicViewEvent::Changed);
+                        event = Some(MicViewEvent::DspChanged);
                     }
 
                     // 5. 10-Band Parametric EQ
@@ -909,7 +910,7 @@ pub fn render_mic_view(
                             "mic",
                         ) {
                             event = Some(match eq_ev {
-                                EqEvent::Changed => MicViewEvent::Changed,
+                                EqEvent::Changed => MicViewEvent::EqChanged,
                                 EqEvent::ApplyPreset(id) => MicViewEvent::ApplyPreset(id),
                                 EqEvent::SavePreset(name) => MicViewEvent::SavePreset(name),
                             });

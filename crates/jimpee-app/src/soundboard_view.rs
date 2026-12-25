@@ -21,6 +21,7 @@ pub enum SoundboardEvent {
 pub struct SoundboardUiState {
     pub search_query: String,
     pub editing_clip_id: Option<String>,
+    pub editing_hotkey_dirty: bool,
 }
 
 const PAD_PALETTE: [Color32; 6] = [
@@ -328,7 +329,14 @@ pub fn render_soundboard_view(
                             .hint_text("e.g. Numpad1 or F9")
                             .desired_width(120.0),
                     );
-                    if hk_resp.lost_focus() {
+                    if hk_resp.changed() {
+                        ui_state.editing_hotkey_dirty = true;
+                    }
+                    if ui_state.editing_hotkey_dirty
+                        && (hk_resp.lost_focus()
+                            || ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    {
+                        ui_state.editing_hotkey_dirty = false;
                         events.push(SoundboardEvent::HotkeysChanged);
                     }
 
@@ -363,23 +371,33 @@ pub fn render_soundboard_view(
             if remove_this {
                 let removed = cfg.clips.remove(idx);
                 ui_state.editing_clip_id = None;
+                ui_state.editing_hotkey_dirty = false;
                 events.push(SoundboardEvent::RemoveClip(removed.path));
             } else if close_editor {
+                if ui_state.editing_hotkey_dirty {
+                    ui_state.editing_hotkey_dirty = false;
+                    events.push(SoundboardEvent::HotkeysChanged);
+                }
                 ui_state.editing_clip_id = None;
             }
             ui.add_space(10.0);
         } else {
+            if ui_state.editing_hotkey_dirty {
+                ui_state.editing_hotkey_dirty = false;
+                events.push(SoundboardEvent::HotkeysChanged);
+            }
             ui_state.editing_clip_id = None;
         }
     }
 
     // 4. Empty State Dropzone OR Responsive Sound Pad Grid
     let query = ui_state.search_query.trim().to_lowercase();
-    let visible_clips: Vec<SoundClip> = cfg
+    let visible_indices: Vec<usize> = cfg
         .clips
         .iter()
-        .filter(|c| query.is_empty() || c.name.to_lowercase().contains(&query))
-        .cloned()
+        .enumerate()
+        .filter(|(_, c)| query.is_empty() || c.name.to_lowercase().contains(&query))
+        .map(|(i, _)| i)
         .collect();
 
     if cfg.clips.is_empty() {
@@ -428,6 +446,29 @@ pub fn render_soundboard_view(
         return events;
     }
 
+    if visible_indices.is_empty() {
+        apple_card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.add_space(28.0);
+                ui.label(
+                    RichText::new(format!(
+                        "No soundboard clips match '{}'",
+                        ui_state.search_query.trim()
+                    ))
+                    .size(13.5)
+                    .color(TEXT_SECONDARY),
+                );
+                ui.add_space(8.0);
+                if ui.button("Clear Search").clicked() {
+                    ui_state.search_query.clear();
+                }
+                ui.add_space(24.0);
+            });
+        });
+        return events;
+    }
+
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -437,14 +478,16 @@ pub fn render_soundboard_view(
             let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(130.0);
             let card_h = 98.0;
 
-            for row in visible_clips.chunks(cols) {
+            for row in visible_indices.chunks(cols) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    for clip in row {
+                    for &clip_idx in row {
+                        let clip = &cfg.clips[clip_idx];
                         let accent = pad_color(clip.color_index);
                         let progress = runtime.playing_progress.get(&clip.id).copied();
                         let is_playing = progress.is_some();
-                        let is_editing = ui_state.editing_clip_id.as_deref() == Some(clip.id.as_str());
+                        let is_editing =
+                            ui_state.editing_clip_id.as_deref() == Some(clip.id.as_str());
 
                         let (rect, resp) =
                             ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
@@ -454,9 +497,7 @@ pub fn render_soundboard_view(
                             pos2(rect.max.x - 30.0, rect.min.y + 8.0),
                             vec2(22.0, 22.0),
                         );
-                        let edit_hovered = resp
-                            .hover_pos()
-                            .is_some_and(|p| edit_rect.contains(p));
+                        let edit_hovered = resp.hover_pos().is_some_and(|p| edit_rect.contains(p));
 
                         let bg = if is_playing {
                             Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34)
@@ -488,7 +529,12 @@ pub fn render_soundboard_view(
                             p.circle_filled(
                                 dot_center,
                                 6.5,
-                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 55),
+                                Color32::from_rgba_unmultiplied(
+                                    accent.r(),
+                                    accent.g(),
+                                    accent.b(),
+                                    55,
+                                ),
                             );
                         }
                         p.circle_filled(dot_center, 3.8, accent);
@@ -509,7 +555,11 @@ pub fn render_soundboard_view(
                             TEXT_MUTED
                         };
                         for dx in [-3.5_f32, 0.0, 3.5] {
-                            p.circle_filled(pos2(edit_rect.center().x + dx, edit_rect.center().y), 1.2, dot_col);
+                            p.circle_filled(
+                                pos2(edit_rect.center().x + dx, edit_rect.center().y),
+                                1.2,
+                                dot_col,
+                            );
                         }
 
                         // Clip title (truncated cleanly to fit card width)
@@ -542,7 +592,11 @@ pub fn render_soundboard_view(
                         if !clip.hotkey.trim().is_empty() {
                             let hk_rect = Rect::from_min_size(
                                 pos2(rect.min.x + 12.0, rect.max.y - 26.0),
-                                vec2((clip.hotkey.len() as f32 * 6.5 + 14.0).clamp(32.0, card_w - 58.0), 17.0),
+                                vec2(
+                                    (clip.hotkey.len() as f32 * 6.5 + 14.0)
+                                        .clamp(32.0, card_w - 58.0),
+                                    17.0,
+                                ),
                             );
                             p.rect(
                                 hk_rect,
@@ -586,6 +640,10 @@ pub fn render_soundboard_view(
                         if resp.clicked() {
                             if let Some(pos) = resp.interact_pointer_pos() {
                                 if edit_rect.contains(pos) {
+                                    if ui_state.editing_hotkey_dirty {
+                                        ui_state.editing_hotkey_dirty = false;
+                                        events.push(SoundboardEvent::HotkeysChanged);
+                                    }
                                     if is_editing {
                                         ui_state.editing_clip_id = None;
                                     } else {

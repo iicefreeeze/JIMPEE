@@ -44,8 +44,12 @@ pub struct BugReportUiState {
     pub steps: String,
     pub include_diagnostics: bool,
     pub show_preview: bool,
+    pub loading_diag: bool,
     pub cached_diag: Option<DiagnosticSnapshot>,
     pub feedback: String,
+    cached_preview_key: u64,
+    cached_preview_md: String,
+    diag_revision: u64,
 }
 
 impl Default for BugReportUiState {
@@ -57,10 +61,121 @@ impl Default for BugReportUiState {
             steps: String::new(),
             include_diagnostics: true,
             show_preview: false,
+            loading_diag: false,
             cached_diag: None,
             feedback: String::new(),
+            cached_preview_key: 0,
+            cached_preview_md: String::new(),
+            diag_revision: 0,
         }
     }
+}
+
+impl BugReportUiState {
+    pub fn set_diagnostics(&mut self, diag: DiagnosticSnapshot) {
+        self.cached_diag = Some(diag);
+        self.loading_diag = false;
+        self.diag_revision = self.diag_revision.wrapping_add(1);
+    }
+
+    fn preview_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.category.label().hash(&mut h);
+        self.description.hash(&mut h);
+        self.steps.hash(&mut h);
+        self.include_diagnostics.hash(&mut h);
+        self.diag_revision.hash(&mut h);
+        h.finish()
+    }
+}
+
+fn percent_encode_len_char(ch: char) -> usize {
+    let mut buf = [0u8; 4];
+    let s = ch.encode_utf8(&mut buf);
+    s.as_bytes()
+        .iter()
+        .map(|&b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                1
+            } else {
+                3
+            }
+        })
+        .sum()
+}
+
+fn percent_encode_len(s: &str) -> usize {
+    s.chars().map(percent_encode_len_char).sum()
+}
+
+/// Safely truncates GitHub Markdown to fit within `max_encoded_bytes` while closing any open
+/// triple-backtick code fences and `<details>` blocks so GitHub renders the issue cleanly.
+pub fn truncate_markdown_for_url(markdown: &str, max_encoded_bytes: usize) -> (String, bool) {
+    if percent_encode_len(markdown) <= max_encoded_bytes {
+        return (markdown.to_string(), false);
+    }
+    let note = "\n\n_(Diagnostics truncated for URL length — full report copied to clipboard, press Ctrl+V here if needed.)_";
+    // Reserve space for closing ```, </details>, and notice.
+    let closing_reserve = percent_encode_len("\n```\n</details>") + percent_encode_len(note) + 16;
+    let budget = max_encoded_bytes.saturating_sub(closing_reserve);
+
+    let mut out = String::new();
+    let mut enc_len = 0usize;
+    for ch in markdown.chars() {
+        let clen = percent_encode_len_char(ch);
+        if enc_len + clen > budget {
+            break;
+        }
+        out.push(ch);
+        enc_len += clen;
+    }
+
+    // Close any unclosed ``` fenced code block
+    let fence_count = out.matches("```").count();
+    if fence_count % 2 == 1 {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("```\n");
+    }
+
+    // Close any unclosed <details> tags
+    let open_details = out.matches("<details>").count();
+    let close_details = out.matches("</details>").count();
+    for _ in close_details..open_details {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("</details>\n");
+    }
+
+    out.push_str(note);
+    (out, true)
+}
+
+/// Builds a pre-filled GitHub issue URL with clean fence/tag-preserving truncation.
+pub fn build_safe_github_issue_url(
+    repo: &str,
+    category: &str,
+    title: &str,
+    markdown_body: &str,
+) -> (String, bool) {
+    const MAX_URL_LEN: usize = 2000;
+    let clean_title = title.trim();
+    let full_title = if clean_title.is_empty() {
+        format!("[{category}] Bug report")
+    } else if clean_title.starts_with('[') {
+        clean_title.to_string()
+    } else {
+        format!("[{category}] {clean_title}")
+    };
+    let base_len = format!("https://github.com/{repo}/issues/new?labels=bug&title=&body=").len()
+        + percent_encode_len(&full_title);
+    let body_budget = MAX_URL_LEN.saturating_sub(base_len);
+    let (safe_body, pre_truncated) = truncate_markdown_for_url(markdown_body, body_budget);
+    let (url, inner_truncated) = build_github_issue_url(repo, category, title, &safe_body);
+    (url, pre_truncated || inner_truncated)
 }
 
 pub enum BugReportAction {
@@ -83,12 +198,21 @@ pub fn render_bug_report_modal(
         return actions;
     }
 
-    egui::Window::new("Report a Bug")
+    if modal_escape_pressed(ctx) {
+        *open = false;
+        return actions;
+    }
+
+    let backdrop_clicked = draw_modal_backdrop(ctx, "bug_report_backdrop");
+    let screen = ctx.screen_rect();
+    let win_w = (screen.width() - 48.0).clamp(380.0, 560.0);
+    let win_h = (screen.height() - 64.0).clamp(340.0, 560.0);
+
+    let win_resp = egui::Window::new("Report a Bug")
         .open(open)
-        .resizable(true)
+        .resizable(false)
         .collapsible(false)
-        .default_width(560.0)
-        .default_height(580.0)
+        .fixed_size([win_w, win_h])
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .frame(
             egui::Frame::window(&ctx.style())
@@ -232,19 +356,34 @@ pub fn render_bug_report_modal(
                             if ui.button(toggle_lbl).clicked() {
                                 state.show_preview = !state.show_preview;
                             }
-                            if ui.button("Refresh").clicked() {
+                            if ui
+                                .add_enabled(
+                                    !state.loading_diag,
+                                    egui::Button::new(if state.loading_diag {
+                                        "Collecting..."
+                                    } else {
+                                        "Refresh"
+                                    }),
+                                )
+                                .clicked()
+                            {
                                 actions.push(BugReportAction::RefreshDiagnostics);
                             }
                         });
 
                         if state.show_preview {
                             ui.add_space(6.0);
-                            let preview = format_github_issue_markdown(
-                                state.category.label(),
-                                &state.description,
-                                &state.steps,
-                                state.cached_diag.as_ref(),
-                            );
+                            let key = state.preview_key();
+                            if state.cached_preview_key != key || state.cached_preview_md.is_empty()
+                            {
+                                state.cached_preview_md = format_github_issue_markdown(
+                                    state.category.label(),
+                                    &state.description,
+                                    &state.steps,
+                                    state.cached_diag.as_ref(),
+                                );
+                                state.cached_preview_key = key;
+                            }
                             egui::Frame::new()
                                 .fill(BG_WELL)
                                 .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
@@ -256,7 +395,7 @@ pub fn render_bug_report_modal(
                                         .show(ui, |ui| {
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(preview)
+                                                    RichText::new(&state.cached_preview_md)
                                                         .monospace()
                                                         .size(10.5)
                                                         .color(TEXT_SECONDARY),
@@ -271,18 +410,20 @@ pub fn render_bug_report_modal(
 
                 ui.add_space(12.0);
 
-                // 3. Action Buttons
-                let diag_ref = if state.include_diagnostics {
-                    state.cached_diag.as_ref()
-                } else {
-                    None
+                // 3. Action Buttons (format markdown lazily only on click)
+                let build_md = |st: &BugReportUiState| -> String {
+                    let diag_ref = if st.include_diagnostics {
+                        st.cached_diag.as_ref()
+                    } else {
+                        None
+                    };
+                    format_github_issue_markdown(
+                        st.category.label(),
+                        &st.description,
+                        &st.steps,
+                        diag_ref,
+                    )
                 };
-                let full_markdown = format_github_issue_markdown(
-                    state.category.label(),
-                    &state.description,
-                    &state.steps,
-                    diag_ref,
-                );
 
                 ui.horizontal_wrapped(|ui| {
                     let send_btn = egui::Button::new(
@@ -295,7 +436,8 @@ pub fn render_bug_report_modal(
                     .min_size(vec2(140.0, 32.0));
 
                     if ui.add(send_btn).clicked() {
-                        let (url, truncated) = build_github_issue_url(
+                        let full_markdown = build_md(state);
+                        let (url, truncated) = build_safe_github_issue_url(
                             GITHUB_REPO,
                             state.category.label(),
                             &state.title,
@@ -303,7 +445,7 @@ pub fn render_bug_report_modal(
                         );
                         actions.push(BugReportAction::OpenGitHubIssue {
                             url,
-                            full_markdown: full_markdown.clone(),
+                            full_markdown,
                             truncated,
                         });
                     }
@@ -317,7 +459,7 @@ pub fn render_bug_report_modal(
                     .min_size(vec2(155.0, 32.0));
 
                     if ui.add(copy_btn).clicked() {
-                        actions.push(BugReportAction::CopyMarkdown(full_markdown));
+                        actions.push(BugReportAction::CopyMarkdown(build_md(state)));
                     }
                 });
 
@@ -332,5 +474,43 @@ pub fn render_bug_report_modal(
             });
         });
 
+    if let Some(ir) = win_resp {
+        ctx.move_to_top(ir.response.layer_id);
+    }
+    if backdrop_clicked && !ctx.memory(|m| m.any_popup_open()) {
+        *open = false;
+    }
+
     actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_truncation_closes_open_code_fences_and_details_tags() {
+        let md = format!(
+            "### Description\nCrash on startup\n\n<details>\n<summary>Logs</summary>\n\n```\n{}\n```\n</details>\n",
+            "log line with details\n".repeat(120)
+        );
+        let (trimmed, was_trunc) = truncate_markdown_for_url(&md, 600);
+        assert!(was_trunc);
+        assert_eq!(
+            trimmed.matches("```").count() % 2,
+            0,
+            "unclosed code fence: {trimmed}"
+        );
+        assert_eq!(
+            trimmed.matches("<details>").count(),
+            trimmed.matches("</details>").count(),
+            "unclosed <details> tag: {trimmed}"
+        );
+
+        let (url, url_trunc) =
+            build_safe_github_issue_url("iicefreeeze/JIMPEE", "Clips", "Freeze", &md);
+        assert!(url_trunc);
+        assert!(url.len() <= 2100);
+        assert!(url.contains("%3C%2Fdetails%3E"));
+    }
 }
