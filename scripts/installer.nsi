@@ -121,12 +121,15 @@ Section "Uninstall"
   ; Cleanly detach Direct Mic APO before deleting uninstall_mic_apo.ps1
   IfFileExists "$INSTDIR\driver\uninstall_mic_apo.ps1" 0 skip_apo_uninstall
   ExpandEnvStrings $1 "%ProgramData%\JIMPEE\apo_backup.json"
-  ExpandEnvStrings $2 "%ProgramFiles%\JIMPEE\jimpee_apo.dll"
   IfFileExists "$1" prompt_apo_uninstall 0
-  IfFileExists "$2" prompt_apo_uninstall skip_apo_uninstall
+  IfFileExists "$PROGRAMFILES64\JIMPEE\jimpee_apo.dll" prompt_apo_uninstall skip_apo_uninstall
   prompt_apo_uninstall:
   MessageBox MB_YESNO|MB_ICONQUESTION "$(STR_UNINSTALL_APO)" IDNO skip_apo_uninstall
-  ExecWait '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\driver\uninstall_mic_apo.ps1"'
+  ; Prefer Sysnative PowerShell so 32-bit NSIS uninstallers invoke native 64-bit PowerShell (avoiding WOW64 registry/ProgramFiles redirection)
+  StrCpy $3 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+  IfFileExists "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" 0 +2
+  StrCpy $3 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+  ExecWait '"$3" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\driver\uninstall_mic_apo.ps1"'
   skip_apo_uninstall:
 
   Delete "$DESKTOP\JIMPEE.lnk"
