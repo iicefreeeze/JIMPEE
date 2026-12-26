@@ -891,6 +891,9 @@ impl JimpeeApp {
                         });
                     return;
                 }
+                HotkeyAction::ClipBookmark => {
+                    return;
+                }
                 HotkeyAction::PlaySoundClip(clip_id) => {
                     let clip = config
                         .lock()
@@ -929,6 +932,7 @@ impl JimpeeApp {
                 }
                 HotkeyAction::StopSoundboard
                 | HotkeyAction::SaveReplayClip
+                | HotkeyAction::ClipBookmark
                 | HotkeyAction::PlaySoundClip(_) => {}
             }
             let snap = cfg.clone();

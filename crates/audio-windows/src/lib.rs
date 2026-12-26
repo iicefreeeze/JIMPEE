@@ -1,4 +1,6 @@
 pub mod clips;
+pub mod clips_nle;
+pub mod clips_overlay;
 pub mod com;
 pub mod devices;
 pub mod diagnostics;
@@ -20,6 +22,11 @@ pub use clips::{
     reveal_clip_in_explorer, CapturePipelineMode, ClipEditorMedia, ClipRecorder, ClipVideoPlayer,
     ClipsRuntimeState, DiscordTier, GpuEncoderInfo, RgbFrame, SavedClipInfo,
 };
+pub use clips_nle::{
+    export_nle_clip, load_clip_sidecar, probe_clip_tracks, render_nle_preview_audio,
+    save_clip_sidecar, ClipSidecarMeta, ClipTrackInfo,
+};
+pub use clips_overlay::{detect_active_game, show_clip_toast, ActiveGameInfo};
 pub use devices::{
     auto_map_virtual_endpoints, classify_virtual_device, default_physical_capture_device,
     default_physical_render_device, list_audio_devices,

@@ -12,6 +12,7 @@ pub enum HotkeyAction {
     StreamerModeToggle,
     StopSoundboard,
     SaveReplayClip,
+    ClipBookmark,
     PlaySoundClip(String),
 }
 
@@ -152,6 +153,13 @@ impl GlobalHotkeyManager {
                             7,
                             clips_cfg.save_hotkey.clone(),
                             HotkeyAction::SaveReplayClip,
+                        ));
+                    }
+                    if !clips_cfg.bookmark_hotkey.trim().is_empty() {
+                        bindings.push((
+                            8,
+                            clips_cfg.bookmark_hotkey.clone(),
+                            HotkeyAction::ClipBookmark,
                         ));
                     }
                     let mut next_id = 100i32;

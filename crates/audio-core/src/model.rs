@@ -210,6 +210,14 @@ fn default_encoder_preference() -> String {
     "auto".to_string()
 }
 
+fn default_video_codec() -> String {
+    "h264".to_string()
+}
+
+fn default_bookmark_hotkey() -> String {
+    "Ctrl+Alt+F9".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClipsConfig {
@@ -226,6 +234,24 @@ pub struct ClipsConfig {
     /// Preferred video encoder ("auto", "nvenc", "amf", "qsv", "cpu")
     #[serde(default = "default_encoder_preference")]
     pub encoder_preference: String,
+    /// Video codec ("h264", "hevc", "av1")
+    #[serde(default = "default_video_codec")]
+    pub video_codec: String,
+    /// Record Game/Desktop and Microphone into separate audio tracks inside clips
+    #[serde(default = "default_true_bool")]
+    pub separate_audio_tracks: bool,
+    /// Automatically detect the active game for clip naming and metadata
+    #[serde(default = "default_true_bool")]
+    pub auto_detect_game: bool,
+    /// Pause replay capture automatically when no game is detected
+    #[serde(default)]
+    pub only_record_in_game: bool,
+    /// Show a non-intrusive toast overlay when saving a clip or bookmark
+    #[serde(default = "default_true_bool")]
+    pub show_save_overlay: bool,
+    /// Global hotkey to drop a highlight bookmark in the replay buffer (default: "Ctrl+Alt+F9")
+    #[serde(default = "default_bookmark_hotkey")]
+    pub bookmark_hotkey: String,
     /// Capture desktop / game audio via WASAPI Render Loopback
     pub capture_desktop_audio: bool,
     /// Capture processed microphone (Direct Mic APO + Soundboard)
@@ -251,6 +277,12 @@ impl Default for ClipsConfig {
             max_height: 1080,
             quality: "Balanced".to_string(),
             encoder_preference: default_encoder_preference(),
+            video_codec: default_video_codec(),
+            separate_audio_tracks: true,
+            auto_detect_game: true,
+            only_record_in_game: false,
+            show_save_overlay: true,
+            bookmark_hotkey: default_bookmark_hotkey(),
             capture_desktop_audio: true,
             capture_mic_audio: true,
             desktop_volume: 1.0,
@@ -259,6 +291,289 @@ impl Default for ClipsConfig {
             save_hotkey: "Alt+F10".to_string(),
             output_dir: String::new(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ClipAspectMode {
+    #[default]
+    Original,
+    Vertical9x16Blur,
+    Vertical9x16Crop,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ClipBookmark {
+    pub time_sec: f32,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ClipSegment {
+    pub start_sec: f32,
+    pub end_sec: f32,
+    pub speed: f32,
+    pub enabled: bool,
+}
+
+impl Default for ClipSegment {
+    fn default() -> Self {
+        Self {
+            start_sec: 0.0,
+            end_sec: 0.0,
+            speed: 1.0,
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ClipAudioMix {
+    pub game_volume: f32,
+    pub mic_volume: f32,
+    pub mute_game: bool,
+    pub mute_mic: bool,
+    pub fade_in_sec: f32,
+    pub fade_out_sec: f32,
+}
+
+impl Default for ClipAudioMix {
+    fn default() -> Self {
+        Self {
+            game_volume: 1.0,
+            mic_volume: 1.0,
+            mute_game: false,
+            mute_mic: false,
+            fade_in_sec: 0.0,
+            fade_out_sec: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ClipNleProject {
+    pub segments: Vec<ClipSegment>,
+    pub audio_mix: ClipAudioMix,
+    pub aspect_mode: ClipAspectMode,
+    pub crop_x_offset: f32,
+    pub video_fade_in_sec: f32,
+    pub video_fade_out_sec: f32,
+    pub bookmarks: Vec<ClipBookmark>,
+}
+
+impl ClipNleProject {
+    /// Creates an unedited project spanning `[0.0, duration_sec]`.
+    pub fn new_full(duration_sec: f32) -> Self {
+        let dur = if duration_sec.is_finite() {
+            duration_sec.max(0.0)
+        } else {
+            0.0
+        };
+        let segments = if dur > 0.0 {
+            vec![ClipSegment {
+                start_sec: 0.0,
+                end_sec: dur,
+                speed: 1.0,
+                enabled: true,
+            }]
+        } else {
+            Vec::new()
+        };
+        Self {
+            segments,
+            ..Self::default()
+        }
+    }
+
+    /// Clamps bounds, speeds, volumes, fades, and crop offset; removes invalid segments;
+    /// guarantees at least one enabled segment when `duration_sec > 0.0`; sorts bookmarks.
+    pub fn sanitize(&mut self, duration_sec: f32) {
+        let dur = if duration_sec.is_finite() {
+            duration_sec.max(0.0)
+        } else {
+            0.0
+        };
+
+        self.audio_mix.game_volume = clamp_finite(self.audio_mix.game_volume, 0.0, 2.0, 1.0);
+        self.audio_mix.mic_volume = clamp_finite(self.audio_mix.mic_volume, 0.0, 2.0, 1.0);
+        self.audio_mix.fade_in_sec = clamp_finite(self.audio_mix.fade_in_sec, 0.0, 5.0, 0.0);
+        self.audio_mix.fade_out_sec = clamp_finite(self.audio_mix.fade_out_sec, 0.0, 5.0, 0.0);
+
+        self.crop_x_offset = clamp_finite(self.crop_x_offset, -1.0, 1.0, 0.0);
+        self.video_fade_in_sec = clamp_finite(self.video_fade_in_sec, 0.0, 5.0, 0.0);
+        self.video_fade_out_sec = clamp_finite(self.video_fade_out_sec, 0.0, 5.0, 0.0);
+
+        for seg in &mut self.segments {
+            seg.start_sec = clamp_finite(seg.start_sec, 0.0, dur, 0.0);
+            seg.end_sec = clamp_finite(seg.end_sec, 0.0, dur, dur);
+            seg.speed = clamp_finite(seg.speed, 0.25, 4.0, 1.0);
+        }
+        self.segments
+            .retain(|seg| seg.end_sec > seg.start_sec + 0.05);
+        self.segments
+            .sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+
+        if self.segments.is_empty() && dur > 0.0 {
+            self.segments.push(ClipSegment {
+                start_sec: 0.0,
+                end_sec: dur,
+                speed: 1.0,
+                enabled: true,
+            });
+        } else if !self.segments.is_empty() && !self.segments.iter().any(|s| s.enabled) {
+            self.segments[0].enabled = true;
+        }
+
+        for bm in &mut self.bookmarks {
+            bm.time_sec = clamp_finite(bm.time_sec, 0.0, dur, 0.0);
+        }
+        self.bookmarks
+            .sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+    }
+
+    /// Splits the segment containing `time_sec` into two segments if both halves are at least 0.15s.
+    pub fn split_at(&mut self, time_sec: f32) -> bool {
+        if !time_sec.is_finite() {
+            return false;
+        }
+        const MIN_HALF: f32 = 0.15;
+        let Some(idx) = self.segments.iter().position(|seg| {
+            time_sec - seg.start_sec >= MIN_HALF && seg.end_sec - time_sec >= MIN_HALF
+        }) else {
+            return false;
+        };
+        let orig = self.segments[idx].clone();
+        self.segments[idx] = ClipSegment {
+            start_sec: orig.start_sec,
+            end_sec: time_sec,
+            speed: orig.speed,
+            enabled: orig.enabled,
+        };
+        self.segments.insert(
+            idx + 1,
+            ClipSegment {
+                start_sec: time_sec,
+                end_sec: orig.end_sec,
+                speed: orig.speed,
+                enabled: orig.enabled,
+            },
+        );
+        true
+    }
+
+    /// Toggles Cut/Keep on segment `idx` while guaranteeing at least 1 enabled segment remains.
+    pub fn toggle_segment_enabled(&mut self, idx: usize) -> bool {
+        if idx >= self.segments.len() {
+            return false;
+        }
+        if self.segments[idx].enabled {
+            let enabled_count = self.segments.iter().filter(|s| s.enabled).count();
+            if enabled_count <= 1 {
+                return false;
+            }
+            self.segments[idx].enabled = false;
+        } else {
+            self.segments[idx].enabled = true;
+        }
+        true
+    }
+
+    /// Removes segment `idx` if at least 1 other enabled segment remains; never leaves 0 kept segments.
+    pub fn delete_segment(&mut self, idx: usize) -> bool {
+        if idx >= self.segments.len() {
+            return false;
+        }
+        let remaining_enabled = self
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|&(i, s)| i != idx && s.enabled)
+            .count();
+        if remaining_enabled == 0 {
+            return false;
+        }
+        self.segments.remove(idx);
+        true
+    }
+
+    /// Sets segment `idx` playback speed, clamped to `0.25..=4.0`.
+    pub fn set_segment_speed(&mut self, idx: usize, speed: f32) {
+        if let Some(seg) = self.segments.get_mut(idx) {
+            seg.speed = clamp_finite(speed, 0.25, 4.0, 1.0);
+        }
+    }
+
+    /// Returns references to all enabled (kept) segments in order.
+    pub fn kept_segments(&self) -> Vec<&ClipSegment> {
+        self.segments.iter().filter(|s| s.enabled).collect()
+    }
+
+    /// Computes total output duration after cuts and speed adjustments.
+    pub fn output_duration_sec(&self) -> f32 {
+        self.segments
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| {
+                let span = (s.end_sec - s.start_sec).max(0.0);
+                let spd = clamp_finite(s.speed, 0.25, 4.0, 1.0);
+                span / spd
+            })
+            .sum()
+    }
+
+    /// Returns `Some(current_source_sec)` if inside an enabled segment, jumps to the start of the
+    /// next enabled segment after `current_source_sec`, or returns `None` if past all kept segments.
+    pub fn next_kept_time(&self, current_source_sec: f32) -> Option<f32> {
+        if !current_source_sec.is_finite() {
+            return None;
+        }
+        if self.segments.iter().any(|s| {
+            s.enabled
+                && s.end_sec > s.start_sec
+                && current_source_sec >= s.start_sec
+                && current_source_sec < s.end_sec
+        }) {
+            return Some(current_source_sec);
+        }
+        self.segments
+            .iter()
+            .filter(|s| s.enabled && s.end_sec > s.start_sec && s.start_sec >= current_source_sec)
+            .map(|s| s.start_sec)
+            .min_by(|a, b| a.total_cmp(b))
+    }
+
+    /// Returns `true` when the project represents an unmodified full clip with default audio/video settings.
+    pub fn is_identity(&self, total_dur: f32) -> bool {
+        if !total_dur.is_finite() || total_dur <= 0.0 {
+            return false;
+        }
+        if self.aspect_mode != ClipAspectMode::Original {
+            return false;
+        }
+        if self.video_fade_in_sec.abs() >= 1e-3 || self.video_fade_out_sec.abs() >= 1e-3 {
+            return false;
+        }
+        if self.audio_mix.mute_game
+            || self.audio_mix.mute_mic
+            || (self.audio_mix.game_volume - 1.0).abs() >= 1e-3
+            || (self.audio_mix.mic_volume - 1.0).abs() >= 1e-3
+            || self.audio_mix.fade_in_sec.abs() >= 1e-3
+            || self.audio_mix.fade_out_sec.abs() >= 1e-3
+        {
+            return false;
+        }
+        if self.segments.len() != 1 {
+            return false;
+        }
+        let seg = &self.segments[0];
+        seg.enabled
+            && (seg.speed - 1.0).abs() < 1e-3
+            && seg.start_sec.abs() < 0.05
+            && (seg.end_sec - total_dur).abs() < 0.05
     }
 }
 
@@ -422,6 +737,11 @@ impl JimpeeConfig {
         self.clips.encoder_preference = match enc_pref.as_str() {
             "nvenc" | "amf" | "qsv" | "cpu" => enc_pref,
             _ => "auto".to_string(),
+        };
+        let vcodec = self.clips.video_codec.trim().to_ascii_lowercase();
+        self.clips.video_codec = match vcodec.as_str() {
+            "h264" | "hevc" | "av1" => vcodec,
+            _ => "h264".to_string(),
         };
 
         let mut normalized_routes = HashMap::with_capacity(self.app_routes.len());

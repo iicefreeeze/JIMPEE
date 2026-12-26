@@ -10,9 +10,10 @@ pub use config::{
     save_preset_to_dir,
 };
 pub use model::{
-    AudioDeviceInfo, AudioSessionInfo, ChannelId, ChannelMixState, ClipsConfig, DeviceFlow,
-    DriverStatus, EqPreset, HotkeyConfig, JimpeeConfig, MeterSnapshot, MicApoStatus, SoundClip,
-    SoundboardConfig, StreamerModeConfig,
+    AudioDeviceInfo, AudioSessionInfo, ChannelId, ChannelMixState, ClipAspectMode, ClipAudioMix,
+    ClipBookmark, ClipNleProject, ClipSegment, ClipsConfig, DeviceFlow, DriverStatus, EqPreset,
+    HotkeyConfig, JimpeeConfig, MeterSnapshot, MicApoStatus, SoundClip, SoundboardConfig,
+    StreamerModeConfig,
 };
 pub use presets::built_in_presets;
 
@@ -274,5 +275,179 @@ mod tests {
         cfg.clips.encoder_preference = "bogus_encoder".into();
         cfg.sanitize();
         assert_eq!(cfg.clips.encoder_preference, "auto");
+    }
+
+    #[test]
+    fn clips_config_new_fields_defaults_backwards_compat_and_codec_sanitize() {
+        // Legacy ClipsConfig JSON missing all new fields must deserialize with proper defaults
+        let legacy: ClipsConfig = serde_json::from_str(r#"{"fps": 30}"#).unwrap();
+        assert_eq!(legacy.fps, 30);
+        assert_eq!(legacy.video_codec, "h264");
+        assert!(legacy.separate_audio_tracks);
+        assert!(legacy.auto_detect_game);
+        assert!(!legacy.only_record_in_game);
+        assert!(legacy.show_save_overlay);
+        assert_eq!(legacy.bookmark_hotkey, "Ctrl+Alt+F9");
+
+        let mut cfg = JimpeeConfig::default();
+        cfg.clips.video_codec = " HEVC ".into();
+        cfg.sanitize();
+        assert_eq!(cfg.clips.video_codec, "hevc");
+
+        cfg.clips.video_codec = "AV1".into();
+        cfg.sanitize();
+        assert_eq!(cfg.clips.video_codec, "av1");
+
+        cfg.clips.video_codec = "vp9".into();
+        cfg.sanitize();
+        assert_eq!(cfg.clips.video_codec, "h264");
+    }
+
+    #[test]
+    fn clip_nle_project_split_toggle_delete_duration_and_navigation() {
+        let mut proj = ClipNleProject::new_full(20.0);
+        assert!(proj.is_identity(20.0));
+        assert_eq!(proj.kept_segments().len(), 1);
+        assert!((proj.output_duration_sec() - 20.0).abs() < 1e-4);
+
+        // Cannot disable or delete the sole enabled segment
+        assert!(!proj.toggle_segment_enabled(0));
+        assert!(!proj.delete_segment(0));
+
+        // Split too close to boundary (< 0.15s) fails
+        assert!(!proj.split_at(0.10));
+        assert!(!proj.split_at(19.90));
+        assert!(!proj.split_at(f32::NAN));
+
+        // Valid splits at 5.0 and 12.0 -> [0..5], [5..12], [12..20]
+        assert!(proj.split_at(5.0));
+        assert!(proj.split_at(12.0));
+        assert_eq!(proj.segments.len(), 3);
+        assert!(!proj.is_identity(20.0));
+
+        // Cut middle segment [5..12]
+        assert!(proj.toggle_segment_enabled(1));
+        assert!(!proj.segments[1].enabled);
+        assert_eq!(proj.kept_segments().len(), 2);
+        assert!((proj.output_duration_sec() - 13.0).abs() < 1e-4);
+
+        // Speed up third segment [12..20] to 2.0x -> 8.0 / 2.0 = 4.0s -> total 9.0s
+        proj.set_segment_speed(2, 2.0);
+        assert!((proj.output_duration_sec() - 9.0).abs() < 1e-4);
+        // Clamps extreme speeds
+        proj.set_segment_speed(2, 100.0);
+        assert_eq!(proj.segments[2].speed, 4.0);
+        proj.set_segment_speed(2, 0.01);
+        assert_eq!(proj.segments[2].speed, 0.25);
+        proj.set_segment_speed(2, 2.0);
+
+        // next_kept_time skips cut segment [5..12] and handles boundaries cleanly
+        assert_eq!(proj.next_kept_time(-1.0), Some(0.0));
+        assert_eq!(proj.next_kept_time(0.0), Some(0.0));
+        assert_eq!(proj.next_kept_time(2.5), Some(2.5));
+        assert_eq!(proj.next_kept_time(5.0), Some(12.0));
+        assert_eq!(proj.next_kept_time(8.5), Some(12.0));
+        assert_eq!(proj.next_kept_time(12.0), Some(12.0));
+        assert_eq!(proj.next_kept_time(19.9), Some(19.9));
+        assert_eq!(proj.next_kept_time(20.0), None);
+        assert_eq!(proj.next_kept_time(25.0), None);
+        assert_eq!(proj.next_kept_time(f32::NAN), None);
+
+        // Delete disabled middle segment succeeds; remaining kept segments still 2
+        assert!(proj.delete_segment(1));
+        assert_eq!(proj.segments.len(), 2);
+        assert_eq!(proj.kept_segments().len(), 2);
+
+        // Delete first enabled segment succeeds (1 enabled segment remains)
+        assert!(proj.delete_segment(0));
+        assert_eq!(proj.segments.len(), 1);
+
+        // Cannot delete or disable the final remaining enabled segment
+        assert!(!proj.delete_segment(0));
+        assert!(!proj.toggle_segment_enabled(0));
+    }
+
+    #[test]
+    fn clip_nle_project_sanitize_and_json_roundtrip() {
+        let mut proj = ClipNleProject {
+            segments: vec![
+                ClipSegment {
+                    start_sec: -5.0,
+                    end_sec: 0.02, // too short (< 0.05s) -> pruned
+                    speed: 10.0,
+                    enabled: true,
+                },
+                ClipSegment {
+                    start_sec: 4.0,
+                    end_sec: 50.0, // clamped to 10.0
+                    speed: 0.1,    // clamped to 0.25
+                    enabled: false,
+                },
+                ClipSegment {
+                    start_sec: 1.0,
+                    end_sec: 3.0,
+                    speed: f32::NAN, // default 1.0
+                    enabled: false,
+                },
+            ],
+            audio_mix: ClipAudioMix {
+                game_volume: 5.0,
+                mic_volume: -1.0,
+                mute_game: false,
+                mute_mic: true,
+                fade_in_sec: 12.0,
+                fade_out_sec: f32::NAN,
+            },
+            aspect_mode: ClipAspectMode::Vertical9x16Crop,
+            crop_x_offset: 3.5,
+            video_fade_in_sec: -2.0,
+            video_fade_out_sec: 9.0,
+            bookmarks: vec![
+                ClipBookmark {
+                    time_sec: 15.0,
+                    label: "Late".into(),
+                },
+                ClipBookmark {
+                    time_sec: 2.0,
+                    label: "Early".into(),
+                },
+            ],
+        };
+
+        proj.sanitize(10.0);
+
+        // Sorted & pruned segments, with first auto-re-enabled since none were enabled
+        assert_eq!(proj.segments.len(), 2);
+        assert_eq!(proj.segments[0].start_sec, 1.0);
+        assert_eq!(proj.segments[0].end_sec, 3.0);
+        assert_eq!(proj.segments[0].speed, 1.0);
+        assert!(proj.segments[0].enabled);
+        assert_eq!(proj.segments[1].start_sec, 4.0);
+        assert_eq!(proj.segments[1].end_sec, 10.0);
+        assert_eq!(proj.segments[1].speed, 0.25);
+
+        assert_eq!(proj.audio_mix.game_volume, 2.0);
+        assert_eq!(proj.audio_mix.mic_volume, 0.0);
+        assert_eq!(proj.audio_mix.fade_in_sec, 5.0);
+        assert_eq!(proj.audio_mix.fade_out_sec, 0.0);
+        assert_eq!(proj.crop_x_offset, 1.0);
+        assert_eq!(proj.video_fade_in_sec, 0.0);
+        assert_eq!(proj.video_fade_out_sec, 5.0);
+
+        // Bookmarks clamped and sorted chronologically
+        assert_eq!(proj.bookmarks.len(), 2);
+        assert_eq!(proj.bookmarks[0].time_sec, 2.0);
+        assert_eq!(proj.bookmarks[0].label, "Early");
+        assert_eq!(proj.bookmarks[1].time_sec, 10.0);
+        assert_eq!(proj.bookmarks[1].label, "Late");
+
+        // JSON roundtrip & partial JSON defaults
+        let json = serde_json::to_string(&proj).unwrap();
+        let back: ClipNleProject = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, proj);
+
+        let mut empty: ClipNleProject = serde_json::from_str("{}").unwrap();
+        empty.sanitize(15.0);
+        assert!(empty.is_identity(15.0));
     }
 }

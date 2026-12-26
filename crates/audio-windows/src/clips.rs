@@ -100,6 +100,9 @@ pub struct SavedClipInfo {
     pub modified_epoch: u64,
     pub thumb_path: Option<String>,
     pub is_discord_compressed: bool,
+    pub game_name: String,
+    pub has_separate_tracks: bool,
+    pub bookmarks: Vec<audio_core::ClipBookmark>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -114,6 +117,11 @@ pub struct ClipsRuntimeState {
     pub gpu_adapter_name: String,
     pub last_error: String,
     pub last_saved_path: String,
+    pub active_game: String,
+    pub paused_no_game: bool,
+    pub codec_label: String,
+    pub bookmark_count: usize,
+    pub separate_tracks_active: bool,
 }
 
 /// Dynamic GPU encoder cache keyed by normalized preference (`"auto"`, `"nvenc"`, `"amf"`, `"qsv"`, `"cpu"`).
@@ -1032,7 +1040,18 @@ impl ClipRecorder {
             gpu_adapter_name: sh.gpu_adapter_name.clone(),
             last_error: sh.last_error.clone(),
             last_saved_path: sh.last_saved_path.clone(),
+            active_game: String::new(),
+            paused_no_game: false,
+            codec_label: String::new(),
+            bookmark_count: 0,
+            separate_tracks_active: false,
         }
+    }
+
+    /// Records a highlight bookmark at the current replay buffer position.
+    pub fn add_bookmark(&self, label: Option<String>) -> Result<audio_core::ClipBookmark, String> {
+        let _ = label;
+        Err("Not implemented yet".into())
     }
 
     /// Snapshots the rolling GPU replay buffer into a permanent MP4 in < 0.3s (stream copy, zero re-encoding).
@@ -2179,6 +2198,9 @@ fn inspect_clip_file_with_tools(
             modified_epoch,
             thumb_path,
             is_discord_compressed,
+            game_name: String::new(),
+            has_separate_tracks: false,
+            bookmarks: Vec::new(),
         },
         cache_dirty,
     )
