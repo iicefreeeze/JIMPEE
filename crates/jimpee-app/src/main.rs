@@ -354,6 +354,8 @@ struct JimpeeApp {
     clip_recorder: Arc<ClipRecorder>,
     clip_video_player: Option<ClipVideoPlayer>,
     clip_video_frame_seq: u64,
+    clip_video_seg_end: f32,
+    clip_video_had_frame: bool,
     clip_seek_gen: Arc<AtomicU64>,
     clip_audio_mix_gen: Arc<AtomicU64>,
     clip_seek_slot: Arc<Mutex<Option<(String, f32, u64)>>>,
@@ -801,6 +803,8 @@ impl JimpeeApp {
             clip_recorder,
             clip_video_player: None,
             clip_video_frame_seq: 0,
+            clip_video_seg_end: 0.0,
+            clip_video_had_frame: false,
             clip_seek_gen: Arc::new(AtomicU64::new(0)),
             clip_audio_mix_gen: Arc::new(AtomicU64::new(0)),
             clip_seek_slot: Arc::new(Mutex::new(None)),
@@ -1014,6 +1018,8 @@ impl JimpeeApp {
     }
 
     fn stop_clip_video_player_async(&mut self) {
+        self.clip_video_had_frame = false;
+        self.clip_video_seg_end = 0.0;
         if let Some(vp) = self.clip_video_player.take() {
             let _ = std::thread::Builder::new()
                 .name("jimpee-clip-vp-drop".into())
@@ -1101,7 +1107,13 @@ impl JimpeeApp {
             .nle
             .segments
             .iter()
-            .find(|s| s.enabled && start_t >= s.start_sec - 0.01 && start_t < s.end_sec)
+            .find(|s| s.enabled && start_t >= s.start_sec && start_t < s.end_sec)
+            .or_else(|| {
+                ed.nle
+                    .segments
+                    .iter()
+                    .find(|s| s.enabled && start_t >= s.start_sec - 1e-4 && start_t < s.end_sec)
+            })
             .map(|s| s.end_sec)
             .unwrap_or(ed.media.duration_sec.max(start_t + 0.1));
 
@@ -1118,6 +1130,8 @@ impl JimpeeApp {
         self.stop_clip_video_player_async();
         self.studio_preview.stop();
         self.clip_video_frame_seq = 0;
+        self.clip_video_seg_end = seg_end;
+        self.clip_video_had_frame = false;
         self.clip_video_player = Some(ClipVideoPlayer::start(path.clone(), start_t, seg_end));
 
         if !audio.is_empty() {
@@ -1873,6 +1887,10 @@ impl eframe::App for JimpeeApp {
             let mut jump_to: Option<f32> = None;
             let mut stop_now = false;
 
+            if maybe_frame.is_some() {
+                self.clip_video_had_frame = true;
+            }
+
             if let Some(ed) = &mut self.clips_ui.editor {
                 ed.playhead_sec = playhead;
                 if let Some(frame) = maybe_frame {
@@ -1891,14 +1909,21 @@ impl eframe::App for JimpeeApp {
                             stop_now = true;
                         }
                     }
-                } else {
-                    // Current kept segment finished — seamlessly hop over any cut gap to next kept segment
-                    if let Some(next_t) = ed.nle.next_kept_time(playhead + 0.03) {
+                } else if !self.clip_video_had_frame {
+                    // Stream exited before producing any frame (decode error / early EOF) — never loop
+                    ed.is_playing = false;
+                    stop_now = true;
+                } else if let Some(next_t) = ed.nle.next_kept_time(self.clip_video_seg_end) {
+                    // Advance strictly past the finished segment to the exact start of the next kept segment
+                    if next_t >= self.clip_video_seg_end - 1e-4 {
                         jump_to = Some(next_t);
                     } else {
                         ed.is_playing = false;
                         stop_now = true;
                     }
+                } else {
+                    ed.is_playing = false;
+                    stop_now = true;
                 }
             } else if !playing {
                 stop_now = true;
