@@ -623,6 +623,67 @@ fn clamp_fade_pair(mut fade_in: f32, mut fade_out: f32, out_dur: f32) -> (f32, f
     (fade_in, fade_out)
 }
 
+/// Appends aspect-ratio scaling/cropping stages to `chains` and updates `v_cur`.
+/// Shared by both audio+video and video-only NLE filtergraphs so dimensions and crop offsets are
+/// always even and strictly within `[0, iw]` / `[0, ih]` even when source dimensions are unknown.
+fn append_aspect_filter(
+    chains: &mut Vec<String>,
+    v_cur: &mut String,
+    project: &ClipNleProject,
+    target_height: Option<u32>,
+    src_w: u32,
+    src_h: u32,
+) {
+    match project.aspect_mode {
+        ClipAspectMode::Original => {
+            if let Some(h) = target_height {
+                let h_even = (h & !1).max(2);
+                chains.push(format!(
+                    "{v_cur}scale=-2:'max(2,trunc(min({h_even},ih)/2)*2)':flags=lanczos[vasp]"
+                ));
+                *v_cur = "[vasp]".to_string();
+            }
+        }
+        ClipAspectMode::Vertical9x16Blur => {
+            let (tw, th) = vertical_target_dimensions(target_height);
+            let fg_scale = if src_w > 0 && src_h > src_w {
+                format!(
+                    "scale={tw}:{th}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
+                )
+            } else {
+                format!("scale={tw}:-2:flags=lanczos")
+            };
+            chains.push(format!("{v_cur}split=2[vbg_in][vfg_in]"));
+            chains.push(format!(
+                "[vbg_in]scale={tw}:{th}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop={tw}:{th},boxblur=20:5[vbg]"
+            ));
+            chains.push(format!("[vfg_in]{fg_scale}[vfg]"));
+            chains.push("[vbg][vfg]overlay=(W-w)/2:(H-h)/2[vasp]".to_string());
+            *v_cur = "[vasp]".to_string();
+        }
+        ClipAspectMode::Vertical9x16Crop => {
+            let (tw, th) = vertical_target_dimensions(target_height);
+            let pan = normalize_zero(clamp_finite(project.crop_x_offset, -1.0, 1.0, 0.0));
+            let is_taller_than_9x16 =
+                src_w > 0 && src_h > 0 && (src_w as u64) * 16 < (src_h as u64) * 9;
+            if is_taller_than_9x16 {
+                let crop_w = "max(2,trunc(iw/2)*2)";
+                let crop_h = "max(2,trunc(min(ih,iw*16/9)/2)*2)";
+                chains.push(format!(
+                    "{v_cur}crop='{crop_w}':'{crop_h}':0:'max(0,trunc((ih-{crop_h})*0.5))',scale={tw}:{th}:flags=lanczos[vasp]"
+                ));
+            } else {
+                let crop_w = "max(2,trunc(min(iw,ih*9/16)/2)*2)";
+                let crop_h = "max(2,trunc(ih/2)*2)";
+                chains.push(format!(
+                    "{v_cur}crop='{crop_w}':'{crop_h}':'max(0,trunc((iw-{crop_w})*(0.5+0.5*{pan:.4})))':0,scale={tw}:{th}:flags=lanczos[vasp]"
+                ));
+            }
+            *v_cur = "[vasp]".to_string();
+        }
+    }
+}
+
 /// Builds `(filter_complex, video_out_label, audio_out_label)` for full multi-segment NLE export,
 /// supporting per-segment trims & speeds (`0.25x..4.0x`), 3-track Game+Mic vs legacy single-track
 /// audio mixing, `Original` / `Vertical9x16Blur` / `Vertical9x16Crop` aspect transforms, video &
@@ -713,45 +774,14 @@ pub fn build_nle_filter_complex(
     };
 
     // Aspect ratio transform on video
-    match project.aspect_mode {
-        ClipAspectMode::Original => {
-            if let Some(h) = target_height {
-                chains.push(format!("{v_cur}scale=-2:'min({h},ih)':flags=lanczos[vasp]"));
-                v_cur = "[vasp]".to_string();
-            }
-        }
-        ClipAspectMode::Vertical9x16Blur => {
-            let (tw, th) = vertical_target_dimensions(target_height);
-            let fg_scale = if src_w > 0 && src_h > src_w {
-                format!("scale={tw}:{th}:force_original_aspect_ratio=decrease:flags=lanczos")
-            } else {
-                format!("scale={tw}:-2:flags=lanczos")
-            };
-            chains.push(format!("{v_cur}split=2[vbg_in][vfg_in]"));
-            chains.push(format!(
-                "[vbg_in]scale={tw}:{th}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop={tw}:{th},boxblur=20:5[vbg]"
-            ));
-            chains.push(format!("[vfg_in]{fg_scale}[vfg]"));
-            chains.push("[vbg][vfg]overlay=(W-w)/2:(H-h)/2[vasp]".to_string());
-            v_cur = "[vasp]".to_string();
-        }
-        ClipAspectMode::Vertical9x16Crop => {
-            let (tw, th) = vertical_target_dimensions(target_height);
-            let pan = normalize_zero(clamp_finite(project.crop_x_offset, -1.0, 1.0, 0.0));
-            let is_taller_than_9x16 =
-                src_w > 0 && src_h > 0 && (src_w as u64) * 16 < (src_h as u64) * 9;
-            if is_taller_than_9x16 {
-                chains.push(format!(
-                    "{v_cur}crop=iw:trunc(iw*16/9/2)*2:0:trunc((ih-trunc(iw*16/9/2)*2)*0.5),scale={tw}:{th}:flags=lanczos[vasp]"
-                ));
-            } else {
-                chains.push(format!(
-                    "{v_cur}crop=trunc(ih*9/16/2)*2:ih:trunc((iw-trunc(ih*9/16/2)*2)*(0.5+0.5*{pan:.4})):0,scale={tw}:{th}:flags=lanczos[vasp]"
-                ));
-            }
-            v_cur = "[vasp]".to_string();
-        }
-    }
+    append_aspect_filter(
+        &mut chains,
+        &mut v_cur,
+        project,
+        target_height,
+        src_w,
+        src_h,
+    );
 
     // Video fades
     let (v_fi, v_fo) = clamp_fade_pair(
@@ -839,45 +869,14 @@ fn build_nle_video_only_filter_complex(
         "[vcat]".to_string()
     };
 
-    match project.aspect_mode {
-        ClipAspectMode::Original => {
-            if let Some(h) = target_height {
-                chains.push(format!("{v_cur}scale=-2:'min({h},ih)':flags=lanczos[vasp]"));
-                v_cur = "[vasp]".to_string();
-            }
-        }
-        ClipAspectMode::Vertical9x16Blur => {
-            let (tw, th) = vertical_target_dimensions(target_height);
-            let fg_scale = if src_w > 0 && src_h > src_w {
-                format!("scale={tw}:{th}:force_original_aspect_ratio=decrease:flags=lanczos")
-            } else {
-                format!("scale={tw}:-2:flags=lanczos")
-            };
-            chains.push(format!("{v_cur}split=2[vbg_in][vfg_in]"));
-            chains.push(format!(
-                "[vbg_in]scale={tw}:{th}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop={tw}:{th},boxblur=20:5[vbg]"
-            ));
-            chains.push(format!("[vfg_in]{fg_scale}[vfg]"));
-            chains.push("[vbg][vfg]overlay=(W-w)/2:(H-h)/2[vasp]".to_string());
-            v_cur = "[vasp]".to_string();
-        }
-        ClipAspectMode::Vertical9x16Crop => {
-            let (tw, th) = vertical_target_dimensions(target_height);
-            let pan = normalize_zero(clamp_finite(project.crop_x_offset, -1.0, 1.0, 0.0));
-            let is_taller_than_9x16 =
-                src_w > 0 && src_h > 0 && (src_w as u64) * 16 < (src_h as u64) * 9;
-            if is_taller_than_9x16 {
-                chains.push(format!(
-                    "{v_cur}crop=iw:trunc(iw*16/9/2)*2:0:trunc((ih-trunc(iw*16/9/2)*2)*0.5),scale={tw}:{th}:flags=lanczos[vasp]"
-                ));
-            } else {
-                chains.push(format!(
-                    "{v_cur}crop=trunc(ih*9/16/2)*2:ih:trunc((iw-trunc(ih*9/16/2)*2)*(0.5+0.5*{pan:.4})):0,scale={tw}:{th}:flags=lanczos[vasp]"
-                ));
-            }
-            v_cur = "[vasp]".to_string();
-        }
-    }
+    append_aspect_filter(
+        &mut chains,
+        &mut v_cur,
+        project,
+        target_height,
+        src_w,
+        src_h,
+    );
 
     let (v_fi, v_fo) = clamp_fade_pair(
         project.video_fade_in_sec,
@@ -1592,6 +1591,100 @@ fn run_nle_ffmpeg_encode(
     Ok(())
 }
 
+/// Runs an NLE encode with automatic fallback from any hardware codec to `libx264`.
+#[allow(clippy::too_many_arguments)]
+fn run_nle_encode_with_hw_fallback(
+    ffmpeg: &Path,
+    clip_path: &str,
+    project: &ClipNleProject,
+    track_info: &ClipTrackInfo,
+    active_codec: &mut String,
+    target_height: Option<u32>,
+    video_bitrate_kbps: Option<u32>,
+    maxrate_kbps: Option<u32>,
+    audio_kbps: u32,
+    tmp_out: &Path,
+) -> Result<(), String> {
+    let first_res = run_nle_ffmpeg_encode(
+        ffmpeg,
+        clip_path,
+        project,
+        track_info,
+        active_codec,
+        target_height,
+        video_bitrate_kbps,
+        maxrate_kbps,
+        audio_kbps,
+        tmp_out,
+    );
+    if first_res.is_err() && is_hardware_codec(active_codec) {
+        *active_codec = "libx264".to_string();
+        run_nle_ffmpeg_encode(
+            ffmpeg,
+            clip_path,
+            project,
+            track_info,
+            active_codec,
+            target_height,
+            video_bitrate_kbps,
+            maxrate_kbps,
+            audio_kbps,
+            tmp_out,
+        )
+    } else {
+        first_res
+    }
+}
+
+/// Atomically replaces `dst` with `src` only if `src` exists and has `len > 0`.
+fn replace_temp_if_non_empty(src: &Path, dst: &Path) -> bool {
+    let non_empty = fs::metadata(src).is_ok_and(|m| m.len() > 0);
+    if !non_empty {
+        return false;
+    }
+    fs::rename(src, dst).is_ok()
+}
+
+/// Encodes a size-cap retry into an isolated `TempFileGuard` (with HW -> `libx264` fallback)
+/// and atomically swaps it into `primary_tmp` only on success with `size > 0`, ensuring a failed
+/// retry can never truncate or corrupt a previously succeeded export.
+#[allow(clippy::too_many_arguments)]
+fn run_nle_retry_into_temp(
+    ffmpeg: &Path,
+    clip_path: &str,
+    project: &ClipNleProject,
+    track_info: &ClipTrackInfo,
+    active_codec: &mut String,
+    target_height: Option<u32>,
+    video_bitrate_kbps: Option<u32>,
+    maxrate_kbps: Option<u32>,
+    audio_kbps: u32,
+    out_dir: &Path,
+    stem: &str,
+    primary_tmp: &Path,
+) -> bool {
+    let mut retry_guard =
+        TempFileGuard::new(out_dir.join(format!(".{stem}_nle_retry_{}.tmp.mp4", next_unique_id())));
+    let res = run_nle_encode_with_hw_fallback(
+        ffmpeg,
+        clip_path,
+        project,
+        track_info,
+        active_codec,
+        target_height,
+        video_bitrate_kbps,
+        maxrate_kbps,
+        audio_kbps,
+        retry_guard.path(),
+    );
+    if res.is_ok() && replace_temp_if_non_empty(retry_guard.path(), primary_tmp) {
+        retry_guard.disarm();
+        true
+    } else {
+        false
+    }
+}
+
 /// Exports a full multi-segment NLE project to MP4 with speed ramps, multi-track Game+Mic audio
 /// mixing, 9:16 vertical blur/crop formatting, fades, HEVC/AV1/H.264 GPU encoding (with automatic
 /// fallback), and optional Discord tier size-budget enforcement.
@@ -1637,35 +1730,18 @@ pub fn export_nle_clip(
 
     match tier {
         Some(DiscordTier::NitroOriginal) => {
-            let first_res = run_nle_ffmpeg_encode(
+            run_nle_encode_with_hw_fallback(
                 &ffmpeg,
                 clip_path,
                 &sanitized,
                 &track_info,
-                &active_codec,
+                &mut active_codec,
                 None,
                 None,
                 None,
                 192,
                 tmp_guard.path(),
-            );
-            if first_res.is_err() && is_hardware_codec(&active_codec) {
-                active_codec = "libx264".to_string();
-                run_nle_ffmpeg_encode(
-                    &ffmpeg,
-                    clip_path,
-                    &sanitized,
-                    &track_info,
-                    &active_codec,
-                    None,
-                    None,
-                    None,
-                    192,
-                    tmp_guard.path(),
-                )?;
-            } else {
-                first_res?;
-            }
+            )?;
 
             // Enforce 500 MB Discord Nitro cap if a long HQ export ever exceeds it.
             let limit_bytes =
@@ -1678,16 +1754,18 @@ pub fn export_nle_clip(
                         14_000,
                     ) {
                         plan.max_kbps = ((plan.video_kbps as f32) * 1.02).round() as u32;
-                        let _ = run_nle_ffmpeg_encode(
+                        let _ = run_nle_retry_into_temp(
                             &ffmpeg,
                             clip_path,
                             &sanitized,
                             &track_info,
-                            &active_codec,
+                            &mut active_codec,
                             plan.max_height,
                             Some(plan.video_kbps),
                             Some(plan.max_kbps),
                             plan.audio_kbps,
+                            &out_dir,
+                            stem,
                             tmp_guard.path(),
                         );
                     }
@@ -1698,37 +1776,20 @@ pub fn export_nle_clip(
             let mut plan = compute_discord_bitrate_plan(out_dur, t.target_mib(), 14_000)?;
             let limit_bytes = ((t.limit_mb() as f64) * 1024.0 * 1024.0) as u64 - 32_768;
 
-            let first_res = run_nle_ffmpeg_encode(
+            run_nle_encode_with_hw_fallback(
                 &ffmpeg,
                 clip_path,
                 &sanitized,
                 &track_info,
-                &active_codec,
+                &mut active_codec,
                 plan.max_height,
                 Some(plan.video_kbps),
                 Some(plan.max_kbps),
                 plan.audio_kbps,
                 tmp_guard.path(),
-            );
-            if first_res.is_err() && is_hardware_codec(&active_codec) {
-                active_codec = "libx264".to_string();
-                run_nle_ffmpeg_encode(
-                    &ffmpeg,
-                    clip_path,
-                    &sanitized,
-                    &track_info,
-                    &active_codec,
-                    plan.max_height,
-                    Some(plan.video_kbps),
-                    Some(plan.max_kbps),
-                    plan.audio_kbps,
-                    tmp_guard.path(),
-                )?;
-            } else {
-                first_res?;
-            }
+            )?;
 
-            // Strict post-encode size verification with automatic 0.85x bitrate retry if oversized.
+            // Strict post-encode size verification with isolated 0.85x bitrate retry if oversized.
             for _ in 0..2 {
                 let Ok(meta) = fs::metadata(tmp_guard.path()) else {
                     break;
@@ -1751,51 +1812,42 @@ pub fn export_nle_clip(
                 } else if retry_video < 900 {
                     plan.max_height = Some(480);
                 }
-                let _ = run_nle_ffmpeg_encode(
+                if !run_nle_retry_into_temp(
                     &ffmpeg,
                     clip_path,
                     &sanitized,
                     &track_info,
-                    &active_codec,
+                    &mut active_codec,
                     plan.max_height,
                     Some(plan.video_kbps),
                     Some(plan.max_kbps),
                     plan.audio_kbps,
+                    &out_dir,
+                    stem,
                     tmp_guard.path(),
-                );
+                ) {
+                    break;
+                }
             }
         }
         None => {
-            let first_res = run_nle_ffmpeg_encode(
+            run_nle_encode_with_hw_fallback(
                 &ffmpeg,
                 clip_path,
                 &sanitized,
                 &track_info,
-                &active_codec,
+                &mut active_codec,
                 None,
                 None,
                 None,
                 192,
                 tmp_guard.path(),
-            );
-            if first_res.is_err() && is_hardware_codec(&active_codec) {
-                active_codec = "libx264".to_string();
-                run_nle_ffmpeg_encode(
-                    &ffmpeg,
-                    clip_path,
-                    &sanitized,
-                    &track_info,
-                    &active_codec,
-                    None,
-                    None,
-                    None,
-                    192,
-                    tmp_guard.path(),
-                )?;
-            } else {
-                first_res?;
-            }
+            )?;
         }
+    }
+
+    if !fs::metadata(tmp_guard.path()).is_ok_and(|m| m.len() > 0) {
+        return Err("Exported MP4 file was empty after encoding.".into());
     }
 
     fs::rename(tmp_guard.path(), &out_path)
@@ -1993,20 +2045,57 @@ mod tests {
         assert!(fc_720.contains("crop=720:1280,boxblur=20:5[vbg]"));
         assert!(fc_720.contains("[vfg_in]scale=720:-2:flags=lanczos[vfg]"));
 
-        // Vertical9x16Crop pan clamping (-2.5 -> -1.0, +3.0 -> +1.0)
+        // Vertical9x16Crop pan clamping (-2.5 -> -1.0, +3.0 -> +1.0) with safe min/max guards
         let mut crop_proj = ClipNleProject::new_full(10.0);
         crop_proj.aspect_mode = ClipAspectMode::Vertical9x16Crop;
         crop_proj.crop_x_offset = -2.5;
         let (fc_left, _, _) = build_nle_filter_complex(&crop_proj, false, None, 1920, 1080);
         assert!(fc_left.contains(
-            "crop=trunc(ih*9/16/2)*2:ih:trunc((iw-trunc(ih*9/16/2)*2)*(0.5+0.5*-1.0000)):0,scale=1080:1920:flags=lanczos[vasp]"
+            "crop='max(2,trunc(min(iw,ih*9/16)/2)*2)':'max(2,trunc(ih/2)*2)':'max(0,trunc((iw-max(2,trunc(min(iw,ih*9/16)/2)*2))*(0.5+0.5*-1.0000)))':0,scale=1080:1920:flags=lanczos[vasp]"
         ));
 
         crop_proj.crop_x_offset = 3.0;
-        let (fc_right, _, _) = build_nle_filter_complex(&crop_proj, false, Some(720), 1920, 1080);
+        let (fc_right, _, _) = build_nle_filter_complex(&crop_proj, false, Some(720), 0, 0);
         assert!(fc_right.contains(
-            "crop=trunc(ih*9/16/2)*2:ih:trunc((iw-trunc(ih*9/16/2)*2)*(0.5+0.5*1.0000)):0,scale=720:1280:flags=lanczos[vasp]"
+            "crop='max(2,trunc(min(iw,ih*9/16)/2)*2)':'max(2,trunc(ih/2)*2)':'max(0,trunc((iw-max(2,trunc(min(iw,ih*9/16)/2)*2))*(0.5+0.5*1.0000)))':0,scale=720:1280:flags=lanczos[vasp]"
         ));
+
+        // Taller-than-9:16 source crops height safely without negative y offset
+        let (fc_tall, _, _) = build_nle_filter_complex(&crop_proj, false, None, 720, 1600);
+        assert!(fc_tall.contains(
+            "crop='max(2,trunc(iw/2)*2)':'max(2,trunc(min(ih,iw*16/9)/2)*2)':0:'max(0,trunc((ih-max(2,trunc(min(ih,iw*16/9)/2)*2))*0.5))',scale=1080:1920:flags=lanczos[vasp]"
+        ));
+
+        // Original with target_height always forces even output height (even when ih is odd)
+        let orig_proj = ClipNleProject::new_full(10.0);
+        let (fc_orig, v_orig, _) =
+            build_nle_filter_complex(&orig_proj, false, Some(721), 1920, 1080);
+        assert_eq!(v_orig, "[vasp]");
+        assert!(fc_orig.contains("scale=-2:'max(2,trunc(min(720,ih)/2)*2)':flags=lanczos[vasp]"));
+    }
+
+    #[test]
+    fn replace_temp_if_non_empty_preserves_valid_primary_on_empty_or_missing_retry() {
+        let dir = std::env::temp_dir().join(format!("jimpee_nle_retry_{}", next_unique_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let primary = dir.join("primary.tmp.mp4");
+        let empty_retry = dir.join("empty.tmp.mp4");
+        let missing_retry = dir.join("missing.tmp.mp4");
+        let good_retry = dir.join("good.tmp.mp4");
+
+        fs::write(&primary, b"valid-first-encode").unwrap();
+        fs::write(&empty_retry, b"").unwrap();
+        fs::write(&good_retry, b"smaller-retry-encode").unwrap();
+
+        assert!(!replace_temp_if_non_empty(&empty_retry, &primary));
+        assert!(!replace_temp_if_non_empty(&missing_retry, &primary));
+        assert_eq!(fs::read(&primary).unwrap(), b"valid-first-encode");
+
+        assert!(replace_temp_if_non_empty(&good_retry, &primary));
+        assert_eq!(fs::read(&primary).unwrap(), b"smaller-retry-encode");
+        assert!(!good_retry.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
