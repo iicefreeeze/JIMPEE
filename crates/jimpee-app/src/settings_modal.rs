@@ -466,7 +466,7 @@ pub fn render_settings_modal(
                         .num_columns(2)
                         .spacing([14.0, 6.0])
                         .show(ui, |ui| {
-                            let rows: [(&str, &mut String); 7] = [
+                            let rows: [(&str, &mut String); 8] = [
                                 ("ChatMix -> Game", &mut config.hotkeys.chatmix_game),
                                 ("ChatMix -> Chat", &mut config.hotkeys.chatmix_chat),
                                 ("Toggle Mic Mute", &mut config.hotkeys.mic_mute),
@@ -474,6 +474,7 @@ pub fn render_settings_modal(
                                 ("Toggle Streamer Mode", &mut config.hotkeys.streamer_mode),
                                 ("Stop Soundboard", &mut config.soundboard.stop_hotkey),
                                 ("Save Instant Replay Clip", &mut config.clips.save_hotkey),
+                                ("Drop Clip Bookmark", &mut config.clips.bookmark_hotkey),
                             ];
                             for (label, field) in rows {
                                 ui.label(RichText::new(label).size(11.5).color(TEXT_SECONDARY));

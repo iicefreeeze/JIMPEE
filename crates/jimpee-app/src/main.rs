@@ -22,15 +22,16 @@ use audio_windows::{
     check_driver_status, check_for_updates, check_mic_apo_status, check_studio_tools,
     clips_output_dir, collect_diagnostics, copy_file_to_clipboard, default_physical_capture_device,
     default_physical_render_device, delete_clip_file, download_and_apply_update,
-    download_youtube_media, export_clip_for_discord_tier, export_clip_for_soundboard,
-    export_clip_mp3, extract_preview_frame_rgb, find_process_main_hwnd, install_mic_apo,
-    install_studio_tools, install_virtual_drivers, is_start_with_windows_enabled,
-    list_audio_devices, list_audio_sessions, list_saved_clips, load_clip_for_editor,
+    download_youtube_media, export_clip_for_soundboard, export_clip_mp3, export_nle_clip,
+    extract_preview_frame_rgb, find_process_main_hwnd, install_mic_apo, install_studio_tools,
+    install_virtual_drivers, is_start_with_windows_enabled, list_audio_devices,
+    list_audio_sessions, list_saved_clips, load_clip_for_editor, load_clip_sidecar,
     load_local_media, open_clip_in_player, open_url_in_browser, pick_cookies_txt_file,
-    pick_sound_files, pick_studio_media_file, post_close_window, restore_and_focus_window,
-    reveal_clip_in_explorer, saved_cookies_txt_path, set_process_audio_endpoint,
-    set_start_with_windows, start_native_file_drag, sync_session_volumes, uninstall_mic_apo,
-    windows_boot_unix_secs, AudioEngine, ClipEditorMedia, ClipRecorder, ClipVideoPlayer,
+    pick_sound_files, pick_studio_media_file, post_close_window, probe_clip_tracks,
+    render_nle_preview_audio, restore_and_focus_window, reveal_clip_in_explorer, save_clip_sidecar,
+    saved_cookies_txt_path, set_process_audio_endpoint, set_start_with_windows,
+    start_native_file_drag, sync_session_volumes, uninstall_mic_apo, windows_boot_unix_secs,
+    AudioEngine, ClipEditorMedia, ClipRecorder, ClipSidecarMeta, ClipTrackInfo, ClipVideoPlayer,
     ClipsRuntimeState, DiagnosticSnapshot, DiscordTier, GlobalHotkeyManager, HotkeyAction,
     LoadedStudioMedia, RgbFrame, SavedClipInfo, SingleInstanceGuard, SingleInstanceStatus,
     SoundboardPlayer, SoundboardRuntimeState, StudioEditParams, StudioLoopbackRecorder,
@@ -124,14 +125,25 @@ enum SoundboardTab {
 enum ClipsBgMsg {
     GalleryLoaded(Vec<SavedClipInfo>),
     ClipSaved(SavedClipInfo),
-    EditorLoaded(ClipEditorMedia),
+    EditorLoaded {
+        media: ClipEditorMedia,
+        track_info: ClipTrackInfo,
+        sidecar: ClipSidecarMeta,
+    },
     PreviewFrame {
         gen_id: u64,
         frame: RgbFrame,
     },
-    DiscordReady {
+    PreviewAudioRendered {
+        gen_id: u64,
+        samples: Vec<f32>,
+    },
+    PreviewAudioFailed {
+        gen_id: u64,
+    },
+    NleExportReady {
         clip: SavedClipInfo,
-        tier: DiscordTier,
+        tier: Option<DiscordTier>,
     },
     ToolsReady {
         status: StudioToolsStatus,
@@ -343,6 +355,7 @@ struct JimpeeApp {
     clip_video_player: Option<ClipVideoPlayer>,
     clip_video_frame_seq: u64,
     clip_seek_gen: Arc<AtomicU64>,
+    clip_audio_mix_gen: Arc<AtomicU64>,
     clip_seek_slot: Arc<Mutex<Option<(String, f32, u64)>>>,
     clip_seek_tx: Option<mpsc::SyncSender<()>>,
     hotkeys: Option<GlobalHotkeyManager>,
@@ -789,6 +802,7 @@ impl JimpeeApp {
             clip_video_player: None,
             clip_video_frame_seq: 0,
             clip_seek_gen: Arc::new(AtomicU64::new(0)),
+            clip_audio_mix_gen: Arc::new(AtomicU64::new(0)),
             clip_seek_slot: Arc::new(Mutex::new(None)),
             clip_seek_tx: None,
             hotkeys,
@@ -892,6 +906,30 @@ impl JimpeeApp {
                     return;
                 }
                 HotkeyAction::ClipBookmark => {
+                    let rec = clip_recorder.clone();
+                    let cq = clips_bg_queue.clone();
+                    let ctx_c = ctx.clone();
+                    let hid_c = window_hidden.clone();
+                    let min_c = window_minimized.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("jimpee-hotkey-clip-bookmark".into())
+                        .spawn(move || {
+                            match rec.add_bookmark(None) {
+                                Ok(bm) => {
+                                    let lbl = if bm.label.is_empty() {
+                                        "Highlight".to_string()
+                                    } else {
+                                        bm.label
+                                    };
+                                    cq.lock().push(ClipsBgMsg::Status(format!(
+                                        "★ Bookmark '{lbl}' dropped at {:.1}s!",
+                                        bm.time_sec
+                                    )));
+                                }
+                                Err(e) => cq.lock().push(ClipsBgMsg::Error(e)),
+                            }
+                            wake_ui_if_visible(&ctx_c, &hid_c, &min_c);
+                        });
                     return;
                 }
                 HotkeyAction::PlaySoundClip(clip_id) => {
@@ -983,6 +1021,134 @@ impl JimpeeApp {
         }
     }
 
+    fn save_editor_sidecar_async(&mut self) {
+        let Some(ed) = self.clips_ui.editor.as_ref() else {
+            return;
+        };
+        let path = ed.media.path.clone();
+        let meta = ed.build_sidecar();
+        if let Some(card) = self.clips_ui.clips.iter_mut().find(|c| c.path == path) {
+            card.bookmarks = meta.bookmarks.clone();
+            card.has_separate_tracks = meta.has_separate_tracks;
+        }
+        let _ = std::thread::Builder::new()
+            .name("jimpee-clip-sidecar-save".into())
+            .spawn(move || {
+                if let Err(e) = save_clip_sidecar(&path, &meta) {
+                    log::debug!("Clip sidecar auto-save skipped for {path}: {e}");
+                }
+            });
+    }
+
+    fn request_nle_preview_audio(&mut self, ctx: &egui::Context) {
+        let Some(ed) = self.clips_ui.editor.as_mut() else {
+            return;
+        };
+        let gen_id = self.clip_audio_mix_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        ed.audio_mix_rendering = true;
+        let path = ed.media.path.clone();
+        let project = ed.nle.clone();
+        let has_sep = ed.has_separate_tracks;
+        let gen_ref = self.clip_audio_mix_gen.clone();
+        let cq = self.clips_bg_queue.clone();
+        let ctx_c = ctx.clone();
+        let hid_c = self.window_hidden.clone();
+        let min_c = self.window_minimized.clone();
+        let _ = std::thread::Builder::new()
+            .name("jimpee-nle-preview-audio".into())
+            .spawn(move || {
+                if gen_ref.load(Ordering::Relaxed) != gen_id {
+                    return;
+                }
+                match render_nle_preview_audio(&path, &project, has_sep) {
+                    Ok((samples, _dur)) => {
+                        if gen_ref.load(Ordering::Relaxed) == gen_id {
+                            cq.lock()
+                                .push(ClipsBgMsg::PreviewAudioRendered { gen_id, samples });
+                            wake_ui_if_visible(&ctx_c, &hid_c, &min_c);
+                        }
+                    }
+                    Err(e) => {
+                        log::debug!("NLE preview audio render fallback: {e}");
+                        if gen_ref.load(Ordering::Relaxed) == gen_id {
+                            cq.lock().push(ClipsBgMsg::PreviewAudioFailed { gen_id });
+                            wake_ui_if_visible(&ctx_c, &hid_c, &min_c);
+                        }
+                    }
+                }
+            });
+    }
+
+    fn start_editor_playback_from(&mut self, from_sec: f32, wrap_if_at_end: bool) -> bool {
+        let Some(ed) = self.clips_ui.editor.as_mut() else {
+            return false;
+        };
+        let target_t = ed.nle.next_kept_time(from_sec).or_else(|| {
+            if wrap_if_at_end {
+                ed.nle.next_kept_time(0.0)
+            } else {
+                None
+            }
+        });
+        let Some(start_t) = target_t else {
+            ed.is_playing = false;
+            self.stop_clip_video_player_async();
+            self.studio_preview.stop();
+            return false;
+        };
+
+        let seg_end = ed
+            .nle
+            .segments
+            .iter()
+            .find(|s| s.enabled && start_t >= s.start_sec - 0.01 && start_t < s.end_sec)
+            .map(|s| s.end_sec)
+            .unwrap_or(ed.media.duration_sec.max(start_t + 0.1));
+
+        let path = ed.media.path.clone();
+        let name = ed.media.name.clone();
+        let dur = ed.media.duration_sec;
+        let audio = ed.preview_audio_48k.clone();
+        ed.playhead_sec = start_t;
+        ed.is_playing = true;
+        if let Some(si) = ed.segment_at_time(start_t) {
+            ed.selected_seg = si;
+        }
+
+        self.stop_clip_video_player_async();
+        self.studio_preview.stop();
+        self.clip_video_frame_seq = 0;
+        self.clip_video_player = Some(ClipVideoPlayer::start(path.clone(), start_t, seg_end));
+
+        if !audio.is_empty() {
+            let mon_dev = self
+                .config
+                .lock()
+                .channels
+                .get(&ChannelId::Master)
+                .and_then(|c| c.device_id.clone());
+            let pseudo_media = LoadedStudioMedia {
+                title: name,
+                source_path: path,
+                has_video: true,
+                duration_sec: dur,
+                samples_48k: audio,
+                waveform_peaks: Vec::new(),
+            };
+            let p = StudioEditParams {
+                start_sec: start_t,
+                end_sec: seg_end,
+                normalize: false,
+                fade_in_ms: 0.0,
+                fade_out_ms: 0.0,
+                ..Default::default()
+            };
+            self.studio_preview
+                .play_selection(&pseudo_media, &p, mon_dev);
+        }
+        true
+    }
+
     fn enqueue_clip_seek(&mut self, ctx: &egui::Context, path: String, t: f32) {
         let gen_id = self.clip_seek_gen.fetch_add(1, Ordering::Relaxed) + 1;
         *self.clip_seek_slot.lock() = Some((path, t, gen_id));
@@ -1061,6 +1227,7 @@ impl JimpeeApp {
 
     fn leave_media_playback_on_nav(&mut self, next_cat: AppCategory) {
         if self.active_category == AppCategory::Clips && next_cat != AppCategory::Clips {
+            self.save_editor_sidecar_async();
             self.stop_clip_video_player_async();
             self.studio_preview.stop();
             if let Some(ed) = &mut self.clips_ui.editor {
@@ -1471,9 +1638,12 @@ impl JimpeeApp {
         self.quitting.store(true, Ordering::Relaxed);
         // 1. Remove tray icon immediately so no ghost icon lingers in Windows taskbar
         self.tray.remove();
-        // 2. Persist latest config immediately via serialized writer
+        // 2. Persist latest config & active NLE sidecar immediately via serialized writer
         let cfg = self.config.lock().clone();
         save_config_serialized(&cfg);
+        if let Some(ed) = &self.clips_ui.editor {
+            let _ = save_clip_sidecar(&ed.media.path, &ed.build_sidecar());
+        }
         // 3. Stop active video preview & studio recorder so child ffmpeg processes never orphan
         if let Some(mut vp) = self.clip_video_player.take() {
             vp.stop();
@@ -1697,16 +1867,48 @@ impl eframe::App for JimpeeApp {
         self.clips_runtime = self.clip_recorder.runtime_state();
 
         // Poll live 30 FPS video preview frames if playing inside Clip Video Editor
+        // Automatically skips CUT segments via `nle.next_kept_time()` so playback previews the exact montage!
         if let Some(vp) = &mut self.clip_video_player {
             let (playing, playhead, maybe_frame) = vp.poll_frame(&mut self.clip_video_frame_seq);
+            let mut jump_to: Option<f32> = None;
+            let mut stop_now = false;
+
             if let Some(ed) = &mut self.clips_ui.editor {
                 ed.playhead_sec = playhead;
-                ed.is_playing = playing;
                 if let Some(frame) = maybe_frame {
                     ed.update_preview_frame(ctx, &frame);
                 }
+                if playing {
+                    match ed.nle.next_kept_time(playhead) {
+                        Some(next_t) if (next_t - playhead).abs() > 0.03 => {
+                            jump_to = Some(next_t);
+                        }
+                        Some(_) => {
+                            ed.is_playing = true;
+                        }
+                        None => {
+                            ed.is_playing = false;
+                            stop_now = true;
+                        }
+                    }
+                } else {
+                    // Current kept segment finished — seamlessly hop over any cut gap to next kept segment
+                    if let Some(next_t) = ed.nle.next_kept_time(playhead + 0.03) {
+                        jump_to = Some(next_t);
+                    } else {
+                        ed.is_playing = false;
+                        stop_now = true;
+                    }
+                }
+            } else if !playing {
+                stop_now = true;
             }
-            if !playing {
+
+            if let Some(next_t) = jump_to {
+                if self.start_editor_playback_from(next_t, false) {
+                    ctx.request_repaint_after(Duration::from_millis(33));
+                }
+            } else if stop_now {
                 self.stop_clip_video_player_async();
                 self.studio_preview.stop();
             } else {
@@ -1736,13 +1938,20 @@ impl eframe::App for JimpeeApp {
                     self.clips_ui.clips.retain(|c| c.path != info.path);
                     self.clips_ui.clips.insert(0, info);
                 }
-                ClipsBgMsg::EditorLoaded(media) => {
+                ClipsBgMsg::EditorLoaded {
+                    media,
+                    track_info,
+                    sidecar,
+                } => {
                     self.clips_ui.busy = false;
                     self.clips_ui.error_msg.clear();
                     self.clips_ui.status_msg.clear();
                     self.stop_clip_video_player_async();
                     self.studio_preview.stop();
-                    self.clips_ui.editor = Some(ClipEditorState::from_media(ctx, media));
+                    self.clips_ui.editor = Some(ClipEditorState::from_loaded(
+                        ctx, media, track_info, sidecar,
+                    ));
+                    self.request_nle_preview_audio(ctx);
                 }
                 ClipsBgMsg::PreviewFrame { gen_id, frame } => {
                     if gen_id == self.clip_seek_gen.load(Ordering::Relaxed) {
@@ -1753,22 +1962,91 @@ impl eframe::App for JimpeeApp {
                         }
                     }
                 }
-                ClipsBgMsg::DiscordReady { clip, tier } => {
+                ClipsBgMsg::PreviewAudioRendered { gen_id, samples } => {
+                    if gen_id == self.clip_audio_mix_gen.load(Ordering::Relaxed) {
+                        let restart_audio_from = if let Some(ed) = &mut self.clips_ui.editor {
+                            ed.update_preview_audio(samples);
+                            if ed.is_playing {
+                                Some(ed.playhead_sec)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(cur_t) = restart_audio_from {
+                            if let Some(ed) = &self.clips_ui.editor {
+                                let seg_end = ed
+                                    .nle
+                                    .segments
+                                    .iter()
+                                    .find(|s| {
+                                        s.enabled
+                                            && cur_t >= s.start_sec - 0.01
+                                            && cur_t < s.end_sec
+                                    })
+                                    .map(|s| s.end_sec)
+                                    .unwrap_or(ed.media.duration_sec.max(cur_t + 0.1));
+                                if !ed.preview_audio_48k.is_empty() {
+                                    let mon_dev = self
+                                        .config
+                                        .lock()
+                                        .channels
+                                        .get(&ChannelId::Master)
+                                        .and_then(|c| c.device_id.clone());
+                                    let pseudo_media = LoadedStudioMedia {
+                                        title: ed.media.name.clone(),
+                                        source_path: ed.media.path.clone(),
+                                        has_video: true,
+                                        duration_sec: ed.media.duration_sec,
+                                        samples_48k: ed.preview_audio_48k.clone(),
+                                        waveform_peaks: Vec::new(),
+                                    };
+                                    let p = StudioEditParams {
+                                        start_sec: cur_t,
+                                        end_sec: seg_end,
+                                        normalize: false,
+                                        fade_in_ms: 0.0,
+                                        fade_out_ms: 0.0,
+                                        ..Default::default()
+                                    };
+                                    self.studio_preview
+                                        .play_selection(&pseudo_media, &p, mon_dev);
+                                }
+                            }
+                        }
+                    }
+                }
+                ClipsBgMsg::PreviewAudioFailed { gen_id } => {
+                    if gen_id == self.clip_audio_mix_gen.load(Ordering::Relaxed) {
+                        if let Some(ed) = &mut self.clips_ui.editor {
+                            ed.audio_mix_rendering = false;
+                        }
+                    }
+                }
+                ClipsBgMsg::NleExportReady { clip, tier } => {
                     self.clips_ui.busy = false;
                     self.clips_ui.error_msg.clear();
                     let mb = clip.size_bytes as f64 / (1024.0 * 1024.0);
-                    self.clips_ui.status_msg = format!(
-                        "Ready for Discord ({}) — {:.2} MB! Drag & drop from the popup window.",
-                        tier.label(),
-                        mb
-                    );
                     self.clips_ui.clips.retain(|c| c.path != clip.path);
                     self.clips_ui.clips.insert(0, clip.clone());
-                    self.clips_ui.drop_popup = Some(DiscordDropPopupState {
-                        clip,
-                        tier,
-                        feedback: String::new(),
-                    });
+                    if let Some(tier) = tier {
+                        self.clips_ui.status_msg = format!(
+                            "Ready for Discord ({}) — {:.2} MB! Drag & drop from the popup window.",
+                            tier.label(),
+                            mb
+                        );
+                        self.clips_ui.drop_popup = Some(DiscordDropPopupState {
+                            clip,
+                            tier,
+                            feedback: String::new(),
+                        });
+                    } else {
+                        self.clips_ui.status_msg = format!(
+                            "Exported edited MP4 '{}' ({:.1}s · {:.2} MB)!",
+                            clip.name, clip.duration_sec, mb
+                        );
+                    }
                 }
                 ClipsBgMsg::ToolsReady {
                     status,
@@ -2070,6 +2348,14 @@ impl eframe::App for JimpeeApp {
             AppCategory::Clips => {
                 if self.clip_video_player.is_some() {
                     schedule(Duration::from_millis(33));
+                } else if self
+                    .clips_ui
+                    .editor
+                    .as_ref()
+                    .map(|e| e.audio_mix_dirty)
+                    .unwrap_or(false)
+                {
+                    schedule(Duration::from_millis(40));
                 } else if self.clips_runtime.running && self.clips_ui.editor.is_none() {
                     let target_buf = self.config.lock().clips.buffer_seconds as f32;
                     let interval_ms = if self.clips_runtime.buffered_seconds >= target_buf {
@@ -2408,7 +2694,7 @@ impl eframe::App for JimpeeApp {
                         );
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new("GPU Instant Replay  ·  Game Audio + AI Mic  ·  Discord <10MB")
+                            RichText::new("GPU Instant Replay  ·  Mini-NLE Editor  ·  2-Track Audio  ·  Discord Ready")
                                 .size(11.5)
                                 .color(TEXT_MUTED),
                         );
@@ -2475,6 +2761,31 @@ impl eframe::App for JimpeeApp {
                                         ctx_c.request_repaint();
                                     });
                             }
+                            ClipsEvent::AddBookmark => {
+                                self.clips_ui.error_msg.clear();
+                                let rec = self.clip_recorder.clone();
+                                let cq = self.clips_bg_queue.clone();
+                                let ctx_c = ctx.clone();
+                                let _ = std::thread::Builder::new()
+                                    .name("jimpee-add-bookmark".into())
+                                    .spawn(move || {
+                                        match rec.add_bookmark(None) {
+                                            Ok(bm) => {
+                                                let lbl = if bm.label.is_empty() {
+                                                    "Highlight".to_string()
+                                                } else {
+                                                    bm.label
+                                                };
+                                                cq.lock().push(ClipsBgMsg::Status(format!(
+                                                    "★ Bookmark '{lbl}' dropped at {:.1}s!",
+                                                    bm.time_sec
+                                                )));
+                                            }
+                                            Err(e) => cq.lock().push(ClipsBgMsg::Error(e)),
+                                        }
+                                        ctx_c.request_repaint();
+                                    });
+                            }
                             ClipsEvent::RefreshGallery => {
                                 self.clips_ui.clear_failed_thumbs();
                                 self.refresh_clips_gallery(ctx);
@@ -2529,7 +2840,7 @@ impl eframe::App for JimpeeApp {
                                 self.clips_ui.busy = true;
                                 self.clips_ui.error_msg.clear();
                                 self.clips_ui.status_msg =
-                                    "Opening clip in Video Editor (generating timeline filmstrip)..."
+                                    "Opening clip in Mini-NLE Editor (probing tracks & filmstrip)..."
                                         .into();
                                 let cq = self.clips_bg_queue.clone();
                                 let ctx_c = ctx.clone();
@@ -2537,13 +2848,22 @@ impl eframe::App for JimpeeApp {
                                     .name("jimpee-clip-editor-load".into())
                                     .spawn(move || {
                                         match load_clip_for_editor(&path) {
-                                            Ok(m) => cq.lock().push(ClipsBgMsg::EditorLoaded(m)),
+                                            Ok(media) => {
+                                                let track_info = probe_clip_tracks(&path);
+                                                let sidecar = load_clip_sidecar(&path);
+                                                cq.lock().push(ClipsBgMsg::EditorLoaded {
+                                                    media,
+                                                    track_info,
+                                                    sidecar,
+                                                });
+                                            }
                                             Err(e) => cq.lock().push(ClipsBgMsg::Error(e)),
                                         }
                                         ctx_c.request_repaint();
                                     });
                             }
                             ClipsEvent::CloseClipEditor => {
+                                self.save_editor_sidecar_async();
                                 self.stop_clip_video_player_async();
                                 self.studio_preview.stop();
                                 self.clips_ui.editor = None;
@@ -2557,51 +2877,10 @@ impl eframe::App for JimpeeApp {
                                     if let Some(ed) = &mut self.clips_ui.editor {
                                         ed.is_playing = false;
                                     }
-                                } else if let Some(ed) = &mut self.clips_ui.editor {
-                                    let play_from = if ed.playhead_sec >= ed.end_sec - 0.15
-                                        || ed.playhead_sec < ed.start_sec
-                                    {
-                                        ed.start_sec
-                                    } else {
-                                        ed.playhead_sec
-                                    };
-                                    ed.playhead_sec = play_from;
-                                    ed.is_playing = true;
-                                    self.clip_video_frame_seq = 0;
-                                    self.clip_video_player = Some(ClipVideoPlayer::start(
-                                        ed.media.path.clone(),
-                                        play_from,
-                                        ed.end_sec,
-                                    ));
-                                    if !ed.media.audio_samples_48k.is_empty() {
-                                        let mon_dev = self
-                                            .config
-                                            .lock()
-                                            .channels
-                                            .get(&ChannelId::Master)
-                                            .and_then(|c| c.device_id.clone());
-                                        let pseudo_media = LoadedStudioMedia {
-                                            title: ed.media.name.clone(),
-                                            source_path: ed.media.path.clone(),
-                                            has_video: true,
-                                            duration_sec: ed.media.duration_sec,
-                                            samples_48k: ed.media.audio_samples_48k.clone(),
-                                            waveform_peaks: Vec::new(),
-                                        };
-                                        let p = StudioEditParams {
-                                            start_sec: play_from,
-                                            end_sec: ed.end_sec,
-                                            normalize: false,
-                                            fade_in_ms: 0.0,
-                                            fade_out_ms: 0.0,
-                                            ..Default::default()
-                                        };
-                                        self.studio_preview.play_selection(
-                                            &pseudo_media,
-                                            &p,
-                                            mon_dev,
-                                        );
-                                    }
+                                } else if let Some(cur_t) =
+                                    self.clips_ui.editor.as_ref().map(|e| e.playhead_sec)
+                                {
+                                    self.start_editor_playback_from(cur_t, true);
                                 }
                             }
                             ClipsEvent::EditorSeek(t) => {
@@ -2621,38 +2900,57 @@ impl eframe::App for JimpeeApp {
                                     self.enqueue_clip_seek(ctx, path, t);
                                 }
                             }
-                            ClipsEvent::EditorExportDiscord {
-                                path,
-                                start_sec,
-                                end_sec,
-                                tier,
-                            } => {
+                            ClipsEvent::RenderPreviewAudio => {
+                                self.request_nle_preview_audio(ctx);
+                            }
+                            ClipsEvent::ExportNle { tier } => {
+                                self.save_editor_sidecar_async();
                                 self.stop_clip_video_player_async();
                                 self.studio_preview.stop();
-                                if let Some(ed) = &mut self.clips_ui.editor {
-                                    ed.is_playing = false;
-                                }
-                                self.clips_ui.busy = true;
-                                self.clips_ui.error_msg.clear();
-                                self.clips_ui.status_msg = format!(
-                                    "Compressing trimmed clip on GPU for Discord ({})...",
-                                    tier.label()
-                                );
-                                let cq = self.clips_bg_queue.clone();
-                                let ctx_c = ctx.clone();
-                                let _ = std::thread::Builder::new()
-                                    .name("jimpee-discord-tier-export".into())
-                                    .spawn(move || {
-                                        match export_clip_for_discord_tier(
-                                            &path, start_sec, end_sec, tier,
-                                        ) {
-                                            Ok(clip) => cq
-                                                .lock()
-                                                .push(ClipsBgMsg::DiscordReady { clip, tier }),
-                                            Err(e) => cq.lock().push(ClipsBgMsg::Error(e)),
-                                        }
-                                        ctx_c.request_repaint();
+                                let export_inputs =
+                                    self.clips_ui.editor.as_mut().map(|ed| {
+                                        ed.is_playing = false;
+                                        (ed.media.path.clone(), ed.nle.clone())
                                     });
+                                if let Some((path, project)) = export_inputs {
+                                    let (video_codec, encoder_pref, output_dir) = {
+                                        let c = self.config.lock();
+                                        (
+                                            c.clips.video_codec.clone(),
+                                            c.clips.encoder_preference.clone(),
+                                            c.clips.output_dir.clone(),
+                                        )
+                                    };
+                                    self.clips_ui.busy = true;
+                                    self.clips_ui.error_msg.clear();
+                                    self.clips_ui.status_msg = match tier {
+                                        Some(t) => format!(
+                                            "Exporting edited clip on GPU for Discord ({})...",
+                                            t.label()
+                                        ),
+                                        None => "Exporting edited MP4 on GPU...".into(),
+                                    };
+                                    let cq = self.clips_bg_queue.clone();
+                                    let ctx_c = ctx.clone();
+                                    let _ = std::thread::Builder::new()
+                                        .name("jimpee-nle-export".into())
+                                        .spawn(move || {
+                                            match export_nle_clip(
+                                                &path,
+                                                &project,
+                                                tier,
+                                                &video_codec,
+                                                &encoder_pref,
+                                                &output_dir,
+                                            ) {
+                                                Ok(clip) => cq.lock().push(
+                                                    ClipsBgMsg::NleExportReady { clip, tier },
+                                                ),
+                                                Err(e) => cq.lock().push(ClipsBgMsg::Error(e)),
+                                            }
+                                            ctx_c.request_repaint();
+                                        });
+                                }
                             }
                             ClipsEvent::PlayClipExternal(path) => open_clip_in_player(&path),
                             ClipsEvent::EditAudioInSoundboardStudio(path) => {

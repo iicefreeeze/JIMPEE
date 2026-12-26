@@ -1,28 +1,32 @@
 use crate::theme::*;
 use crate::widgets::*;
-use audio_core::ClipsConfig;
+use audio_core::{ClipAspectMode, ClipBookmark, ClipNleProject, ClipsConfig};
 use audio_windows::{
-    ClipEditorMedia, ClipsRuntimeState, DiscordTier, RgbFrame, SavedClipInfo, StudioToolsStatus,
+    compute_waveform_peaks, ClipEditorMedia, ClipSidecarMeta, ClipTrackInfo, ClipsRuntimeState,
+    DiscordTier, RgbFrame, SavedClipInfo, StudioToolsStatus,
 };
 use egui::{
-    pos2, vec2, Align, Align2, Color32, ColorImage, CornerRadius, FontId, Layout, Rect, RichText,
-    Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
+    pos2, vec2, Align, Align2, Color32, ColorImage, CornerRadius, FontId, Id, Layout, Pos2, Rect,
+    RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
 };
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::sync::mpsc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const MAX_UNDO_HISTORY: usize = 50;
+const AUDIO_MIX_DEBOUNCE_MS: u64 = 120;
 
 #[derive(Debug, Clone)]
 pub enum ClipsEvent {
     ToggleReplay,
-    ConfigChanged {
-        restart_recorder: bool,
-    },
+    ConfigChanged { restart_recorder: bool },
     RedetectGpu,
     HotkeyChanged,
     SaveReplayNow,
+    AddBookmark,
     RefreshGallery,
     OpenClipsFolder,
     InstallTools,
@@ -30,12 +34,8 @@ pub enum ClipsEvent {
     CloseClipEditor,
     EditorPlayToggle,
     EditorSeek(f32),
-    EditorExportDiscord {
-        path: String,
-        start_sec: f32,
-        end_sec: f32,
-        tier: DiscordTier,
-    },
+    RenderPreviewAudio,
+    ExportNle { tier: Option<DiscordTier> },
     PlayClipExternal(String),
     EditAudioInSoundboardStudio(String),
     RevealClip(String),
@@ -48,13 +48,17 @@ pub enum ClipsEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TimelineDrag {
     None,
-    InHandle,
-    OutHandle,
     Playhead,
 }
 
 pub struct ClipEditorState {
     pub media: ClipEditorMedia,
+    pub nle: ClipNleProject,
+    pub nle_undo: Vec<ClipNleProject>,
+    pub selected_seg: usize,
+    pub has_separate_tracks: bool,
+    pub track_info: ClipTrackInfo,
+    pub audio_mix_dirty: bool,
     pub start_sec: f32,
     pub end_sec: f32,
     pub playhead_sec: f32,
@@ -63,13 +67,32 @@ pub struct ClipEditorState {
     pub selected_tier: DiscordTier,
     pub preview_tex: Option<TextureHandle>,
     pub filmstrip_tex: Vec<TextureHandle>,
+    pub waveform_peaks: Vec<f32>,
+    pub preview_audio_48k: Arc<Vec<f32>>,
+    pub audio_mix_dirty_since: Option<Instant>,
+    pub audio_mix_rendering: bool,
+    pub sidecar_game_name: String,
     drag: TimelineDrag,
     last_seek_sent: f32,
 }
 
 impl ClipEditorState {
     pub fn from_media(ctx: &egui::Context, media: ClipEditorMedia) -> Self {
-        let dur = media.duration_sec.max(0.2);
+        Self::from_loaded(
+            ctx,
+            media,
+            ClipTrackInfo::default(),
+            ClipSidecarMeta::default(),
+        )
+    }
+
+    pub fn from_loaded(
+        ctx: &egui::Context,
+        media: ClipEditorMedia,
+        track_info: ClipTrackInfo,
+        sidecar: ClipSidecarMeta,
+    ) -> Self {
+        let dur = media.duration_sec.max(track_info.duration_sec).max(0.2);
         let preview_tex = media.initial_preview.as_ref().map(|f| {
             ctx.load_texture(
                 "clip_editor_preview",
@@ -90,8 +113,34 @@ impl ClipEditorState {
             })
             .collect();
 
-        Self {
+        let has_separate_tracks = track_info.has_separate_tracks || sidecar.has_separate_tracks;
+        let mut nle = if let Some(mut proj) = sidecar.project {
+            if proj.bookmarks.is_empty() && !sidecar.bookmarks.is_empty() {
+                proj.bookmarks = sidecar.bookmarks.clone();
+            }
+            proj
+        } else {
+            let mut proj = ClipNleProject::new_full(dur);
+            proj.bookmarks = sidecar.bookmarks.clone();
+            proj
+        };
+        nle.sanitize(dur);
+
+        let preview_audio_48k = media.audio_samples_48k.clone();
+        let waveform_peaks = if preview_audio_48k.is_empty() {
+            Vec::new()
+        } else {
+            compute_waveform_peaks(&preview_audio_48k)
+        };
+
+        let mut st = Self {
             media,
+            nle,
+            nle_undo: Vec::new(),
+            selected_seg: 0,
+            has_separate_tracks,
+            track_info,
+            audio_mix_dirty: false,
             start_sec: 0.0,
             end_sec: dur,
             playhead_sec: 0.0,
@@ -100,9 +149,16 @@ impl ClipEditorState {
             selected_tier: DiscordTier::Free10Mb,
             preview_tex,
             filmstrip_tex,
+            waveform_peaks,
+            preview_audio_48k,
+            audio_mix_dirty_since: None,
+            audio_mix_rendering: false,
+            sidecar_game_name: sidecar.game_name,
             drag: TimelineDrag::None,
             last_seek_sent: -1.0,
-        }
+        };
+        st.sync_bounds_from_nle();
+        st
     }
 
     pub fn update_preview_frame(&mut self, ctx: &egui::Context, frame: &RgbFrame) {
@@ -114,6 +170,97 @@ impl ClipEditorState {
                 Some(ctx.load_texture("clip_editor_preview", img, TextureOptions::LINEAR));
         }
     }
+
+    pub fn update_preview_audio(&mut self, samples: Vec<f32>) {
+        self.waveform_peaks = if samples.is_empty() {
+            Vec::new()
+        } else {
+            compute_waveform_peaks(&samples)
+        };
+        self.preview_audio_48k = Arc::new(samples);
+        self.audio_mix_rendering = false;
+    }
+
+    pub fn push_undo_snapshot(&mut self, snapshot: ClipNleProject) {
+        if self.nle_undo.len() >= MAX_UNDO_HISTORY {
+            self.nle_undo.remove(0);
+        }
+        self.nle_undo.push(snapshot);
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.nle_undo.pop() else {
+            return false;
+        };
+        let mix_changed = prev.audio_mix != self.nle.audio_mix;
+        self.nle = prev;
+        self.selected_seg = self
+            .selected_seg
+            .min(self.nle.segments.len().saturating_sub(1));
+        self.sync_bounds_from_nle();
+        if mix_changed {
+            self.mark_audio_mix_dirty();
+        }
+        true
+    }
+
+    pub fn mark_audio_mix_dirty(&mut self) {
+        self.audio_mix_dirty = true;
+        self.audio_mix_dirty_since = Some(Instant::now());
+    }
+
+    pub fn segment_at_time(&self, t: f32) -> Option<usize> {
+        self.nle
+            .segments
+            .iter()
+            .position(|s| t >= s.start_sec && t <= s.end_sec)
+            .or_else(|| {
+                if self.nle.segments.is_empty() {
+                    None
+                } else {
+                    Some(self.nle.segments.len() - 1)
+                }
+            })
+    }
+
+    pub fn sync_bounds_from_nle(&mut self) {
+        let dur = self.media.duration_sec.max(0.2);
+        let kept = self.nle.kept_segments();
+        if let (Some(first), Some(last)) = (kept.first(), kept.last()) {
+            self.start_sec = first.start_sec.clamp(0.0, dur);
+            self.end_sec = last.end_sec.clamp(self.start_sec + 0.05, dur);
+        } else {
+            self.start_sec = 0.0;
+            self.end_sec = dur;
+        }
+    }
+
+    pub fn build_sidecar(&self) -> ClipSidecarMeta {
+        ClipSidecarMeta {
+            game_name: self.sidecar_game_name.clone(),
+            has_separate_tracks: self.has_separate_tracks,
+            bookmarks: self.nle.bookmarks.clone(),
+            project: Some(self.nle.clone()),
+        }
+    }
+}
+
+/// Computes the 9:16 vertical crop rectangle inside a preview `stage_rect` for a given
+/// horizontal pan offset `crop_x_offset` in `[-1.0, 1.0]` (`-1.0` = far left, `0.0` = centered,
+/// `+1.0` = far right).
+pub fn compute_9x16_crop_rect(stage_rect: Rect, crop_x_offset: f32) -> Rect {
+    let stage_w = stage_rect.width().max(0.0);
+    let stage_h = stage_rect.height().max(0.0);
+    let crop_w = (stage_h * (9.0 / 16.0)).min(stage_w);
+    let max_pan = ((stage_w - crop_w) * 0.5).max(0.0);
+    let pan = if crop_x_offset.is_finite() {
+        crop_x_offset.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let center_x = stage_rect.center().x + pan * max_pan;
+    let min_x = (center_x - crop_w * 0.5).clamp(stage_rect.min.x, stage_rect.max.x - crop_w);
+    Rect::from_min_size(pos2(min_x, stage_rect.min.y), vec2(crop_w, stage_h))
 }
 
 #[derive(Clone)]
@@ -204,6 +351,8 @@ pub struct ClipsUiState {
     pub status_msg: String,
     pub error_msg: String,
     pub confirm_delete_path: Option<String>,
+    pub selected_game_filter: Option<String>,
+    pub search_query: String,
     pub thumb_cache: ThumbCache,
 }
 
@@ -274,6 +423,14 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
+fn aspect_mode_label(mode: ClipAspectMode) -> &'static str {
+    match mode {
+        ClipAspectMode::Original => "16:9 Original",
+        ClipAspectMode::Vertical9x16Blur => "9:16 Blurred BG",
+        ClipAspectMode::Vertical9x16Crop => "9:16 Crop",
+    }
+}
+
 pub fn render_clips_view(
     ui: &mut Ui,
     st: &mut ClipsUiState,
@@ -290,8 +447,45 @@ pub fn render_clips_view(
 }
 
 // ============================================================================
-// 1. Dedicated Clip Video Editor View (Video Stage + Filmstrip Trim Timeline + Share to Discord)
+// 1. Mini-NLE Clip Video Editor View
 // ============================================================================
+
+fn perform_split_at_playhead(ed: &mut ClipEditorState) {
+    let snap = ed.nle.clone();
+    if ed.nle.split_at(ed.playhead_sec) {
+        ed.push_undo_snapshot(snap);
+        // Select the right half created by the split
+        if let Some(right_idx) = ed
+            .nle
+            .segments
+            .iter()
+            .position(|s| (s.start_sec - ed.playhead_sec).abs() < 0.02)
+        {
+            ed.selected_seg = right_idx;
+        }
+        ed.sync_bounds_from_nle();
+    }
+}
+
+fn perform_toggle_segment(ed: &mut ClipEditorState, seg_idx: usize) {
+    let snap = ed.nle.clone();
+    if ed.nle.toggle_segment_enabled(seg_idx) {
+        ed.push_undo_snapshot(snap);
+        ed.sync_bounds_from_nle();
+    }
+}
+
+fn perform_add_bookmark_at_playhead(ed: &mut ClipEditorState) {
+    let dur = ed.media.duration_sec.max(0.2);
+    let snap = ed.nle.clone();
+    let label = format!("Highlight {}", ed.nle.bookmarks.len() + 1);
+    ed.nle.bookmarks.push(ClipBookmark {
+        time_sec: ed.playhead_sec.clamp(0.0, dur),
+        label,
+    });
+    ed.nle.sanitize(dur);
+    ed.push_undo_snapshot(snap);
+}
 
 fn render_clip_editor_view(
     ui: &mut Ui,
@@ -307,19 +501,64 @@ fn render_clip_editor_view(
         return events;
     };
 
-    // Spacebar toggles playback cleanly only when no modal or text input has keyboard focus
-    if !ed.show_share_modal
-        && !modals_open
-        && !ui.ctx().wants_keyboard_input()
-        && ui.input(|i| i.key_pressed(egui::Key::Space))
-    {
-        events.push(ClipsEvent::EditorPlayToggle);
+    let dur = ed.media.duration_sec.max(0.2);
+    if !ed.nle.segments.is_empty() {
+        ed.selected_seg = ed.selected_seg.min(ed.nle.segments.len() - 1);
+    } else {
+        ed.selected_seg = 0;
     }
 
-    // Top Editor Bar
+    // Keyboard shortcuts when no modal or text input has keyboard focus
+    let shortcuts_enabled =
+        !ed.show_share_modal && !modals_open && !ui.ctx().wants_keyboard_input();
+    if shortcuts_enabled {
+        let (space, split_s, cut_del, mark_b, undo_z) = ui.input(|i| {
+            let no_mod = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
+            (
+                i.key_pressed(egui::Key::Space),
+                no_mod && i.key_pressed(egui::Key::S),
+                no_mod && (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)),
+                no_mod && i.key_pressed(egui::Key::B),
+                (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::Z),
+            )
+        });
+        if space {
+            events.push(ClipsEvent::EditorPlayToggle);
+        }
+        if split_s {
+            perform_split_at_playhead(ed);
+        }
+        if cut_del {
+            let idx = ed.selected_seg;
+            perform_toggle_segment(ed, idx);
+        }
+        if mark_b {
+            perform_add_bookmark_at_playhead(ed);
+        }
+        if undo_z {
+            ed.undo();
+        }
+    }
+
+    // Debounced (~120 ms) Game/Mic preview audio re-render
+    if ed.audio_mix_dirty {
+        let elapsed_ok = ed
+            .audio_mix_dirty_since
+            .map(|t| t.elapsed() >= Duration::from_millis(AUDIO_MIX_DEBOUNCE_MS))
+            .unwrap_or(true);
+        let pointer_down = ui.input(|i| i.pointer.any_down());
+        if elapsed_ok && !pointer_down {
+            ed.audio_mix_dirty = false;
+            ed.audio_mix_dirty_since = None;
+            ed.audio_mix_rendering = true;
+            events.push(ClipsEvent::RenderPreviewAudio);
+        }
+    }
+
+    // 1. Top Editor Bar
     apple_card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add(
                     egui::Button::new(RichText::new("< Back to Clips").size(11.5))
@@ -330,36 +569,77 @@ fn render_clip_editor_view(
                 events.push(ClipsEvent::CloseClipEditor);
             }
 
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             ui.label(
-                RichText::new(&ed.media.name)
+                RichText::new(truncate_end(&ed.media.name, 34))
                     .strong()
                     .size(13.0)
                     .color(TEXT_PRIMARY),
             );
+            let res_suffix = if ed.track_info.width > 0 && ed.track_info.height > 0 {
+                format!(" · {}×{}", ed.track_info.width, ed.track_info.height)
+            } else {
+                String::new()
+            };
             ui.label(
                 RichText::new(format!(
-                    "· {} · {}",
-                    format_timecode(ed.media.duration_sec),
+                    "· {} · {}{res_suffix}",
+                    format_timecode(dur),
                     format_size(ed.media.size_bytes)
                 ))
-                .size(11.2)
+                .size(11.0)
                 .color(TEXT_MUTED),
             );
 
+            // Track badge pill
+            let (trk_txt, trk_col) = if ed.has_separate_tracks {
+                ("2 Tracks (Game+Mic)", ACCENT_CYAN)
+            } else {
+                ("1 Track", TEXT_MUTED)
+            };
+            let trk_tip = if ed.track_info.audio_stream_count > 0 {
+                format!(
+                    "Detected {} audio stream(s) in source clip",
+                    ed.track_info.audio_stream_count
+                )
+            } else {
+                "Source clip audio track layout".to_string()
+            };
+            draw_inline_pill_resp(ui, trk_txt, trk_col).on_hover_text(trk_tip);
+
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let share_btn = egui::Button::new(
-                    RichText::new("Share / Export to Discord")
+                    RichText::new("Share to Discord")
                         .strong()
-                        .size(12.0)
+                        .size(11.5)
                         .color(Color32::WHITE),
                 )
                 .fill(ACCENT_BLUE)
                 .corner_radius(CornerRadius::same(8))
-                .min_size(vec2(175.0, 28.0));
+                .min_size(vec2(132.0, 27.0));
 
                 if ui.add_enabled(!busy, share_btn).clicked() {
                     ed.show_share_modal = true;
+                }
+
+                let export_btn = egui::Button::new(
+                    RichText::new("Export Edited MP4")
+                        .strong()
+                        .size(11.5)
+                        .color(Color32::WHITE),
+                )
+                .fill(Color32::from_rgb(28, 128, 86))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(vec2(136.0, 27.0));
+
+                if ui
+                    .add_enabled(!busy, export_btn)
+                    .on_hover_text(
+                        "Export full-quality edited MP4 with all cuts, speed changes, 9:16 framing, fades & Game/Mic mix",
+                    )
+                    .clicked()
+                {
+                    events.push(ClipsEvent::ExportNle { tier: None });
                 }
 
                 if ui
@@ -375,11 +655,11 @@ fn render_clip_editor_view(
         });
 
         if !error_msg.is_empty() || !status_msg.is_empty() {
-            ui.add_space(6.0);
+            ui.add_space(5.0);
             if !error_msg.is_empty() {
-                ui.label(RichText::new(&error_msg).size(11.2).color(DANGER_RED));
+                ui.label(RichText::new(&error_msg).size(11.0).color(DANGER_RED));
             } else {
-                ui.label(RichText::new(&status_msg).size(11.2).color(if busy {
+                ui.label(RichText::new(&status_msg).size(11.0).color(if busy {
                     ACCENT_CYAN
                 } else {
                     ACCENT_GREEN
@@ -388,19 +668,25 @@ fn render_clip_editor_view(
         }
     });
 
-    ui.add_space(10.0);
+    ui.add_space(8.0);
 
-    // Center 16:9 Live Video Preview Stage
+    // 2. Center 16:9 Live Video Preview Stage (with 9:16 Live Crop Guide!)
     let avail = ui.available_size();
-    let timeline_reserve = 195.0;
-    let max_h = (avail.y - timeline_reserve).clamp(180.0, 440.0);
-    let max_w = (avail.x - 16.0).max(320.0);
+    let controls_reserve = 285.0;
+    let max_h = (avail.y - controls_reserve).clamp(150.0, 360.0);
+    let max_w = (avail.x - 16.0).max(280.0);
     let mut stage_w = max_w.min(max_h * 16.0 / 9.0);
     let mut stage_h = stage_w * 9.0 / 16.0;
     if stage_h > max_h {
         stage_h = max_h;
         stage_w = stage_h * 16.0 / 9.0;
     }
+
+    let playhead_seg_idx = ed.segment_at_time(ed.playhead_sec);
+    let playhead_in_cut = playhead_seg_idx
+        .and_then(|i| ed.nle.segments.get(i))
+        .map(|s| !s.enabled)
+        .unwrap_or(false);
 
     ui.vertical_centered(|ui| {
         let (stage_r, stage_resp) = ui.allocate_exact_size(vec2(stage_w, stage_h), Sense::click());
@@ -411,11 +697,10 @@ fn render_clip_editor_view(
             Color32::from_rgb(10, 12, 16),
         );
 
-        // While actively scrubbing the timeline, show the instant nearest filmstrip frame for crisp feedback
         let mut drew_tex = false;
         let scrubbing = ed.drag != TimelineDrag::None;
         if scrubbing && !ed.filmstrip_tex.is_empty() {
-            let frac = (ed.playhead_sec / ed.media.duration_sec.max(0.1)).clamp(0.0, 1.0);
+            let frac = (ed.playhead_sec / dur).clamp(0.0, 1.0);
             let idx = ((frac * (ed.filmstrip_tex.len() - 1) as f32).round() as usize)
                 .min(ed.filmstrip_tex.len() - 1);
             p.image(
@@ -434,7 +719,7 @@ fn render_clip_editor_view(
             );
             drew_tex = true;
         } else if !ed.filmstrip_tex.is_empty() {
-            let frac = (ed.playhead_sec / ed.media.duration_sec.max(0.1)).clamp(0.0, 1.0);
+            let frac = (ed.playhead_sec / dur).clamp(0.0, 1.0);
             let idx = ((frac * (ed.filmstrip_tex.len() - 1) as f32).round() as usize)
                 .min(ed.filmstrip_tex.len() - 1);
             p.image(
@@ -455,6 +740,98 @@ fn render_clip_editor_view(
             );
         }
 
+        // Live 9:16 TikTok / Shorts / Reels Crop Guide Overlay
+        if ed.nle.aspect_mode != ClipAspectMode::Original {
+            let pan = if ed.nle.aspect_mode == ClipAspectMode::Vertical9x16Crop {
+                ed.nle.crop_x_offset
+            } else {
+                0.0
+            };
+            let crop_r = compute_9x16_crop_rect(stage_r, pan);
+            let pillar_alpha = if ed.nle.aspect_mode == ClipAspectMode::Vertical9x16Crop {
+                172
+            } else {
+                136
+            };
+            let pillar_dim = Color32::from_rgba_unmultiplied(6, 8, 12, pillar_alpha);
+            if crop_r.min.x > stage_r.min.x + 0.5 {
+                p.rect_filled(
+                    Rect::from_min_max(stage_r.min, pos2(crop_r.min.x, stage_r.max.y)),
+                    CornerRadius::ZERO,
+                    pillar_dim,
+                );
+            }
+            if crop_r.max.x < stage_r.max.x - 0.5 {
+                p.rect_filled(
+                    Rect::from_min_max(pos2(crop_r.max.x, stage_r.min.y), stage_r.max),
+                    CornerRadius::ZERO,
+                    pillar_dim,
+                );
+            }
+            // Dashed vibrant teal/cyan 9:16 framing guide
+            draw_dashed_rect(p, crop_r, 6.0, 4.0, Stroke::new(1.8_f32, ACCENT_CYAN));
+
+            // For Blurred BG mode, show subtle horizontal safe-zone lines where 16:9 gameplay sits
+            if ed.nle.aspect_mode == ClipAspectMode::Vertical9x16Blur {
+                let inner_h = crop_r.width() * 9.0 / 16.0;
+                let cy = crop_r.center().y;
+                let y_top = cy - inner_h * 0.5;
+                let y_bot = cy + inner_h * 0.5;
+                let guide_stroke =
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(100, 210, 255, 130));
+                draw_dashed_line(
+                    p,
+                    pos2(crop_r.min.x + 2.0, y_top),
+                    pos2(crop_r.max.x - 2.0, y_top),
+                    4.0,
+                    4.0,
+                    guide_stroke,
+                );
+                draw_dashed_line(
+                    p,
+                    pos2(crop_r.min.x + 2.0, y_bot),
+                    pos2(crop_r.max.x - 2.0, y_bot),
+                    4.0,
+                    4.0,
+                    guide_stroke,
+                );
+            }
+
+            let guide_label = match ed.nle.aspect_mode {
+                ClipAspectMode::Vertical9x16Blur => "9:16 Blurred BG".to_string(),
+                ClipAspectMode::Vertical9x16Crop => {
+                    let pct = (ed.nle.crop_x_offset * 100.0).round() as i32;
+                    if pct == 0 {
+                        "9:16 Crop · Center".to_string()
+                    } else {
+                        format!("9:16 Crop · Pan {pct:+}%")
+                    }
+                }
+                ClipAspectMode::Original => String::new(),
+            };
+            draw_thumb_pill(
+                p,
+                pos2(crop_r.min.x + 6.0, crop_r.min.y + 6.0),
+                &guide_label,
+                ACCENT_CYAN,
+            );
+        }
+
+        // Red dim tint & banner if playhead is currently parked inside a CUT segment
+        if playhead_in_cut {
+            p.rect_filled(
+                stage_r,
+                CornerRadius::same(12),
+                Color32::from_rgba_unmultiplied(180, 28, 28, 42),
+            );
+            draw_thumb_pill(
+                p,
+                pos2(stage_r.max.x - 94.0, stage_r.min.y + 8.0),
+                "CUT SEGMENT",
+                DANGER_RED,
+            );
+        }
+
         p.rect_stroke(
             stage_r,
             CornerRadius::same(12),
@@ -466,30 +843,49 @@ fn render_clip_editor_view(
         if !ed.is_playing && stage_resp.hovered() {
             p.circle_filled(
                 stage_r.center(),
-                28.0,
+                26.0,
                 Color32::from_rgba_unmultiplied(0, 0, 0, 155),
             );
             let c = stage_r.center();
             p.add(egui::Shape::convex_polygon(
                 vec![
-                    pos2(c.x - 7.0, c.y - 11.0),
-                    pos2(c.x - 7.0, c.y + 11.0),
-                    pos2(c.x + 12.0, c.y),
+                    pos2(c.x - 7.0, c.y - 10.0),
+                    pos2(c.x - 7.0, c.y + 10.0),
+                    pos2(c.x + 11.0, c.y),
                 ],
                 Color32::WHITE,
                 Stroke::NONE,
             ));
         }
 
+        // Bottom-left active segment pill
+        if let Some(si) = playhead_seg_idx {
+            if let Some(seg) = ed.nle.segments.get(si) {
+                let seg_lbl = if !seg.enabled {
+                    format!("Seg {} · CUT", si + 1)
+                } else if (seg.speed - 1.0).abs() > 0.01 {
+                    format!("Seg {} · {:.2}×", si + 1, seg.speed)
+                } else {
+                    format!("Seg {}", si + 1)
+                };
+                draw_thumb_pill(
+                    p,
+                    pos2(stage_r.min.x + 8.0, stage_r.max.y - 24.0),
+                    &seg_lbl,
+                    if seg.enabled { ACCENT_CYAN } else { DANGER_RED },
+                );
+            }
+        }
+
         // Bottom-right live timecode pill
         let tc = format!(
             "{} / {}",
             format_timecode(ed.playhead_sec),
-            format_timecode(ed.media.duration_sec)
+            format_timecode(dur)
         );
         draw_thumb_pill(
             p,
-            pos2(stage_r.max.x - 94.0, stage_r.max.y - 24.0),
+            pos2(stage_r.max.x - 96.0, stage_r.max.y - 24.0),
             &tc,
             Color32::WHITE,
         );
@@ -499,20 +895,39 @@ fn render_clip_editor_view(
         }
     });
 
-    ui.add_space(10.0);
+    ui.add_space(8.0);
 
-    // Bottom Timeline & Trim Card
+    // 3. NLE Editing Toolbar & Multi-Segment Interactive Timeline Card
     apple_card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
 
-        let dur = ed.media.duration_sec.max(0.2);
-        let sel_dur = (ed.end_sec - ed.start_sec).max(0.2);
+        let kept_count = ed.nle.segments.iter().filter(|s| s.enabled).count();
+        let cut_count = ed.nle.segments.len().saturating_sub(kept_count);
+        let out_dur = ed.nle.output_duration_sec();
+        let selected_enabled = ed
+            .nle
+            .segments
+            .get(ed.selected_seg)
+            .map(|s| s.enabled)
+            .unwrap_or(true);
+        let can_cut_selected = !selected_enabled || kept_count > 1;
+        let selected_speed = ed
+            .nle
+            .segments
+            .get(ed.selected_seg)
+            .map(|s| s.speed)
+            .unwrap_or(1.0);
 
-        // Transport & Trim Readout Row
+        // NLE Editing Toolbar Row
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.y = 4.0;
+
+            // Play / Pause button
             let play_btn = egui::Button::new(
-                RichText::new(if ed.is_playing { "Pause" } else { "Play Cut" })
+                RichText::new(if ed.is_playing { "Pause" } else { "Play" })
                     .strong()
+                    .size(11.2)
                     .color(Color32::WHITE),
             )
             .fill(if ed.is_playing {
@@ -521,81 +936,205 @@ fn render_clip_editor_view(
                 ACCENT_BLUE
             })
             .corner_radius(CornerRadius::same(7))
-            .min_size(vec2(86.0, 26.0));
-            if ui.add(play_btn).clicked() {
+            .min_size(vec2(64.0, 25.0));
+            if ui
+                .add(play_btn)
+                .on_hover_text("Play / Pause edited montage (Space) — automatically skips CUT segments")
+                .clicked()
+            {
                 events.push(ClipsEvent::EditorPlayToggle);
             }
 
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new(format!("IN {}", format_timecode(ed.start_sec)))
-                    .size(11.5)
-                    .color(ACCENT_CYAN),
-            );
-            if ui.small_button("-0.5s").clicked() {
-                ed.start_sec = (ed.start_sec - 0.5).max(0.0);
-                ed.playhead_sec = ed.start_sec;
-                events.push(ClipsEvent::EditorSeek(ed.playhead_sec));
-            }
-            if ui.small_button("+0.5s").clicked() {
-                ed.start_sec = (ed.start_sec + 0.5).min((ed.end_sec - 0.4).max(0.0));
-                ed.playhead_sec = ed.start_sec;
-                events.push(ClipsEvent::EditorSeek(ed.playhead_sec));
+            // Split (S)
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("✂ Split (S)").size(11.0).color(TEXT_PRIMARY),
+                    )
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(vec2(78.0, 25.0)),
+                )
+                .on_hover_text("Split the timeline at the current playhead position (Shortcut: S)")
+                .clicked()
+            {
+                perform_split_at_playhead(ed);
             }
 
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new(format!("Duration: {}", format_timecode(sel_dur)))
-                    .strong()
-                    .size(11.8)
-                    .color(TEXT_PRIMARY),
-            );
-
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new(format!("OUT {}", format_timecode(ed.end_sec)))
-                    .size(11.5)
-                    .color(ACCENT_CYAN),
-            );
-            if ui.small_button("-0.5s").clicked() {
-                ed.end_sec = (ed.end_sec - 0.5).max((ed.start_sec + 0.4).min(dur));
-                ed.playhead_sec = ed.end_sec;
-                events.push(ClipsEvent::EditorSeek(ed.playhead_sec));
+            // Cut / Restore Segment (Del)
+            let (cut_label, cut_fill) = if selected_enabled {
+                ("✕ Cut Seg (Del)", Color32::from_rgb(138, 36, 36))
+            } else {
+                ("✓ Restore (Del)", Color32::from_rgb(28, 118, 72))
+            };
+            let cut_btn = egui::Button::new(
+                RichText::new(cut_label).size(11.0).color(if can_cut_selected {
+                    Color32::WHITE
+                } else {
+                    TEXT_MUTED
+                }),
+            )
+            .fill(if can_cut_selected { cut_fill } else { BG_WELL })
+            .corner_radius(CornerRadius::same(7))
+            .min_size(vec2(104.0, 25.0));
+            if ui
+                .add_enabled(can_cut_selected, cut_btn)
+                .on_hover_text(if can_cut_selected {
+                    "Cut or restore the selected segment (Shortcut: Delete / Backspace, or right-click any segment)"
+                } else {
+                    "Split the timeline first — at least one kept segment must remain"
+                })
+                .clicked()
+            {
+                let idx = ed.selected_seg;
+                perform_toggle_segment(ed, idx);
             }
-            if ui.small_button("+0.5s").clicked() {
-                ed.end_sec = (ed.end_sec + 0.5).min(dur);
-                ed.playhead_sec = ed.end_sec;
-                events.push(ClipsEvent::EditorSeek(ed.playhead_sec));
+
+            // Add Bookmark (B)
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("★ Mark (B)").size(11.0).color(ACCENT_AMBER),
+                    )
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(vec2(76.0, 25.0)),
+                )
+                .on_hover_text("Drop a clickable highlight bookmark at the playhead (Shortcut: B)")
+                .clicked()
+            {
+                perform_add_bookmark_at_playhead(ed);
             }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("Reset Cut").clicked() {
-                    ed.start_sec = 0.0;
-                    ed.end_sec = dur;
-                    ed.playhead_sec = 0.0;
-                    events.push(ClipsEvent::EditorSeek(0.0));
+            // Undo (Ctrl+Z)
+            let can_undo = !ed.nle_undo.is_empty();
+            if ui
+                .add_enabled(
+                    can_undo,
+                    egui::Button::new(RichText::new("↶ Undo").size(11.0))
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(vec2(58.0, 25.0)),
+                )
+                .on_hover_text("Undo last timeline edit (Shortcut: Ctrl+Z)")
+                .clicked()
+            {
+                ed.undo();
+            }
+
+            // Reset Edits
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Reset Edits").size(10.8))
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(vec2(72.0, 25.0)),
+                )
+                .on_hover_text("Restore full uncut timeline, 1.0× speed, original aspect, and default audio mix")
+                .clicked()
+            {
+                let snap = ed.nle.clone();
+                let bms = ed.nle.bookmarks.clone();
+                let mix_changed = ed.nle.audio_mix != Default::default();
+                ed.push_undo_snapshot(snap);
+                ed.nle = ClipNleProject::new_full(dur);
+                ed.nle.bookmarks = bms;
+                ed.nle.sanitize(dur);
+                ed.selected_seg = 0;
+                ed.playhead_sec = 0.0;
+                ed.sync_bounds_from_nle();
+                if mix_changed {
+                    ed.mark_audio_mix_dirty();
                 }
+                events.push(ClipsEvent::EditorSeek(0.0));
+            }
+
+            ui.add_space(4.0);
+
+            // Selected Segment Speed pills
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.label(RichText::new("Speed").size(10.8).color(TEXT_SECONDARY));
+                egui::Frame::new()
+                    .fill(BG_WELL)
+                    .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(egui::Margin::same(2))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for (spd, lbl) in [
+                            (0.5_f32, "0.5×"),
+                            (0.75_f32, "0.75×"),
+                            (1.0_f32, "1.0×"),
+                            (1.5_f32, "1.5×"),
+                            (2.0_f32, "2.0×"),
+                        ] {
+                            let active = (selected_speed - spd).abs() < 0.03;
+                            let btn = egui::Button::new(
+                                RichText::new(lbl).size(10.4).color(if active {
+                                    Color32::WHITE
+                                } else {
+                                    TEXT_SECONDARY
+                                }),
+                            )
+                            .fill(if active {
+                                ACCENT_BLUE
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(5));
+                            if ui.add(btn).clicked() && !active {
+                                let snap = ed.nle.clone();
+                                ed.push_undo_snapshot(snap);
+                                ed.nle.set_segment_speed(ed.selected_seg, spd);
+                            }
+                        }
+                    });
+            });
+
+            // Right-aligned Output Duration Summary
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let summary = format!(
+                    "Final: {:.1}s  ({} kept / {} cut)",
+                    out_dur, kept_count, cut_count
+                );
+                ui.label(RichText::new(summary).strong().size(11.3).color(ACCENT_CYAN));
             });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
-        // Visual Filmstrip Trim Timeline (Draggable IN, OUT & Playhead!)
+        // Multi-Segment Interactive Filmstrip + Waveform + Bookmark Pin Timeline
         let tl_w = ui.available_width().max(260.0);
-        let tl_h = 68.0;
-        let (tl_r, tl_resp) = ui.allocate_exact_size(vec2(tl_w, tl_h), Sense::click_and_drag());
+        let pin_lane_h = 18.0;
+        let film_h = 66.0;
+        let total_tl_h = pin_lane_h + film_h;
+
+        let (full_r, _) = ui.allocate_exact_size(vec2(tl_w, total_tl_h), Sense::hover());
+        let pin_lane_r =
+            Rect::from_min_max(full_r.min, pos2(full_r.max.x, full_r.min.y + pin_lane_h));
+        let film_r = Rect::from_min_max(pos2(full_r.min.x, pin_lane_r.max.y), full_r.max);
+
+        // Interactable filmstrip area (click/drag scrub + right-click toggle segment)
+        let tl_resp = ui.interact(
+            film_r,
+            Id::new("nle_timeline_filmstrip"),
+            Sense::click_and_drag(),
+        );
+
         let p = ui.painter();
 
-        p.rect_filled(tl_r, CornerRadius::same(8), BG_WELL);
+        // Bookmark Pin Lane background
+        p.rect_filled(pin_lane_r, CornerRadius::same(4), BG_HEADER);
+
+        // Filmstrip well background
+        p.rect_filled(film_r, CornerRadius::same(8), BG_WELL);
 
         // Draw filmstrip tiles edge-to-edge
         if !ed.filmstrip_tex.is_empty() {
             let n = ed.filmstrip_tex.len();
-            let tile_w = tl_r.width() / n as f32;
+            let tile_w = film_r.width() / n as f32;
             for (i, tex) in ed.filmstrip_tex.iter().enumerate() {
-                let x0 = tl_r.min.x + i as f32 * tile_w;
+                let x0 = film_r.min.x + i as f32 * tile_w;
                 let tile_r =
-                    Rect::from_min_max(pos2(x0, tl_r.min.y), pos2(x0 + tile_w, tl_r.max.y));
+                    Rect::from_min_max(pos2(x0, film_r.min.y), pos2(x0 + tile_w, film_r.max.y));
                 p.image(
                     tex.id(),
                     tile_r,
@@ -605,89 +1144,247 @@ fn render_clip_editor_view(
             }
         }
 
-        let in_x = tl_r.min.x + (ed.start_sec / dur).clamp(0.0, 1.0) * tl_r.width();
-        let out_x = tl_r.min.x + (ed.end_sec / dur).clamp(0.0, 1.0) * tl_r.width();
-        let play_x = tl_r.min.x + (ed.playhead_sec / dur).clamp(0.0, 1.0) * tl_r.width();
-
-        // Dim outer trimmed-away regions
-        let dim = Color32::from_rgba_unmultiplied(8, 10, 14, 185);
-        if in_x > tl_r.min.x {
+        // Subtle dark scrim + live audio waveform bars across the bottom of the filmstrip
+        if !ed.waveform_peaks.is_empty() {
+            let wave_band = Rect::from_min_max(
+                pos2(film_r.min.x, film_r.max.y - 26.0),
+                film_r.max,
+            );
             p.rect_filled(
-                Rect::from_min_max(tl_r.min, pos2(in_x, tl_r.max.y)),
+                wave_band,
                 CornerRadius::ZERO,
-                dim,
+                Color32::from_rgba_unmultiplied(8, 10, 14, 115),
             );
-        }
-        if out_x < tl_r.max.x {
-            p.rect_filled(
-                Rect::from_min_max(pos2(out_x, tl_r.min.y), tl_r.max),
-                CornerRadius::ZERO,
-                dim,
-            );
-        }
-
-        // Active selection border
-        let sel_r = Rect::from_min_max(pos2(in_x, tl_r.min.y), pos2(out_x, tl_r.max.y));
-        p.rect_stroke(
-            sel_r,
-            CornerRadius::same(4),
-            Stroke::new(2.2_f32, ACCENT_BLUE),
-            StrokeKind::Inside,
-        );
-
-        // Tall draggable IN and OUT trim handles
-        let handle_w = 10.0;
-        let in_handle = Rect::from_center_size(pos2(in_x, tl_r.center().y), vec2(handle_w, tl_h));
-        let out_handle = Rect::from_center_size(pos2(out_x, tl_r.center().y), vec2(handle_w, tl_h));
-        p.rect_filled(in_handle, CornerRadius::same(4), ACCENT_BLUE);
-        p.rect_filled(out_handle, CornerRadius::same(4), ACCENT_BLUE);
-        for hx in [in_x, out_x] {
-            p.line_segment(
-                [
-                    pos2(hx, tl_r.center().y - 11.0),
-                    pos2(hx, tl_r.center().y + 11.0),
-                ],
-                Stroke::new(2.0_f32, Color32::WHITE),
-            );
+            let bars = ed.waveform_peaks.len();
+            let step = film_r.width() / bars as f32;
+            for (i, &pk) in ed.waveform_peaks.iter().enumerate() {
+                let h = (pk.clamp(0.0, 1.0) * 22.0).max(1.5);
+                let x = film_r.min.x + (i as f32 + 0.5) * step;
+                p.line_segment(
+                    [pos2(x, film_r.max.y - 2.0), pos2(x, film_r.max.y - 2.0 - h)],
+                    Stroke::new(
+                        (step * 0.72).clamp(1.0, 2.5),
+                        Color32::from_rgba_unmultiplied(100, 210, 255, 165),
+                    ),
+                );
+            }
         }
 
-        // Crisp white Playhead cursor line
-        p.line_segment(
-            [
-                pos2(play_x, tl_r.min.y - 2.0),
-                pos2(play_x, tl_r.max.y + 2.0),
-            ],
+        // Paint every NLE Segment on the filmstrip
+        for (idx, seg) in ed.nle.segments.iter().enumerate() {
+            let x0 = film_r.min.x + (seg.start_sec / dur).clamp(0.0, 1.0) * film_r.width();
+            let x1 = film_r.min.x + (seg.end_sec / dur).clamp(0.0, 1.0) * film_r.width();
+            let seg_r = Rect::from_min_max(pos2(x0, film_r.min.y), pos2(x1, film_r.max.y));
+            let selected = idx == ed.selected_seg;
+
+            if seg.enabled {
+                if selected {
+                    p.rect_filled(
+                        seg_r,
+                        CornerRadius::same(3),
+                        Color32::from_rgba_unmultiplied(100, 210, 255, 34),
+                    );
+                }
+                let border_col = if selected {
+                    ACCENT_CYAN
+                } else {
+                    Color32::from_rgba_unmultiplied(48, 209, 88, 195)
+                };
+                p.rect_stroke(
+                    seg_r,
+                    CornerRadius::same(3),
+                    Stroke::new(if selected { 2.4_f32 } else { 1.4_f32 }, border_col),
+                    StrokeKind::Inside,
+                );
+
+                // Speed badge when != 1.0x
+                if (seg.speed - 1.0).abs() > 0.01 && seg_r.width() >= 28.0 {
+                    let spd_txt = format!("{:.2}×", seg.speed)
+                        .replace(".00×", "×")
+                        .replace("0×", "×");
+                    let badge_r =
+                        Rect::from_min_size(pos2(seg_r.min.x + 4.0, seg_r.min.y + 4.0), vec2(32.0, 15.0));
+                    p.rect_filled(
+                        badge_r,
+                        CornerRadius::same(4),
+                        Color32::from_rgba_unmultiplied(10, 132, 255, 225),
+                    );
+                    p.text(
+                        badge_r.center(),
+                        Align2::CENTER_CENTER,
+                        spd_txt,
+                        FontId::proportional(9.6),
+                        Color32::WHITE,
+                    );
+                }
+            } else {
+                // Cut / Disabled segment: darkened red tint + diagonal cross-hatch + strikethrough!
+                p.rect_filled(
+                    seg_r,
+                    CornerRadius::same(2),
+                    Color32::from_rgba_unmultiplied(145, 22, 26, 155),
+                );
+                let clipped = p.with_clip_rect(seg_r);
+                let hatch_col = Color32::from_rgba_unmultiplied(255, 95, 88, 110);
+                let spacing = 12.0;
+                let mut offset = -seg_r.height();
+                while offset < seg_r.width() + seg_r.height() {
+                    clipped.line_segment(
+                        [
+                            pos2(seg_r.min.x + offset, seg_r.min.y),
+                            pos2(seg_r.min.x + offset + seg_r.height(), seg_r.max.y),
+                        ],
+                        Stroke::new(1.1_f32, hatch_col),
+                    );
+                    offset += spacing;
+                }
+                // Horizontal strikethrough line
+                clipped.line_segment(
+                    [
+                        pos2(seg_r.min.x + 2.0, seg_r.center().y),
+                        pos2(seg_r.max.x - 2.0, seg_r.center().y),
+                    ],
+                    Stroke::new(1.8_f32, DANGER_RED),
+                );
+                if seg_r.width() >= 34.0 {
+                    let cut_tag = Rect::from_center_size(seg_r.center(), vec2(30.0, 15.0));
+                    clipped.rect_filled(
+                        cut_tag,
+                        CornerRadius::same(4),
+                        Color32::from_rgba_unmultiplied(20, 10, 12, 210),
+                    );
+                    clipped.text(
+                        cut_tag.center(),
+                        Align2::CENTER_CENTER,
+                        "CUT",
+                        FontId::proportional(9.5),
+                        DANGER_RED,
+                    );
+                }
+                p.rect_stroke(
+                    seg_r,
+                    CornerRadius::same(2),
+                    Stroke::new(
+                        if selected { 2.2_f32 } else { 1.2_f32 },
+                        if selected {
+                            Color32::from_rgb(255, 110, 96)
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 69, 58, 170)
+                        },
+                    ),
+                    StrokeKind::Inside,
+                );
+            }
+
+            // Crisp split divider line between adjacent segments
+            if idx > 0 {
+                p.line_segment(
+                    [pos2(x0, film_r.min.y), pos2(x0, film_r.max.y)],
+                    Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(245, 248, 255, 190)),
+                );
+            }
+        }
+
+        // Clickable ★ Bookmark Pins along the top lane (plus faint vertical guide lines)
+        let mut clicked_bookmark_time: Option<f32> = None;
+        for (bi, bm) in ed.nle.bookmarks.iter().enumerate() {
+            let bx = film_r.min.x + (bm.time_sec / dur).clamp(0.0, 1.0) * film_r.width();
+            let pin_r = Rect::from_center_size(
+                pos2(bx.clamp(pin_lane_r.min.x + 8.0, pin_lane_r.max.x - 8.0), pin_lane_r.center().y),
+                vec2(16.0, pin_lane_h),
+            );
+            let pin_resp = ui
+                .interact(
+                    pin_r,
+                    Id::new(("nle_bm_pin", bi)),
+                    Sense::click(),
+                )
+                .on_hover_text(format!(
+                    "★ {} ({})\nClick to jump playhead here",
+                    if bm.label.is_empty() {
+                        "Highlight"
+                    } else {
+                        &bm.label
+                    },
+                    format_timecode(bm.time_sec)
+                ));
+
+            let p_bm = ui.painter();
+            p_bm.line_segment(
+                [pos2(bx, pin_lane_r.max.y), pos2(bx, film_r.max.y)],
+                Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(255, 159, 10, if pin_resp.hovered() { 210 } else { 95 }),
+                ),
+            );
+            if pin_resp.hovered() {
+                p_bm.circle_filled(
+                    pin_r.center(),
+                    8.0,
+                    Color32::from_rgba_unmultiplied(255, 159, 10, 55),
+                );
+            }
+            p_bm.text(
+                pin_r.center(),
+                Align2::CENTER_CENTER,
+                "★",
+                FontId::proportional(12.0),
+                if pin_resp.hovered() {
+                    Color32::WHITE
+                } else {
+                    ACCENT_AMBER
+                },
+            );
+            if pin_resp.clicked() {
+                clicked_bookmark_time = Some(bm.time_sec);
+            }
+        }
+
+        if let Some(bm_t) = clicked_bookmark_time {
+            ed.playhead_sec = bm_t.clamp(0.0, dur);
+            if let Some(si) = ed.segment_at_time(ed.playhead_sec) {
+                ed.selected_seg = si;
+            }
+            ed.last_seek_sent = ed.playhead_sec;
+            events.push(ClipsEvent::EditorSeek(ed.playhead_sec));
+        }
+
+        // Crisp white Playhead cursor line across pin lane + filmstrip
+        let play_x = film_r.min.x + (ed.playhead_sec / dur).clamp(0.0, 1.0) * film_r.width();
+        let p_ph = ui.painter();
+        p_ph.line_segment(
+            [pos2(play_x, pin_lane_r.min.y + 1.0), pos2(play_x, film_r.max.y + 2.0)],
             Stroke::new(2.2_f32, Color32::WHITE),
         );
-        p.circle_filled(pos2(play_x, tl_r.min.y + 4.0), 4.5, Color32::WHITE);
+        p_ph.add(egui::Shape::convex_polygon(
+            vec![
+                pos2(play_x - 5.0, pin_lane_r.min.y + 1.0),
+                pos2(play_x + 5.0, pin_lane_r.min.y + 1.0),
+                pos2(play_x, pin_lane_r.min.y + 7.5),
+            ],
+            Color32::WHITE,
+            Stroke::NONE,
+        ));
 
-        // Pointer interaction for IN / OUT / Playhead scrubbing
-        if let Some(pos) = tl_resp.interact_pointer_pos() {
-            let t = (((pos.x - tl_r.min.x) / tl_r.width()).clamp(0.0, 1.0)) * dur;
-            if tl_resp.drag_started() || tl_resp.clicked() {
-                if (pos.x - in_x).abs() <= 14.0 {
-                    ed.drag = TimelineDrag::InHandle;
-                } else if (pos.x - out_x).abs() <= 14.0 {
-                    ed.drag = TimelineDrag::OutHandle;
-                } else {
-                    ed.drag = TimelineDrag::Playhead;
+        // Pointer interaction on filmstrip: click selects segment & seeks, drag scrubs, right-click toggles Cut/Restore
+        if tl_resp.secondary_clicked() {
+            if let Some(pos) = tl_resp.interact_pointer_pos() {
+                let t = (((pos.x - film_r.min.x) / film_r.width()).clamp(0.0, 1.0)) * dur;
+                if let Some(si) = ed.segment_at_time(t) {
+                    ed.selected_seg = si;
+                    perform_toggle_segment(ed, si);
                 }
             }
+        } else if let Some(pos) = tl_resp.interact_pointer_pos() {
+            let t = (((pos.x - film_r.min.x) / film_r.width()).clamp(0.0, 1.0)) * dur;
+            if tl_resp.drag_started() || tl_resp.clicked() {
+                ed.drag = TimelineDrag::Playhead;
+            }
             if tl_resp.dragged() || tl_resp.clicked() {
-                match ed.drag {
-                    TimelineDrag::InHandle => {
-                        ed.start_sec = t.min((ed.end_sec - 0.3).max(0.0));
-                        ed.playhead_sec = ed.start_sec;
-                    }
-                    TimelineDrag::OutHandle => {
-                        ed.end_sec = t.max((ed.start_sec + 0.3).min(dur));
-                        ed.playhead_sec = ed.end_sec;
-                    }
-                    TimelineDrag::Playhead | TimelineDrag::None => {
-                        ed.playhead_sec = t.clamp(ed.start_sec, ed.end_sec);
-                    }
+                ed.playhead_sec = t;
+                if let Some(si) = ed.segment_at_time(t) {
+                    ed.selected_seg = si;
                 }
-                // Show instant filmstrip frame immediately while dragging, and request crisp seek frame when moved >0.15s
                 if (ed.playhead_sec - ed.last_seek_sent).abs() >= 0.15 || tl_resp.clicked() {
                     ed.last_seek_sent = ed.playhead_sec;
                     events.push(ClipsEvent::EditorSeek(ed.playhead_sec));
@@ -703,7 +1400,318 @@ fn render_clip_editor_view(
         }
     });
 
-    // Share / Export to Discord Compression Tier Modal
+    ui.add_space(8.0);
+
+    // 4. Compact Pro Controls Strip: Separate Audio Track Mixer + 9:16 Aspect & Fades
+    apple_card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let avail_w = ui.available_width();
+        let left_w = (avail_w * 0.48).clamp(240.0, 480.0);
+        let right_w = (avail_w - left_w - 18.0).max(240.0);
+
+        ui.horizontal_top(|ui| {
+            // Left Column: Separate Audio Track Mixer (Game / Desktop + Microphone)
+            ui.allocate_ui_with_layout(
+                vec2(left_w, 0.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Audio Mix")
+                                .strong()
+                                .size(11.8)
+                                .color(TEXT_PRIMARY),
+                        );
+                        if ed.has_separate_tracks {
+                            draw_inline_pill(ui, "Game + Mic", ACCENT_GREEN);
+                        } else {
+                            let resp = draw_inline_pill_resp(ui, "Single Track", TEXT_MUTED);
+                            resp.on_hover_text(
+                                "This clip was recorded with a single mixed audio track. Enable 'Separate Audio Tracks (Game + Mic)' in Clips settings for independent mixing on new clips.",
+                            );
+                        }
+                        if ed.audio_mix_rendering {
+                            ui.label(
+                                RichText::new("Updating mix...")
+                                    .size(10.4)
+                                    .color(ACCENT_CYAN),
+                            );
+                        }
+                    });
+
+                    ui.add_space(5.0);
+                    let slider_w = (left_w - 148.0).clamp(72.0, 230.0);
+
+                    // Row 1: Game / Desktop Track
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.allocate_ui(vec2(58.0, 22.0), |ui| {
+                            ui.label(
+                                RichText::new("Game / PC")
+                                    .size(11.0)
+                                    .color(if ed.nle.audio_mix.mute_game {
+                                        TEXT_MUTED
+                                    } else {
+                                        TEXT_SECONDARY
+                                    }),
+                            );
+                        });
+                        let mute_g = egui::Button::new(
+                            RichText::new("M").strong().size(10.5).color(
+                                if ed.nle.audio_mix.mute_game {
+                                    Color32::WHITE
+                                } else {
+                                    TEXT_SECONDARY
+                                },
+                            ),
+                        )
+                        .fill(if ed.nle.audio_mix.mute_game {
+                            DANGER_RED
+                        } else {
+                            BG_WELL
+                        })
+                        .corner_radius(CornerRadius::same(5))
+                        .min_size(vec2(22.0, 20.0));
+                        if ui
+                            .add(mute_g)
+                            .on_hover_text("Mute / Unmute Game & Desktop audio track")
+                            .clicked()
+                        {
+                            ed.nle.audio_mix.mute_game = !ed.nle.audio_mix.mute_game;
+                            ed.mark_audio_mix_dirty();
+                        }
+
+                        let g_resp = apple_slider(
+                            ui,
+                            &mut ed.nle.audio_mix.game_volume,
+                            0.0..=2.0,
+                            ACCENT_GREEN,
+                            !ed.nle.audio_mix.mute_game,
+                            slider_w,
+                        );
+                        if g_resp.changed() {
+                            ed.mark_audio_mix_dirty();
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{:.0}%",
+                                ed.nle.audio_mix.game_volume * 100.0
+                            ))
+                            .size(10.8)
+                            .color(TEXT_SECONDARY),
+                        );
+                    });
+
+                    ui.add_space(3.0);
+
+                    // Row 2: Microphone Track
+                    let mic_enabled = ed.has_separate_tracks;
+                    let mic_row = ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.allocate_ui(vec2(58.0, 22.0), |ui| {
+                            ui.label(
+                                RichText::new("Mic")
+                                    .size(11.0)
+                                    .color(if !mic_enabled || ed.nle.audio_mix.mute_mic {
+                                        TEXT_MUTED
+                                    } else {
+                                        TEXT_SECONDARY
+                                    }),
+                            );
+                        });
+                        let mute_m = egui::Button::new(
+                            RichText::new("M").strong().size(10.5).color(
+                                if mic_enabled && ed.nle.audio_mix.mute_mic {
+                                    Color32::WHITE
+                                } else {
+                                    TEXT_MUTED
+                                },
+                            ),
+                        )
+                        .fill(if mic_enabled && ed.nle.audio_mix.mute_mic {
+                            DANGER_RED
+                        } else {
+                            BG_WELL
+                        })
+                        .corner_radius(CornerRadius::same(5))
+                        .min_size(vec2(22.0, 20.0));
+                        if ui
+                            .add_enabled(mic_enabled, mute_m)
+                            .on_hover_text(if mic_enabled {
+                                "Mute / Unmute Microphone audio track"
+                            } else {
+                                "Enable Separate Audio Tracks for new clips"
+                            })
+                            .clicked()
+                        {
+                            ed.nle.audio_mix.mute_mic = !ed.nle.audio_mix.mute_mic;
+                            ed.mark_audio_mix_dirty();
+                        }
+
+                        let m_resp = apple_slider(
+                            ui,
+                            &mut ed.nle.audio_mix.mic_volume,
+                            0.0..=2.0,
+                            ACCENT_AMBER,
+                            mic_enabled && !ed.nle.audio_mix.mute_mic,
+                            slider_w,
+                        );
+                        if m_resp.changed() {
+                            ed.mark_audio_mix_dirty();
+                        }
+                        if !mic_enabled {
+                            m_resp.on_hover_text("Enable Separate Audio Tracks for new clips");
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{:.0}%",
+                                ed.nle.audio_mix.mic_volume * 100.0
+                            ))
+                            .size(10.8)
+                            .color(if mic_enabled {
+                                TEXT_SECONDARY
+                            } else {
+                                TEXT_MUTED
+                            }),
+                        );
+                    });
+                    if !mic_enabled {
+                        mic_row
+                            .response
+                            .on_hover_text("Enable Separate Audio Tracks for new clips");
+                    }
+                },
+            );
+
+            ui.separator();
+
+            // Right Column: 9:16 Aspect Ratio Selector + Pan X + Audio/Video Fades
+            ui.allocate_ui_with_layout(
+                vec2(right_w, 0.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            RichText::new("Framing")
+                                .strong()
+                                .size(11.8)
+                                .color(TEXT_PRIMARY),
+                        );
+
+                        egui::Frame::new()
+                            .fill(BG_WELL)
+                            .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(egui::Margin::same(2))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                for mode in [
+                                    ClipAspectMode::Original,
+                                    ClipAspectMode::Vertical9x16Blur,
+                                    ClipAspectMode::Vertical9x16Crop,
+                                ] {
+                                    let active = ed.nle.aspect_mode == mode;
+                                    let btn = egui::Button::new(
+                                        RichText::new(aspect_mode_label(mode)).size(10.6).color(
+                                            if active { Color32::WHITE } else { TEXT_SECONDARY },
+                                        ),
+                                    )
+                                    .fill(if active {
+                                        ACCENT_BLUE
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    })
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(5));
+                                    if ui.add(btn).clicked() && !active {
+                                        let snap = ed.nle.clone();
+                                        ed.push_undo_snapshot(snap);
+                                        ed.nle.aspect_mode = mode;
+                                    }
+                                }
+                            });
+                    });
+
+                    if ed.nle.aspect_mode == ClipAspectMode::Vertical9x16Crop {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("Pan X").size(10.8).color(TEXT_SECONDARY));
+                            let pan_w = (right_w - 140.0).clamp(70.0, 210.0);
+                            apple_slider(
+                                ui,
+                                &mut ed.nle.crop_x_offset,
+                                -1.0..=1.0,
+                                ACCENT_CYAN,
+                                true,
+                                pan_w,
+                            );
+                            let pct = (ed.nle.crop_x_offset * 100.0).round() as i32;
+                            ui.label(
+                                RichText::new(format!("{pct:+}%"))
+                                    .size(10.6)
+                                    .color(ACCENT_CYAN),
+                            );
+                            if pct != 0 && ui.small_button("Center").clicked() {
+                                ed.nle.crop_x_offset = 0.0;
+                            }
+                        });
+                    }
+
+                    ui.add_space(5.0);
+
+                    // Audio Fade In/Out + Video Fade In/Out (0.0s–2.0s)
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().item_spacing.y = 4.0;
+
+                        ui.label(RichText::new("Audio Fade").size(10.8).color(TEXT_SECONDARY));
+                        ui.label(RichText::new("In").size(10.4).color(TEXT_MUTED));
+                        let af_in = ui.add(
+                            egui::DragValue::new(&mut ed.nle.audio_mix.fade_in_sec)
+                                .range(0.0..=2.0)
+                                .speed(0.05)
+                                .fixed_decimals(1)
+                                .suffix("s"),
+                        );
+                        ui.label(RichText::new("Out").size(10.4).color(TEXT_MUTED));
+                        let af_out = ui.add(
+                            egui::DragValue::new(&mut ed.nle.audio_mix.fade_out_sec)
+                                .range(0.0..=2.0)
+                                .speed(0.05)
+                                .fixed_decimals(1)
+                                .suffix("s"),
+                        );
+                        if af_in.changed() || af_out.changed() {
+                            ed.mark_audio_mix_dirty();
+                        }
+
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Video Fade").size(10.8).color(TEXT_SECONDARY));
+                        ui.label(RichText::new("In").size(10.4).color(TEXT_MUTED));
+                        ui.add(
+                            egui::DragValue::new(&mut ed.nle.video_fade_in_sec)
+                                .range(0.0..=2.0)
+                                .speed(0.05)
+                                .fixed_decimals(1)
+                                .suffix("s"),
+                        );
+                        ui.label(RichText::new("Out").size(10.4).color(TEXT_MUTED));
+                        ui.add(
+                            egui::DragValue::new(&mut ed.nle.video_fade_out_sec)
+                                .range(0.0..=2.0)
+                                .speed(0.05)
+                                .fixed_decimals(1)
+                                .suffix("s"),
+                        );
+                    });
+                },
+            );
+        });
+    });
+
+    // 5. Share / Export to Discord Compression Tier Modal (routes through NLE export!)
     if ed.show_share_modal {
         let ctx = ui.ctx().clone();
         if modal_escape_pressed(&ctx) {
@@ -714,11 +1722,13 @@ fn render_clip_editor_view(
         let ctx = ui.ctx().clone();
         let backdrop_clicked = draw_modal_backdrop(&ctx, "clip_share_backdrop");
         let screen = ctx.screen_rect();
-        let modal_w = (screen.width() - 48.0).clamp(340.0, 440.0);
-        let modal_h = (screen.height() - 64.0).clamp(320.0, 395.0);
+        let modal_w = (screen.width() - 48.0).clamp(350.0, 460.0);
+        let modal_h = (screen.height() - 64.0).clamp(340.0, 420.0);
         let mut open = true;
-        let sel_dur = (ed.end_sec - ed.start_sec).max(0.2);
-        let win_resp = egui::Window::new("Share Clip to Discord")
+        let out_dur = ed.nle.output_duration_sec().max(0.2);
+        let kept_n = ed.nle.kept_segments().len();
+        let aspect_txt = aspect_mode_label(ed.nle.aspect_mode);
+        let win_resp = egui::Window::new("Share Edited Clip to Discord")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -740,12 +1750,10 @@ fn render_clip_editor_view(
                 );
                 ui.label(
                     RichText::new(format!(
-                        "Trimmed selection: {} -> {} ({:.1}s) · Hardware GPU encoding",
-                        format_timecode(ed.start_sec),
-                        format_timecode(ed.end_sec),
-                        sel_dur
+                        "Edited output: {:.1}s ({kept_n} seg) · {aspect_txt} · Includes cuts, speed, fades & audio mix",
+                        out_dur
                     ))
-                    .size(11.2)
+                    .size(11.0)
                     .color(TEXT_MUTED),
                 );
 
@@ -797,7 +1805,7 @@ fn render_clip_editor_view(
                 ui.label(
                     RichText::new(format!(
                         "Output estimate: {}",
-                        ed.selected_tier.estimate_summary(sel_dur)
+                        ed.selected_tier.estimate_summary(out_dur)
                     ))
                     .size(11.0)
                     .color(ACCENT_CYAN),
@@ -806,9 +1814,9 @@ fn render_clip_editor_view(
                 ui.add_space(10.0);
                 let go_btn = egui::Button::new(
                     RichText::new(if busy {
-                        "Compressing on GPU..."
+                        "Rendering & Compressing on GPU..."
                     } else {
-                        "Compress & Open Drag-Drop Window"
+                        "Export & Open Drag-Drop Window"
                     })
                     .strong()
                     .color(Color32::WHITE),
@@ -818,11 +1826,8 @@ fn render_clip_editor_view(
                 .min_size(vec2(ui.available_width(), 34.0));
 
                 if ui.add_enabled(!busy, go_btn).clicked() {
-                    events.push(ClipsEvent::EditorExportDiscord {
-                        path: ed.media.path.clone(),
-                        start_sec: ed.start_sec,
-                        end_sec: ed.end_sec,
-                        tier: ed.selected_tier,
+                    events.push(ClipsEvent::ExportNle {
+                        tier: Some(ed.selected_tier),
                     });
                     ed.show_share_modal = false;
                 }
@@ -1021,7 +2026,7 @@ pub fn render_discord_drop_popup_viewport(
 }
 
 // ============================================================================
-// 3. Clips Gallery View (Instant Replay Controls + 16:9 Clip Cards)
+// 3. Clips Gallery View (Instant Replay Controls + Game Filters + 16:9 Clip Cards)
 // ============================================================================
 
 fn render_clips_gallery_view(
@@ -1053,8 +2058,18 @@ fn render_clips_gallery_view(
                         "Continuously buffers the last 15–120 seconds of gameplay directly on your GPU (DXGI Desktop Duplication + NVENC/AMF/QSV) with near-zero CPU/FPS impact and 100% anti-cheat safety.",
                     );
 
+                    // Active Encoder + Codec + Zero-Copy status pill
                     let detecting =
                         rt.encoder_label.is_empty() || rt.encoder_label == "Detecting GPU...";
+                    let codec_disp = if !rt.codec_label.is_empty() {
+                        rt.codec_label.as_str()
+                    } else {
+                        match cfg.video_codec.as_str() {
+                            "hevc" => "HEVC",
+                            "av1" => "AV1",
+                            _ => "H.264",
+                        }
+                    };
                     let (badge_txt, enc_col, badge_tip) = if detecting {
                         (
                             "Detecting GPU...".to_string(),
@@ -1068,7 +2083,7 @@ fn render_clips_gallery_view(
                             format!("\nGPU Adapter: {}", rt.gpu_adapter_name)
                         };
                         (
-                            format!("{} · Zero-Copy", rt.encoder_label),
+                            format!("{} · {} · Zero-Copy", rt.encoder_label, codec_disp),
                             ACCENT_GREEN,
                             format!(
                                 "True Zero-Copy D3D11 hardware pipeline ({}). Frames stay in GPU VRAM from desktop capture through encoding for minimal CPU & FPS impact.{adapter_note}",
@@ -1082,7 +2097,7 @@ fn render_clips_gallery_view(
                             format!("\nGPU Adapter: {}", rt.gpu_adapter_name)
                         };
                         (
-                            format!("{} · Compat", rt.encoder_label),
+                            format!("{} · {} · Compat", rt.encoder_label, codec_disp),
                             ACCENT_CYAN,
                             format!(
                                 "Hardware GPU encoding ({}) in compatibility mode (automatic fallback when Zero-Copy D3D11 isn't supported by the active display/driver).{adapter_note}",
@@ -1091,9 +2106,9 @@ fn render_clips_gallery_view(
                         )
                     } else {
                         (
-                            rt.encoder_label.clone(),
+                            format!("{} · {}", rt.encoder_label, codec_disp),
                             ACCENT_AMBER,
-                            "Running on CPU software x264 fallback. Update your GPU driver or click Re-detect GPU below to use hardware AMD AMF / NVIDIA NVENC / Intel QSV.".to_string(),
+                            "Running on CPU software fallback. Update your GPU driver or click Re-detect below to use hardware AMD AMF / NVIDIA NVENC / Intel QSV.".to_string(),
                         )
                     };
                     egui::Frame::new()
@@ -1105,6 +2120,49 @@ fn render_clips_gallery_view(
                             ui.label(RichText::new(badge_txt).size(10.8).color(enc_col))
                                 .on_hover_text(badge_tip);
                         });
+
+                    // Live Active Game pill OR Amber Paused (No Game) pill
+                    if rt.paused_no_game {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(255, 159, 10, 26))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(255, 159, 10, 120),
+                            ))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Paused (No Game)")
+                                        .size(10.8)
+                                        .strong()
+                                        .color(ACCENT_AMBER),
+                                )
+                                .on_hover_text(
+                                    "Replay buffering automatically pauses when no fullscreen/active game is detected ('Record Only In-Game' is ON).",
+                                );
+                            });
+                    } else if !rt.active_game.is_empty() {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(191, 90, 242, 26))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(191, 90, 242, 110),
+                            ))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("🎮 {}", rt.active_game))
+                                        .size(10.8)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .on_hover_text(
+                                    "Detected active game — saved clips will automatically be tagged and grouped under this game.",
+                                );
+                            });
+                    }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if !tools.ready() {
@@ -1142,13 +2200,63 @@ fn render_clips_gallery_view(
                                 events.push(ClipsEvent::SaveReplayNow);
                             }
 
-                            ui.add_space(6.0);
+                            // Quick ★ Bookmark button right next to Save Clip Now
+                            let bm_label = if rt.bookmark_count > 0 {
+                                format!("★ Bookmark ({})", rt.bookmark_count)
+                            } else {
+                                "★ Bookmark".to_string()
+                            };
+                            let bm_btn = egui::Button::new(
+                                RichText::new(bm_label)
+                                    .size(11.2)
+                                    .strong()
+                                    .color(if rt.running && !st.busy {
+                                        ACCENT_AMBER
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                            )
+                            .fill(if rt.running && !st.busy {
+                                Color32::from_rgba_unmultiplied(255, 159, 10, 24)
+                            } else {
+                                BG_WELL
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if rt.running && !st.busy {
+                                    Color32::from_rgba_unmultiplied(255, 159, 10, 110)
+                                } else {
+                                    BORDER_HAIRLINE
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(vec2(96.0, 28.0));
+
+                            let bm_tip = if cfg.bookmark_hotkey.trim().is_empty() {
+                                "Drop a highlight bookmark in the live replay buffer".to_string()
+                            } else {
+                                format!(
+                                    "Drop a highlight bookmark in the live replay buffer (Global Hotkey: {})",
+                                    cfg.bookmark_hotkey
+                                )
+                            };
+                            if ui
+                                .add_enabled(rt.running && !st.busy, bm_btn)
+                                .on_hover_text(bm_tip)
+                                .clicked()
+                            {
+                                events.push(ClipsEvent::AddBookmark);
+                            }
+
+                            ui.add_space(4.0);
                             if apple_toggle(ui, &mut cfg.enabled, true).changed() {
                                 events.push(ClipsEvent::ToggleReplay);
                             }
 
                             ui.add_space(4.0);
-                            let (status_txt, dot_col) = if rt.running {
+                            let (status_txt, dot_col) = if rt.paused_no_game {
+                                ("Paused".to_string(), ACCENT_AMBER)
+                            } else if rt.running {
                                 (
                                     format!(
                                         "Live · {:.0}s / {}s",
@@ -1160,15 +2268,17 @@ fn render_clips_gallery_view(
                                 ("Replay Off".to_string(), TEXT_MUTED)
                             };
                             ui.label(RichText::new(status_txt).size(11.3).color(dot_col));
-                            status_dot(ui, dot_col, rt.running);
+                            status_dot(ui, dot_col, rt.running && !rt.paused_no_game);
                         }
                     });
                 });
 
                 ui.add_space(10.0);
 
+                // Row 1: Video Encoding Controls (Buffer, Res, FPS, Quality, Codec, Encoder)
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.spacing_mut().item_spacing.y = 6.0;
 
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -1232,6 +2342,34 @@ fn render_clips_gallery_view(
                         }
                     });
 
+                    // Video Codec selector (H.264, HEVC (H.265), AV1)
+                    let codec_row = ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(RichText::new("Codec").size(11.2).color(TEXT_SECONDARY));
+                        let mut codec_idx = match cfg.video_codec.as_str() {
+                            "hevc" => 1u32,
+                            "av1" => 2u32,
+                            _ => 0u32,
+                        };
+                        if draw_pill_selector(
+                            ui,
+                            &[(0, "H.264"), (1, "HEVC (H.265)"), (2, "AV1")],
+                            &mut codec_idx,
+                        ) {
+                            cfg.video_codec = match codec_idx {
+                                1 => "hevc".into(),
+                                2 => "av1".into(),
+                                _ => "h264".into(),
+                            };
+                            events.push(ClipsEvent::ConfigChanged {
+                                restart_recorder: true,
+                            });
+                        }
+                    });
+                    codec_row.response.on_hover_text(
+                        "Hardware video codec for clips (HEVC & AV1 give sharper quality at smaller file sizes). Automatically falls back to H.264 if your GPU lacks hardware AV1 or HEVC support.",
+                    );
+
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.label(RichText::new("Encoder").size(11.2).color(TEXT_SECONDARY));
@@ -1281,8 +2419,10 @@ fn render_clips_gallery_view(
 
                 ui.add_space(8.0);
 
+                // Row 2: Audio Capture, Pro Toggles & Save Hotkey
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.spacing_mut().item_spacing.y = 5.0;
 
                     if ui
                         .checkbox(&mut cfg.capture_desktop_audio, "Game / PC Audio")
@@ -1301,6 +2441,53 @@ fn render_clips_gallery_view(
                     {
                         events.push(ClipsEvent::ConfigChanged {
                             restart_recorder: true,
+                        });
+                    }
+                    if ui
+                        .checkbox(
+                            &mut cfg.separate_audio_tracks,
+                            "Separate Audio Tracks (Game + Mic)",
+                        )
+                        .on_hover_text(
+                            "Saves Game/Desktop and Microphone into two separate MP4 audio tracks so you can balance or mute your mic later in the Mini-NLE Editor.",
+                        )
+                        .changed()
+                    {
+                        events.push(ClipsEvent::ConfigChanged {
+                            restart_recorder: true,
+                        });
+                    }
+                    if ui
+                        .checkbox(&mut cfg.auto_detect_game, "Auto-Detect Game")
+                        .on_hover_text(
+                            "Automatically detects the active game to tag, name, and filter your saved clips.",
+                        )
+                        .changed()
+                    {
+                        events.push(ClipsEvent::ConfigChanged {
+                            restart_recorder: false,
+                        });
+                    }
+                    if ui
+                        .checkbox(&mut cfg.only_record_in_game, "Record Only In-Game")
+                        .on_hover_text(
+                            "Automatically pauses GPU replay capture on the desktop and resumes as soon as you enter a game.",
+                        )
+                        .changed()
+                    {
+                        events.push(ClipsEvent::ConfigChanged {
+                            restart_recorder: false,
+                        });
+                    }
+                    if ui
+                        .checkbox(&mut cfg.show_save_overlay, "Save Overlay Toast")
+                        .on_hover_text(
+                            "Shows a sleek non-intrusive corner toast notification when you save a clip or drop a bookmark.",
+                        )
+                        .changed()
+                    {
+                        events.push(ClipsEvent::ConfigChanged {
+                            restart_recorder: false,
                         });
                     }
                     if ui.checkbox(&mut cfg.save_sound, "Save Chime").changed() {
@@ -1330,7 +2517,8 @@ fn render_clips_gallery_view(
                     });
                 });
 
-                if !rt.last_error.is_empty() || !st.error_msg.is_empty() || !st.status_msg.is_empty() {
+                if !rt.last_error.is_empty() || !st.error_msg.is_empty() || !st.status_msg.is_empty()
+                {
                     ui.add_space(8.0);
                     if !st.error_msg.is_empty() {
                         ui.label(RichText::new(&st.error_msg).size(11.2).color(DANGER_RED));
@@ -1348,16 +2536,62 @@ fn render_clips_gallery_view(
 
             ui.add_space(12.0);
 
-            // 2. Gallery Header
-            ui.horizontal(|ui| {
+            // Collect distinct non-empty game names from saved clips for Game Filter Chips
+            let distinct_games: Vec<String> = st
+                .clips
+                .iter()
+                .map(|c| c.game_name.trim())
+                .filter(|g| !g.is_empty())
+                .map(ToOwned::to_owned)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+
+            // Clear stale game filter if no clip currently belongs to that game
+            if let Some(sel) = &st.selected_game_filter {
+                if !distinct_games.iter().any(|g| g.eq_ignore_ascii_case(sel)) {
+                    st.selected_game_filter = None;
+                }
+            }
+
+            let q_lower = st.search_query.trim().to_ascii_lowercase();
+            let filtered_indices: Vec<usize> = st
+                .clips
+                .iter()
+                .enumerate()
+                .filter(|(_, clip)| {
+                    if let Some(game) = &st.selected_game_filter {
+                        if !clip.game_name.eq_ignore_ascii_case(game) {
+                            return false;
+                        }
+                    }
+                    if !q_lower.is_empty() {
+                        let name_hit = clip.name.to_ascii_lowercase().contains(&q_lower);
+                        let game_hit = clip.game_name.to_ascii_lowercase().contains(&q_lower);
+                        if !name_hit && !game_hit {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .map(|(i, _)| i)
+                .collect();
+
+            // 2. Gallery Header + Search + Actions
+            ui.horizontal_wrapped(|ui| {
+                let count_txt = if filtered_indices.len() == st.clips.len() {
+                    format!("Saved Clips ({})", st.clips.len())
+                } else {
+                    format!("Saved Clips ({} / {})", filtered_indices.len(), st.clips.len())
+                };
                 ui.label(
-                    RichText::new(format!("Saved Clips ({})", st.clips.len()))
+                    RichText::new(count_txt)
                         .strong()
                         .size(13.0)
                         .color(TEXT_PRIMARY),
                 );
                 ui.label(
-                    RichText::new("· Click any clip to trim & share directly to Discord")
+                    RichText::new("· Click any clip to cut, mix tracks, frame 9:16 & share to Discord")
                         .size(11.0)
                         .color(TEXT_MUTED),
                 );
@@ -1380,8 +2614,84 @@ fn render_clips_gallery_view(
                     {
                         events.push(ClipsEvent::RefreshGallery);
                     }
+                    if !st.search_query.is_empty() && ui.small_button("×").clicked() {
+                        st.search_query.clear();
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut st.search_query)
+                            .hint_text("Search clips or game...")
+                            .desired_width(156.0),
+                    );
                 });
             });
+
+            // Clickable Game Filter Chips row (when at least one clip has a detected game_name)
+            if !distinct_games.is_empty() {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.y = 4.0;
+
+                    let all_active = st.selected_game_filter.is_none();
+                    let all_btn = egui::Button::new(
+                        RichText::new(format!("All ({})", st.clips.len()))
+                            .size(11.0)
+                            .color(if all_active { Color32::WHITE } else { TEXT_SECONDARY }),
+                    )
+                    .fill(if all_active { ACCENT_BLUE } else { BG_CARD })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if all_active {
+                            ACCENT_BLUE
+                        } else {
+                            BORDER_HAIRLINE
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(12));
+                    if ui.add(all_btn).clicked() {
+                        st.selected_game_filter = None;
+                    }
+
+                    for game in &distinct_games {
+                        let active = st
+                            .selected_game_filter
+                            .as_deref()
+                            .map(|g| g.eq_ignore_ascii_case(game))
+                            .unwrap_or(false);
+                        let game_count = st
+                            .clips
+                            .iter()
+                            .filter(|c| c.game_name.eq_ignore_ascii_case(game))
+                            .count();
+                        let chip = egui::Button::new(
+                            RichText::new(format!("🎮 {game} ({game_count})"))
+                                .size(11.0)
+                                .color(if active { Color32::WHITE } else { TEXT_SECONDARY }),
+                        )
+                        .fill(if active {
+                            Color32::from_rgba_unmultiplied(191, 90, 242, 60)
+                        } else {
+                            BG_CARD
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if active {
+                                ACCENT_PURPLE
+                            } else {
+                                BORDER_HAIRLINE
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(12));
+                        if ui.add(chip).clicked() {
+                            st.selected_game_filter = if active {
+                                None
+                            } else {
+                                Some(game.clone())
+                            };
+                        }
+                    }
+                });
+            }
 
             ui.add_space(8.0);
 
@@ -1409,8 +2719,8 @@ fn render_clips_gallery_view(
                         ui.add_space(3.0);
                         ui.label(
                             RichText::new(format!(
-                                "2. Press {} anytime in-game to save the last {}s with Game Audio + AI Mic",
-                                cfg.save_hotkey, cfg.buffer_seconds
+                                "2. Press {} anytime in-game to save the last {}s (or {} to drop a ★ Bookmark)",
+                                cfg.save_hotkey, cfg.buffer_seconds, cfg.bookmark_hotkey
                             ))
                             .size(12.0)
                             .color(TEXT_SECONDARY),
@@ -1418,11 +2728,29 @@ fn render_clips_gallery_view(
                         ui.add_space(3.0);
                         ui.label(
                             RichText::new(
-                                "3. Click any saved clip to trim it on the timeline & drag-and-drop straight to Discord",
+                                "3. Click any saved clip to open the Mini-NLE Editor, cut dead moments, balance Game/Mic & export",
                             )
                             .size(12.0)
                             .color(TEXT_SECONDARY),
                         );
+                    });
+                });
+            } else if filtered_indices.is_empty() {
+                apple_card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(28.0);
+                        ui.label(
+                            RichText::new("No clips match your current game or search filter.")
+                                .size(13.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.add_space(8.0);
+                        if ui.button("Clear Filters").clicked() {
+                            st.selected_game_filter = None;
+                            st.search_query.clear();
+                        }
+                        ui.add_space(24.0);
                     });
                 });
             } else {
@@ -1447,10 +2775,11 @@ fn render_clips_gallery_view(
                     ..
                 } = st;
 
-                for row in clips.chunks(cols) {
+                for row in filtered_indices.chunks(cols) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
-                        for clip in row {
+                        for &clip_idx in row {
+                            let clip = &clips[clip_idx];
                             egui::Frame::new()
                                 .fill(BG_CARD)
                                 .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
@@ -1545,7 +2874,7 @@ fn render_clips_gallery_view(
                                             );
                                         }
 
-                                        // Clicking thumbnail opens the Clip Video Editor!
+                                        // Clicking thumbnail opens the Mini-NLE Clip Video Editor!
                                         if thumb_resp.clicked() {
                                             events.push(ClipsEvent::OpenClipEditor(
                                                 clip.path.clone(),
@@ -1560,6 +2889,35 @@ fn render_clips_gallery_view(
                                                 .strong()
                                                 .color(TEXT_PRIMARY),
                                         );
+
+                                        // Crisp metadata badges: game_name, 2 Tracks, ★ N bookmarks
+                                        let has_badges = !clip.game_name.is_empty()
+                                            || clip.has_separate_tracks
+                                            || !clip.bookmarks.is_empty();
+                                        if has_badges {
+                                            ui.add_space(4.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 5.0;
+                                                ui.spacing_mut().item_spacing.y = 3.0;
+                                                if !clip.game_name.is_empty() {
+                                                    draw_inline_pill(
+                                                        ui,
+                                                        &format!("🎮 {}", clip.game_name),
+                                                        ACCENT_PURPLE,
+                                                    );
+                                                }
+                                                if clip.has_separate_tracks {
+                                                    draw_inline_pill(ui, "2 Tracks", ACCENT_CYAN);
+                                                }
+                                                if !clip.bookmarks.is_empty() {
+                                                    draw_inline_pill(
+                                                        ui,
+                                                        &format!("★ {}", clip.bookmarks.len()),
+                                                        ACCENT_AMBER,
+                                                    );
+                                                }
+                                            });
+                                        }
 
                                         ui.add_space(6.0);
                                         let confirming_this = confirm_delete_path.as_deref()
@@ -1579,7 +2937,7 @@ fn render_clips_gallery_view(
                                                     .corner_radius(CornerRadius::same(6)),
                                                 )
                                                 .on_hover_text(
-                                                    "Open in Clip Video Editor to trim on the timeline & drag-drop to Discord",
+                                                    "Open in Mini-NLE Clip Editor to cut segments, adjust Game/Mic audio, frame 9:16 & share to Discord",
                                                 )
                                                 .clicked()
                                             {
@@ -1710,13 +3068,37 @@ fn draw_pill_selector(ui: &mut Ui, options: &[(u32, &str)], value: &mut u32) -> 
     changed
 }
 
-fn draw_thumb_pill(p: &egui::Painter, top_left: egui::Pos2, text: &str, color: Color32) {
-    let w = (text.len() as f32 * 6.0 + 10.0).max(38.0);
+fn draw_inline_pill(ui: &mut Ui, text: &str, accent: Color32) {
+    let _ = draw_inline_pill_resp(ui, text, accent);
+}
+
+fn draw_inline_pill_resp(ui: &mut Ui, text: &str, accent: Color32) -> egui::Response {
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(
+            accent.r(),
+            accent.g(),
+            accent.b(),
+            24,
+        ))
+        .stroke(Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 88),
+        ))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(10.0).color(accent));
+        })
+        .response
+}
+
+fn draw_thumb_pill(p: &egui::Painter, top_left: Pos2, text: &str, color: Color32) {
+    let w = (text.chars().count() as f32 * 5.8 + 12.0).max(38.0);
     let r = Rect::from_min_size(top_left, vec2(w, 16.0));
     p.rect_filled(
         r,
         CornerRadius::same(5),
-        Color32::from_rgba_unmultiplied(12, 14, 18, 200),
+        Color32::from_rgba_unmultiplied(12, 14, 18, 205),
     );
     p.text(
         r.center(),
@@ -1725,4 +3107,81 @@ fn draw_thumb_pill(p: &egui::Painter, top_left: egui::Pos2, text: &str, color: C
         FontId::proportional(10.0),
         color,
     );
+}
+
+fn draw_dashed_line(
+    p: &egui::Painter,
+    from: Pos2,
+    to: Pos2,
+    dash_len: f32,
+    gap_len: f32,
+    stroke: Stroke,
+) {
+    let delta = to - from;
+    let total = delta.length();
+    if total <= 0.5 {
+        return;
+    }
+    let dir = delta / total;
+    let step = (dash_len + gap_len).max(1.0);
+    let mut dist = 0.0;
+    while dist < total {
+        let seg_end = (dist + dash_len).min(total);
+        p.line_segment([from + dir * dist, from + dir * seg_end], stroke);
+        dist += step;
+    }
+}
+
+fn draw_dashed_rect(p: &egui::Painter, r: Rect, dash_len: f32, gap_len: f32, stroke: Stroke) {
+    let tl = r.left_top();
+    let tr = r.right_top();
+    let br = r.right_bottom();
+    let bl = r.left_bottom();
+    draw_dashed_line(p, tl, tr, dash_len, gap_len, stroke);
+    draw_dashed_line(p, tr, br, dash_len, gap_len, stroke);
+    draw_dashed_line(p, br, bl, dash_len, gap_len, stroke);
+    draw_dashed_line(p, bl, tl, dash_len, gap_len, stroke);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nle_9x16_crop_rect_centering_panning_and_clamping() {
+        let stage = Rect::from_min_size(pos2(100.0, 50.0), vec2(1600.0, 900.0));
+        let expected_w = 900.0 * (9.0 / 16.0);
+
+        // Centered crop (pan = 0.0)
+        let centered = compute_9x16_crop_rect(stage, 0.0);
+        assert!((centered.width() - expected_w).abs() < 1e-3);
+        assert!((centered.height() - 900.0).abs() < 1e-3);
+        assert!((centered.center().x - stage.center().x).abs() < 1e-3);
+        assert_eq!(centered.min.y, stage.min.y);
+        assert_eq!(centered.max.y, stage.max.y);
+
+        // Full left pan (-1.0) aligns flush with stage left edge
+        let left = compute_9x16_crop_rect(stage, -1.0);
+        assert!((left.min.x - stage.min.x).abs() < 1e-3);
+        assert!((left.width() - expected_w).abs() < 1e-3);
+
+        // Full right pan (+1.0) aligns flush with stage right edge
+        let right = compute_9x16_crop_rect(stage, 1.0);
+        assert!((right.max.x - stage.max.x).abs() < 1e-3);
+        assert!((right.width() - expected_w).abs() < 1e-3);
+
+        // Out-of-bounds and NaN offsets clamp safely inside stage
+        let clamped_lo = compute_9x16_crop_rect(stage, -5.0);
+        assert!((clamped_lo.min.x - stage.min.x).abs() < 1e-3);
+        let clamped_hi = compute_9x16_crop_rect(stage, 9.0);
+        assert!((clamped_hi.max.x - stage.max.x).abs() < 1e-3);
+        let nan_pan = compute_9x16_crop_rect(stage, f32::NAN);
+        assert!((nan_pan.center().x - stage.center().x).abs() < 1e-3);
+
+        // Stage narrower than 9:16 fills stage width without overflowing
+        let narrow = Rect::from_min_size(pos2(10.0, 20.0), vec2(300.0, 900.0));
+        let narrow_crop = compute_9x16_crop_rect(narrow, 0.5);
+        assert!((narrow_crop.width() - 300.0).abs() < 1e-3);
+        assert!((narrow_crop.min.x - narrow.min.x).abs() < 1e-3);
+    }
 }
