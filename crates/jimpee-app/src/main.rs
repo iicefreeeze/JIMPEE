@@ -2440,6 +2440,7 @@ impl eframe::App for JimpeeApp {
                             }
                             ClipsEvent::ConfigChanged { restart_recorder } => {
                                 self.sync_clip_recorder(restart_recorder);
+                                ctx.request_repaint();
                             }
                             ClipsEvent::RedetectGpu => {
                                 self.clip_recorder.redetect_gpu();

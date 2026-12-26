@@ -953,20 +953,29 @@ impl ClipRecorder {
         restart_if_running: bool,
     ) {
         set_active_encoder_preference(&cfg.encoder_preference);
-        let pref_changed = {
+        {
             let mut sh = self.shared.lock();
-            let changed = sh.config.encoder_preference != cfg.encoder_preference;
+            let pref_changed = sh.config.encoder_preference != cfg.encoder_preference;
             sh.config = cfg.clone();
             sh.desktop_device_id = desktop_device_id;
             sh.mic_device_id = mic_device_id;
-            changed
-        };
-        self.want_active.store(cfg.enabled, Ordering::Relaxed);
-        if pref_changed {
-            self.redetect_req.store(true, Ordering::Relaxed);
-        }
-        if restart_if_running || pref_changed {
-            self.restart_req.store(true, Ordering::Relaxed);
+            if pref_changed {
+                sh.encoder = GpuEncoderInfo {
+                    codec: String::new(),
+                    label: "Detecting GPU...".into(),
+                    is_hardware: false,
+                };
+                sh.pipeline_mode = CapturePipelineMode::ZeroCopyPrimary;
+                sh.last_error.clear();
+            }
+            // Store wake predicates while holding `shared` so `wake_cv.wait` can never miss a wakeup.
+            self.want_active.store(cfg.enabled, Ordering::Release);
+            if pref_changed {
+                self.redetect_req.store(true, Ordering::Release);
+            }
+            if restart_if_running || pref_changed {
+                self.restart_req.store(true, Ordering::Release);
+            }
         }
         self.wake_cv.notify_all();
     }
@@ -984,9 +993,10 @@ impl ClipRecorder {
             };
             sh.pipeline_mode = CapturePipelineMode::ZeroCopyPrimary;
             sh.last_error.clear();
+            // Store wake predicates while holding `shared` to prevent Condvar lost wakeups.
+            self.redetect_req.store(true, Ordering::Release);
+            self.restart_req.store(true, Ordering::Release);
         }
-        self.redetect_req.store(true, Ordering::Relaxed);
-        self.restart_req.store(true, Ordering::Relaxed);
         self.wake_cv.notify_all();
     }
 
@@ -1154,8 +1164,13 @@ impl ClipRecorder {
     }
 
     pub fn signal_stop(&self) {
-        self.want_active.store(false, Ordering::Relaxed);
-        self.stop_flag.store(true, Ordering::Relaxed);
+        {
+            // Hold the Condvar mutex while setting stop/active flags so `wake_cv.wait`
+            // in the supervisor thread can never miss the shutdown notification.
+            let _guard = self.shared.lock();
+            self.want_active.store(false, Ordering::Release);
+            self.stop_flag.store(true, Ordering::Release);
+        }
         self.wake_cv.notify_all();
     }
 }
@@ -1326,10 +1341,10 @@ fn sleep_interruptible(
 ) {
     let deadline = Instant::now() + dur;
     let mut guard = shared.lock();
-    while !stop_flag.load(Ordering::Relaxed)
-        && want_active.load(Ordering::Relaxed)
-        && !restart_req.load(Ordering::Relaxed)
-        && !redetect_req.load(Ordering::Relaxed)
+    while !stop_flag.load(Ordering::Acquire)
+        && want_active.load(Ordering::Acquire)
+        && !restart_req.load(Ordering::Acquire)
+        && !redetect_req.load(Ordering::Acquire)
     {
         let now = Instant::now();
         if now >= deadline {
@@ -1369,28 +1384,31 @@ fn mix_block_to_s16le(
     mic_vol: f32,
     out_bytes: &mut [u8],
 ) {
-    let n_samples = desk_buf.len();
+    let n_samples = desk_buf.len().min(mic_buf.len()).min(out_bytes.len() / 2);
+    let desk_slice = &mut desk_buf[..n_samples];
+    let mic_slice = &mut mic_buf[..n_samples];
+
     if use_desk {
-        pop_samples_bulk(desk_q, desk_buf);
+        pop_samples_bulk(desk_q, desk_slice);
     } else {
         let drop_n = desk_q.len().min(n_samples);
         if drop_n > 0 {
             desk_q.drain(..drop_n);
         }
-        desk_buf.fill(0.0);
+        desk_slice.fill(0.0);
     }
     if use_mic {
-        pop_samples_bulk(mic_q, mic_buf);
+        pop_samples_bulk(mic_q, mic_slice);
     } else {
         let drop_n = mic_q.len().min(n_samples);
         if drop_n > 0 {
             mic_q.drain(..drop_n);
         }
-        mic_buf.fill(0.0);
+        mic_slice.fill(0.0);
     }
 
     for i in 0..n_samples {
-        let mixed = (desk_buf[i] * desk_vol + mic_buf[i] * mic_vol).clamp(-1.0, 1.0);
+        let mixed = (desk_slice[i] * desk_vol + mic_slice[i] * mic_vol).clamp(-1.0, 1.0);
         let le = ((mixed * 32767.0) as i16).to_le_bytes();
         out_bytes[i * 2] = le[0];
         out_bytes[i * 2 + 1] = le[1];
@@ -1436,8 +1454,8 @@ fn run_replay_supervisor(
     let mut consecutive_fast_failures = 0u32;
     let mut mode_fast_failures = 0u32;
 
-    while !stop_flag.load(Ordering::Relaxed) {
-        if redetect_req.swap(false, Ordering::Relaxed) {
+    while !stop_flag.load(Ordering::Acquire) {
+        if redetect_req.swap(false, Ordering::AcqRel) {
             let pref = shared.lock().config.encoder_preference.clone();
             detected_enc = detect_gpu_encoder_for_preference(&pref);
             pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
@@ -1453,7 +1471,7 @@ fn run_replay_supervisor(
             publish_pipeline_summary(&detected_enc, pipeline_mode);
         }
 
-        if !want_active.load(Ordering::Relaxed) {
+        if !want_active.load(Ordering::Acquire) {
             consecutive_fast_failures = 0;
             mode_fast_failures = 0;
             pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
@@ -1463,9 +1481,9 @@ fn run_replay_supervisor(
                 sh.started_at = None;
                 sh.pipeline_mode = pipeline_mode;
                 // Sleep at 0 wakeups/sec until enabled, re-detected, or stopped
-                while !stop_flag.load(Ordering::Relaxed)
-                    && !want_active.load(Ordering::Relaxed)
-                    && !redetect_req.load(Ordering::Relaxed)
+                while !stop_flag.load(Ordering::Acquire)
+                    && !want_active.load(Ordering::Acquire)
+                    && !redetect_req.load(Ordering::Acquire)
                 {
                     wake_cv.wait(&mut sh);
                 }
@@ -1473,7 +1491,7 @@ fn run_replay_supervisor(
             continue;
         }
 
-        if restart_req.swap(false, Ordering::Relaxed) {
+        if restart_req.swap(false, Ordering::AcqRel) {
             consecutive_fast_failures = 0;
             mode_fast_failures = 0;
             let pref = shared.lock().config.encoder_preference.clone();
@@ -3558,5 +3576,28 @@ mod tests {
         assert!((s1 - (-0.25 * 32767.0) as i16).abs() <= 1);
         assert!((s2 - (0.9 * 32767.0) as i16).abs() <= 1);
         assert!((s3 - (-0.9 * 32767.0) as i16).abs() <= 1);
+
+        // Short/mismatched buffers & odd output byte slice must never panic
+        let mut dq2: VecDeque<f32> = VecDeque::from(vec![0.5, 0.5, 0.5, 0.5]);
+        let mut mq2: VecDeque<f32> = VecDeque::from(vec![0.25, 0.25, 0.25]);
+        let mut db2 = [0.0_f32; 4];
+        let mut mb2 = [0.0_f32; 2];
+        let mut odd_out = [0xAAu8; 3]; // only room for 1 complete i16 sample (3 / 2 == 1)
+        mix_block_to_s16le(
+            &mut dq2,
+            &mut mq2,
+            &mut db2,
+            &mut mb2,
+            true,
+            true,
+            1.0,
+            1.0,
+            &mut odd_out,
+        );
+        let only = i16::from_le_bytes([odd_out[0], odd_out[1]]);
+        assert!((only - (0.75 * 32767.0) as i16).abs() <= 1);
+        assert_eq!(odd_out[2], 0xAA, "trailing odd byte must remain untouched");
+        assert_eq!(dq2.len(), 3);
+        assert_eq!(mq2.len(), 2);
     }
 }
