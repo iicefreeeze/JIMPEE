@@ -1,5 +1,6 @@
 use crate::clips::{
-    current_clips_pipeline_summary, detect_gpu_encoder_for_preference, detected_gpu_adapter_name,
+    current_clips_pipeline_summary, detect_gpu_encoder_for_codec_and_pref,
+    detected_gpu_adapter_name,
 };
 use crate::com::{program_data_dir, system32_binary};
 use crate::updater::CURRENT_VERSION;
@@ -36,7 +37,10 @@ pub fn collect_diagnostics(
     apo_status: &MicApoStatus,
 ) -> DiagnosticSnapshot {
     let os_info = query_windows_version_summary();
-    let gpu_enc = detect_gpu_encoder_for_preference(&cfg.clips.encoder_preference);
+    let gpu_enc = detect_gpu_encoder_for_codec_and_pref(
+        &cfg.clips.video_codec,
+        &cfg.clips.encoder_preference,
+    );
     let adapter = detected_gpu_adapter_name();
     let pipeline = current_clips_pipeline_summary();
     let mut gpu_parts = vec![format!("{} (codec: {})", gpu_enc.label, gpu_enc.codec)];
@@ -83,9 +87,26 @@ pub fn collect_diagnostics(
         })
         .collect();
 
+    let config_summary = format_config_summary(cfg);
+
+    let recent_logs = collect_recent_logs();
+
+    DiagnosticSnapshot {
+        app_version: format!("v{CURRENT_VERSION} ({})", std::env::consts::ARCH),
+        os_info,
+        gpu_encoder,
+        apo_summary,
+        driver_summary,
+        devices_summary,
+        config_summary,
+        recent_logs,
+    }
+}
+
+fn format_config_summary(cfg: &JimpeeConfig) -> String {
     let mic_ai = &cfg.mic_dsp.ai_noise_cancel;
-    let config_summary = format!(
-        "streamer_mode={}, hotkeys={}, minimize_to_tray={}, mic_ai=(enabled={}, model={:?}, strength={:.2}), mic_gate=(enabled={}, thr={:.1}dB), soundboard=(clips={}, normalize={}, overlap={}, monitor={}), clips=(enabled={}, {}s, {}fps, {}p, quality={}, enc_pref={})",
+    format!(
+        "streamer_mode={}, hotkeys={}, minimize_to_tray={}, mic_ai=(enabled={}, model={:?}, strength={:.2}), mic_gate=(enabled={}, thr={:.1}dB), soundboard=(clips={}, normalize={}, overlap={}, monitor={}), clips=(enabled={}, {}s, {}fps, {}p, quality={}, video_codec={}, enc_pref={}, separate_audio_tracks={}, auto_detect_game={}, only_record_in_game={})",
         cfg.streamer_mode.enabled,
         cfg.hotkeys.enabled,
         cfg.minimize_to_tray,
@@ -103,21 +124,12 @@ pub fn collect_diagnostics(
         cfg.clips.fps,
         cfg.clips.max_height,
         cfg.clips.quality,
+        cfg.clips.video_codec,
         cfg.clips.encoder_preference,
-    );
-
-    let recent_logs = collect_recent_logs();
-
-    DiagnosticSnapshot {
-        app_version: format!("v{CURRENT_VERSION} ({})", std::env::consts::ARCH),
-        os_info,
-        gpu_encoder,
-        apo_summary,
-        driver_summary,
-        devices_summary,
-        config_summary,
-        recent_logs,
-    }
+        cfg.clips.separate_audio_tracks,
+        cfg.clips.auto_detect_game,
+        cfg.clips.only_record_in_game,
+    )
 }
 
 fn sanitize_code_fence_text(s: &str) -> String {
@@ -527,5 +539,20 @@ mod tests {
             extract_device_guid_only(id),
             "{12345678-1234-1234-1234-1234567890ab}"
         );
+    }
+
+    #[test]
+    fn config_summary_reports_clips_codec_tracks_and_game_flags() {
+        let mut cfg = JimpeeConfig::default();
+        cfg.clips.video_codec = "hevc".into();
+        cfg.clips.separate_audio_tracks = true;
+        cfg.clips.auto_detect_game = true;
+        cfg.clips.only_record_in_game = true;
+
+        let summary = format_config_summary(&cfg);
+        assert!(summary.contains("video_codec=hevc"));
+        assert!(summary.contains("separate_audio_tracks=true"));
+        assert!(summary.contains("auto_detect_game=true"));
+        assert!(summary.contains("only_record_in_game=true"));
     }
 }

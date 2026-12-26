@@ -65,18 +65,18 @@ impl CapturePipelineMode {
 
     pub fn next_fallback(self, codec: &str, needs_scale: bool) -> Option<Self> {
         match codec {
-            "h264_amf" => match self {
+            "h264_amf" | "hevc_amf" | "av1_amf" => match self {
                 Self::ZeroCopyPrimary => Some(Self::ZeroCopyAlt),
                 Self::ZeroCopyAlt => Some(Self::GpuCompat),
                 Self::GpuCompat => Some(Self::CpuFallback),
                 Self::CpuFallback => None,
             },
-            "h264_nvenc" => match self {
+            "h264_nvenc" | "hevc_nvenc" | "av1_nvenc" => match self {
                 Self::ZeroCopyPrimary | Self::ZeroCopyAlt => Some(Self::GpuCompat),
                 Self::GpuCompat => Some(Self::CpuFallback),
                 Self::CpuFallback => None,
             },
-            "h264_qsv" => match self {
+            "h264_qsv" | "hevc_qsv" | "av1_qsv" => match self {
                 Self::ZeroCopyPrimary => Some(if needs_scale {
                     Self::ZeroCopyAlt
                 } else {
@@ -147,6 +147,30 @@ fn normalize_encoder_preference(pref: &str) -> &'static str {
         "cpu" => "cpu",
         _ => "auto",
     }
+}
+
+fn normalize_video_codec(video_codec: &str) -> &'static str {
+    match video_codec.trim().to_ascii_lowercase().as_str() {
+        "hevc" | "h265" | "h.265" => "hevc",
+        "av1" => "av1",
+        _ => "h264",
+    }
+}
+
+pub(crate) fn video_codec_label(codec: &str) -> &'static str {
+    if codec.starts_with("av1_") {
+        "AV1"
+    } else if codec.starts_with("hevc_") {
+        "HEVC"
+    } else if codec.is_empty() {
+        ""
+    } else {
+        "H.264"
+    }
+}
+
+pub(crate) fn is_separate_tracks_mode(cfg: &ClipsConfig) -> bool {
+    cfg.separate_audio_tracks && cfg.capture_desktop_audio && cfg.capture_mic_audio
 }
 
 fn set_active_encoder_preference(pref: &str) {
@@ -328,10 +352,160 @@ fn encoder_probe_args(codec: &str) -> &'static [&'static str] {
             "-bf",
             "0",
         ],
+        "hevc_amf" => &[
+            "-c:v",
+            "hevc_amf",
+            "-usage",
+            "transcoding",
+            "-profile",
+            "main",
+            "-rc",
+            "vbr_peak",
+            "-header_insertion_mode",
+            "gop",
+            "-gops_per_idr",
+            "1",
+            "-forced_idr",
+            "true",
+            "-async_depth",
+            "4",
+            "-skip_frame",
+            "false",
+        ],
+        "av1_amf" => &[
+            "-c:v",
+            "av1_amf",
+            "-usage",
+            "transcoding",
+            "-profile",
+            "main",
+            "-rc",
+            "vbr_peak",
+            "-header_insertion_mode",
+            "gop",
+            "-forced_idr",
+            "true",
+            "-bf",
+            "0",
+            "-async_depth",
+            "4",
+            "-skip_frame",
+            "false",
+        ],
         "h264_nvenc" => &["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr"],
+        "hevc_nvenc" => &[
+            "-c:v",
+            "hevc_nvenc",
+            "-preset",
+            "p4",
+            "-tune",
+            "ll",
+            "-profile",
+            "main",
+            "-rc",
+            "vbr",
+            "-forced-idr",
+            "1",
+        ],
+        "av1_nvenc" => &[
+            "-c:v",
+            "av1_nvenc",
+            "-preset",
+            "p4",
+            "-tune",
+            "ll",
+            "-rc",
+            "vbr",
+            "-forced-idr",
+            "1",
+        ],
         "h264_qsv" => &["-c:v", "h264_qsv", "-preset", "veryfast"],
+        "hevc_qsv" => &[
+            "-c:v",
+            "hevc_qsv",
+            "-preset",
+            "veryfast",
+            "-profile",
+            "main",
+            "-forced_idr",
+            "1",
+            "-async_depth",
+            "4",
+        ],
+        "av1_qsv" => &[
+            "-c:v",
+            "av1_qsv",
+            "-preset",
+            "veryfast",
+            "-profile",
+            "main",
+            "-forced_idr",
+            "1",
+            "-async_depth",
+            "4",
+        ],
         _ => &["-c:v", "libx264", "-preset", "ultrafast"],
     }
+}
+
+fn hw_encoder_descriptor(codec_family: &str, vendor: &str) -> (&'static str, &'static str, bool) {
+    match (codec_family, vendor) {
+        ("av1", "nvenc") => ("av1_nvenc", "NVIDIA NVENC AV1", true),
+        ("hevc", "nvenc") => ("hevc_nvenc", "NVIDIA NVENC HEVC", true),
+        ("h264", "nvenc") => ("h264_nvenc", "NVIDIA NVENC GPU", true),
+        ("av1", "amf") => ("av1_amf", "AMD AMF AV1", true),
+        ("hevc", "amf") => ("hevc_amf", "AMD AMF HEVC", true),
+        ("h264", "amf") => ("h264_amf", "AMD AMF GPU", true),
+        ("av1", "qsv") => ("av1_qsv", "Intel QuickSync AV1", true),
+        ("hevc", "qsv") => ("hevc_qsv", "Intel QuickSync HEVC", true),
+        ("h264", "qsv") => ("h264_qsv", "Intel QuickSync GPU", true),
+        _ => ("libx264", "CPU x264 (Fallback)", false),
+    }
+}
+
+/// Builds the ordered hardware encoder probe candidates for `(video_codec, pref, adapter_name)`.
+/// Gracefully falls back within each vendor: `av1 -> hevc -> h264` (and ultimately `libx264`).
+pub(crate) fn build_encoder_candidates(
+    video_codec: &str,
+    pref: &str,
+    adapter_name: &str,
+) -> Vec<(&'static str, &'static str, bool)> {
+    let norm_pref = normalize_encoder_preference(pref);
+    if norm_pref == "cpu" {
+        return Vec::new();
+    }
+    let norm_codec = normalize_video_codec(video_codec);
+    let codec_chain: &[&str] = match norm_codec {
+        "av1" => &["av1", "hevc", "h264"],
+        "hevc" => &["hevc", "h264"],
+        _ => &["h264"],
+    };
+    let vendors: &[&str] = match norm_pref {
+        "nvenc" => &["nvenc"],
+        "amf" => &["amf"],
+        "qsv" => &["qsv"],
+        _ => {
+            let adapter_l = adapter_name.to_ascii_lowercase();
+            if adapter_l.contains("amd") || adapter_l.contains("radeon") {
+                &["amf", "nvenc", "qsv"]
+            } else if adapter_l.contains("intel")
+                && !adapter_l.contains("nvidia")
+                && !adapter_l.contains("geforce")
+            {
+                &["qsv", "nvenc", "amf"]
+            } else {
+                &["nvenc", "amf", "qsv"]
+            }
+        }
+    };
+
+    let mut out = Vec::with_capacity(vendors.len() * codec_chain.len());
+    for &vendor in vendors {
+        for &family in codec_chain {
+            out.push(hw_encoder_descriptor(family, vendor));
+        }
+    }
+    out
 }
 
 /// Probes available GPU hardware encoders using `"auto"` priority (adapter-aware NVENC/AMF/QSV -> x264).
@@ -343,11 +517,20 @@ pub fn detect_gpu_encoder() -> GpuEncoderInfo {
 /// Probes available GPU hardware encoders honoring a user preference
 /// (`"auto"`, `"nvenc"`, `"amf"`, `"qsv"`, or `"cpu"`).
 pub fn detect_gpu_encoder_for_preference(pref: &str) -> GpuEncoderInfo {
-    let norm = normalize_encoder_preference(pref);
+    detect_gpu_encoder_for_codec_and_pref("h264", pref)
+}
+
+/// Probes available GPU hardware encoders honoring both requested `video_codec`
+/// (`"h264"`, `"hevc"`, `"av1"`) and `encoder_preference` (`"auto"`, `"nvenc"`, `"amf"`, `"qsv"`, `"cpu"`),
+/// with automatic graceful codec fallback (`av1 -> hevc -> h264 -> libx264`).
+pub fn detect_gpu_encoder_for_codec_and_pref(video_codec: &str, pref: &str) -> GpuEncoderInfo {
+    let norm_codec = normalize_video_codec(video_codec);
+    let norm_pref = normalize_encoder_preference(pref);
+    let cache_key = format!("{norm_codec}:{norm_pref}");
     if let Some(cached) = CACHED_GPU_ENCODERS
         .lock()
         .as_ref()
-        .and_then(|m| m.get(norm))
+        .and_then(|m| m.get(&cache_key))
         .cloned()
     {
         return cached;
@@ -362,7 +545,7 @@ pub fn detect_gpu_encoder_for_preference(pref: &str) -> GpuEncoderInfo {
         };
     };
 
-    if norm == "cpu" {
+    if norm_pref == "cpu" {
         let cpu = GpuEncoderInfo {
             codec: "libx264".into(),
             label: "CPU x264".into(),
@@ -371,31 +554,12 @@ pub fn detect_gpu_encoder_for_preference(pref: &str) -> GpuEncoderInfo {
         CACHED_GPU_ENCODERS
             .lock()
             .get_or_insert_with(HashMap::new)
-            .insert(norm.to_string(), cpu.clone());
+            .insert(cache_key, cpu.clone());
         return cpu;
     }
 
-    let candidates: Vec<(&'static str, &'static str, bool)> = match norm {
-        "nvenc" => vec![("h264_nvenc", "NVIDIA NVENC GPU", true)],
-        "amf" => vec![("h264_amf", "AMD AMF GPU", true)],
-        "qsv" => vec![("h264_qsv", "Intel QuickSync GPU", true)],
-        _ => {
-            let adapter_l = detected_gpu_adapter_name().to_ascii_lowercase();
-            if adapter_l.contains("amd") || adapter_l.contains("radeon") {
-                vec![
-                    ("h264_amf", "AMD AMF GPU", true),
-                    ("h264_nvenc", "NVIDIA NVENC GPU", true),
-                    ("h264_qsv", "Intel QuickSync GPU", true),
-                ]
-            } else {
-                vec![
-                    ("h264_nvenc", "NVIDIA NVENC GPU", true),
-                    ("h264_amf", "AMD AMF GPU", true),
-                    ("h264_qsv", "Intel QuickSync GPU", true),
-                ]
-            }
-        }
-    };
+    let adapter = detected_gpu_adapter_name();
+    let candidates = build_encoder_candidates(norm_codec, norm_pref, &adapter);
 
     let mut detected = cpu_fallback_encoder();
     for (codec, label, hw) in candidates {
@@ -407,7 +571,7 @@ pub fn detect_gpu_encoder_for_preference(pref: &str) -> GpuEncoderInfo {
             "-f",
             "lavfi",
             "-i",
-            "color=c=black:s=320x180:d=0.1",
+            "color=c=black:s=320x192:d=0.1",
             "-pix_fmt",
             "nv12",
             "-frames:v",
@@ -433,7 +597,7 @@ pub fn detect_gpu_encoder_for_preference(pref: &str) -> GpuEncoderInfo {
     CACHED_GPU_ENCODERS
         .lock()
         .get_or_insert_with(HashMap::new)
-        .insert(norm.to_string(), detected.clone());
+        .insert(cache_key, detected.clone());
     detected
 }
 
@@ -452,8 +616,14 @@ pub(crate) fn build_video_encoder_args(
     include_sw_pix_fmt: bool,
 ) -> Vec<String> {
     let (cq, mbps, max_mbps) = quality_params(quality);
+    let cq_av1 = ((cq * 63 + 25) / 51).min(63);
     let gop = (fps * 2).to_string(); // exact 2-second keyframe alignment for clean HLS segments
     let bufsize = format!("{}M", max_mbps * 2);
+    let amf_quality = if quality == "Compact" {
+        "speed"
+    } else {
+        "balanced"
+    };
     match enc.codec.as_str() {
         "h264_nvenc" => {
             let mut args = vec![
@@ -484,12 +654,67 @@ pub(crate) fn build_video_encoder_args(
             }
             args
         }
+        "hevc_nvenc" => {
+            let mut args = vec![
+                "-c:v".into(),
+                "hevc_nvenc".into(),
+                "-preset".into(),
+                "p4".into(),
+                "-tune".into(),
+                "ll".into(),
+                "-profile".into(),
+                "main".into(),
+                "-rc".into(),
+                "vbr".into(),
+                "-cq".into(),
+                cq.to_string(),
+                "-b:v".into(),
+                format!("{mbps}M"),
+                "-maxrate".into(),
+                format!("{max_mbps}M"),
+                "-bufsize".into(),
+                bufsize,
+                "-g".into(),
+                gop,
+                "-forced-idr".into(),
+                "1".into(),
+            ];
+            if include_sw_pix_fmt {
+                args.push("-pix_fmt".into());
+                args.push("nv12".into());
+            }
+            args
+        }
+        "av1_nvenc" => {
+            let mut args = vec![
+                "-c:v".into(),
+                "av1_nvenc".into(),
+                "-preset".into(),
+                "p4".into(),
+                "-tune".into(),
+                "ll".into(),
+                "-rc".into(),
+                "vbr".into(),
+                "-cq".into(),
+                cq_av1.to_string(),
+                "-b:v".into(),
+                format!("{mbps}M"),
+                "-maxrate".into(),
+                format!("{max_mbps}M"),
+                "-bufsize".into(),
+                bufsize,
+                "-g".into(),
+                gop,
+                "-forced-idr".into(),
+                "1".into(),
+            ];
+            if include_sw_pix_fmt {
+                args.push("-pix_fmt".into());
+                args.push("nv12".into());
+            }
+            args
+        }
         "h264_amf" => {
-            let amf_quality = if quality == "Compact" {
-                "speed"
-            } else {
-                "balanced"
-            };
             let mut args = vec![
                 "-c:v".into(),
                 "h264_amf".into(),
@@ -526,6 +751,80 @@ pub(crate) fn build_video_encoder_args(
             }
             args
         }
+        "hevc_amf" => {
+            let mut args = vec![
+                "-c:v".into(),
+                "hevc_amf".into(),
+                "-usage".into(),
+                "transcoding".into(),
+                "-quality".into(),
+                amf_quality.into(),
+                "-profile".into(),
+                "main".into(),
+                "-rc".into(),
+                "vbr_peak".into(),
+                "-b:v".into(),
+                format!("{mbps}M"),
+                "-maxrate".into(),
+                format!("{max_mbps}M"),
+                "-bufsize".into(),
+                bufsize,
+                "-g".into(),
+                gop,
+                "-header_insertion_mode".into(),
+                "gop".into(),
+                "-gops_per_idr".into(),
+                "1".into(),
+                "-forced_idr".into(),
+                "true".into(),
+                "-async_depth".into(),
+                "4".into(),
+                "-skip_frame".into(),
+                "false".into(),
+            ];
+            if include_sw_pix_fmt {
+                args.push("-pix_fmt".into());
+                args.push("nv12".into());
+            }
+            args
+        }
+        "av1_amf" => {
+            let mut args = vec![
+                "-c:v".into(),
+                "av1_amf".into(),
+                "-usage".into(),
+                "transcoding".into(),
+                "-quality".into(),
+                amf_quality.into(),
+                "-profile".into(),
+                "main".into(),
+                "-rc".into(),
+                "vbr_peak".into(),
+                "-b:v".into(),
+                format!("{mbps}M"),
+                "-maxrate".into(),
+                format!("{max_mbps}M"),
+                "-bufsize".into(),
+                bufsize,
+                "-g".into(),
+                gop,
+                "-header_insertion_mode".into(),
+                "gop".into(),
+                "-forced_idr".into(),
+                "true".into(),
+                "-bf".into(),
+                "0".into(),
+                "-async_depth".into(),
+                "4".into(),
+                "-skip_frame".into(),
+                "false".into(),
+            ];
+            if include_sw_pix_fmt {
+                args.push("-pix_fmt".into());
+                args.push("nv12".into());
+            }
+            args
+        }
         "h264_qsv" => {
             let mut args = vec![
                 "-c:v".into(),
@@ -544,6 +843,64 @@ pub(crate) fn build_video_encoder_args(
                 gop,
                 "-forced_idr".into(),
                 "true".into(),
+            ];
+            if include_sw_pix_fmt {
+                args.push("-pix_fmt".into());
+                args.push("nv12".into());
+            }
+            args
+        }
+        "hevc_qsv" => {
+            let mut args = vec![
+                "-c:v".into(),
+                "hevc_qsv".into(),
+                "-preset".into(),
+                "veryfast".into(),
+                "-profile".into(),
+                "main".into(),
+                "-global_quality".into(),
+                cq.to_string(),
+                "-b:v".into(),
+                format!("{mbps}M"),
+                "-maxrate".into(),
+                format!("{max_mbps}M"),
+                "-bufsize".into(),
+                bufsize,
+                "-g".into(),
+                gop,
+                "-forced_idr".into(),
+                "1".into(),
+                "-async_depth".into(),
+                "4".into(),
+            ];
+            if include_sw_pix_fmt {
+                args.push("-pix_fmt".into());
+                args.push("nv12".into());
+            }
+            args
+        }
+        "av1_qsv" => {
+            let mut args = vec![
+                "-c:v".into(),
+                "av1_qsv".into(),
+                "-preset".into(),
+                "veryfast".into(),
+                "-profile".into(),
+                "main".into(),
+                "-global_quality".into(),
+                cq.to_string(),
+                "-b:v".into(),
+                format!("{mbps}M"),
+                "-maxrate".into(),
+                format!("{max_mbps}M"),
+                "-bufsize".into(),
+                bufsize,
+                "-g".into(),
+                gop,
+                "-forced_idr".into(),
+                "1".into(),
+                "-async_depth".into(),
+                "4".into(),
             ];
             if include_sw_pix_fmt {
                 args.push("-pix_fmt".into());
@@ -618,7 +975,7 @@ pub(crate) fn build_replay_capture_args(
     };
 
     match (enc.codec.as_str(), mode) {
-        ("h264_amf", CapturePipelineMode::ZeroCopyPrimary) => {
+        ("h264_amf" | "hevc_amf" | "av1_amf", CapturePipelineMode::ZeroCopyPrimary) => {
             let vf = if let Some((w, h)) = scaled {
                 format!("hwmap=derive_device=amf,vpp_amf=w={w}:h={h}:format=nv12:scale_type=bilinear:color_profile=bt709")
             } else {
@@ -626,15 +983,18 @@ pub(crate) fn build_replay_capture_args(
             };
             (threads, ddagrab, Some(vf))
         }
-        ("h264_amf", CapturePipelineMode::ZeroCopyAlt) => {
+        ("h264_amf" | "hevc_amf" | "av1_amf", CapturePipelineMode::ZeroCopyAlt) => {
             let input = scaled.map(gfxcapture).unwrap_or(ddagrab);
             (threads, input, None)
         }
-        ("h264_nvenc", CapturePipelineMode::ZeroCopyPrimary | CapturePipelineMode::ZeroCopyAlt) => {
+        (
+            "h264_nvenc" | "hevc_nvenc" | "av1_nvenc",
+            CapturePipelineMode::ZeroCopyPrimary | CapturePipelineMode::ZeroCopyAlt,
+        ) => {
             let input = scaled.map(gfxcapture).unwrap_or(ddagrab);
             (threads, input, None)
         }
-        ("h264_qsv", CapturePipelineMode::ZeroCopyPrimary) => {
+        ("h264_qsv" | "hevc_qsv" | "av1_qsv", CapturePipelineMode::ZeroCopyPrimary) => {
             let vf = if let Some((w, h)) = scaled {
                 format!("hwmap=derive_device=qsv,scale_qsv=w={w}:h={h}:format=nv12")
             } else {
@@ -642,7 +1002,7 @@ pub(crate) fn build_replay_capture_args(
             };
             (threads, ddagrab, Some(vf))
         }
-        ("h264_qsv", CapturePipelineMode::ZeroCopyAlt) => {
+        ("h264_qsv" | "hevc_qsv" | "av1_qsv", CapturePipelineMode::ZeroCopyAlt) => {
             let input = scaled.map(gfxcapture).unwrap_or(ddagrab);
             (
                 threads,
@@ -873,6 +1233,66 @@ pub fn play_clip_saved_chime(device_id: Option<String>) {
 // GPU Instant Replay Manager (Zero-Bloat Rolling HLS Buffer)
 // ============================================================================
 
+const AUDIO_3TRACK_FILTER_COMPLEX: &str = "[1:a]asplit=3[a_in0][a_in1][a_in2];[a_in0]pan=stereo|c0=0.85*c0+0.85*c2|c1=0.85*c1+0.85*c3[a_mix];[a_in1]pan=stereo|c0=c0|c1=c1[a_game];[a_in2]pan=stereo|c0=c2|c1=c3[a_mic]";
+const GAME_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const NO_GAME_GRACE_PERIOD: Duration = Duration::from_secs(15);
+
+fn prune_expired_bookmarks(
+    bookmarks: &mut Vec<(Instant, String)>,
+    buffer_seconds: u32,
+    now: Instant,
+) {
+    let max_age = Duration::from_secs(u64::from(buffer_seconds.max(5)) + 5);
+    bookmarks.retain(|(ts, _)| now.saturating_duration_since(*ts) <= max_age);
+}
+
+pub(crate) fn resolve_saved_bookmarks(
+    raw: &[(Instant, String)],
+    save_time: Instant,
+    clip_duration_sec: f32,
+) -> Vec<audio_core::ClipBookmark> {
+    if !clip_duration_sec.is_finite() || clip_duration_sec <= 0.0 {
+        return Vec::new();
+    }
+    let mut out: Vec<audio_core::ClipBookmark> = raw
+        .iter()
+        .filter_map(|(ts, label)| {
+            if *ts > save_time {
+                return None;
+            }
+            let age = save_time.saturating_duration_since(*ts).as_secs_f32();
+            if age > clip_duration_sec + 1.5 {
+                return None;
+            }
+            let time_sec = (clip_duration_sec - age).clamp(0.0, clip_duration_sec);
+            Some(audio_core::ClipBookmark {
+                time_sec,
+                label: label.clone(),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+    out
+}
+
+fn sanitize_clip_prefix(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(48));
+    let mut prev_sep = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_sep = false;
+        } else if (ch == '_' || ch == '-' || ch == ' ') && !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
 struct RecorderShared {
     config: ClipsConfig,
     desktop_device_id: Option<String>,
@@ -884,6 +1304,10 @@ struct RecorderShared {
     gpu_adapter_name: String,
     last_error: String,
     last_saved_path: String,
+    active_game: Option<crate::clips_overlay::ActiveGameInfo>,
+    paused_no_game: bool,
+    separate_tracks_active: bool,
+    bookmarks: Vec<(Instant, String)>,
 }
 
 pub struct ClipRecorder {
@@ -926,6 +1350,10 @@ impl ClipRecorder {
             gpu_adapter_name: String::new(),
             last_error: String::new(),
             last_saved_path: String::new(),
+            active_game: None,
+            paused_no_game: false,
+            separate_tracks_active: false,
+            bookmarks: Vec::new(),
         }));
 
         let sh = shared.clone();
@@ -964,10 +1392,13 @@ impl ClipRecorder {
         {
             let mut sh = self.shared.lock();
             let pref_changed = sh.config.encoder_preference != cfg.encoder_preference;
+            let codec_changed = sh.config.video_codec != cfg.video_codec;
+            let tracks_mode_changed =
+                is_separate_tracks_mode(&sh.config) != is_separate_tracks_mode(cfg);
             sh.config = cfg.clone();
             sh.desktop_device_id = desktop_device_id;
             sh.mic_device_id = mic_device_id;
-            if pref_changed {
+            if pref_changed || codec_changed {
                 sh.encoder = GpuEncoderInfo {
                     codec: String::new(),
                     label: "Detecting GPU...".into(),
@@ -978,10 +1409,10 @@ impl ClipRecorder {
             }
             // Store wake predicates while holding `shared` so `wake_cv.wait` can never miss a wakeup.
             self.want_active.store(cfg.enabled, Ordering::Release);
-            if pref_changed {
+            if pref_changed || codec_changed {
                 self.redetect_req.store(true, Ordering::Release);
             }
-            if restart_if_running || pref_changed {
+            if restart_if_running || pref_changed || codec_changed || tracks_mode_changed {
                 self.restart_req.store(true, Ordering::Release);
             }
         }
@@ -1029,6 +1460,22 @@ impl ClipRecorder {
         } else {
             "CPU".to_string()
         };
+        let active_game = sh
+            .active_game
+            .as_ref()
+            .map(|g| g.display_name.clone())
+            .unwrap_or_default();
+        let codec_label = video_codec_label(&sh.encoder.codec).to_string();
+        let now = Instant::now();
+        let max_age = Duration::from_secs(u64::from(sh.config.buffer_seconds.max(5)) + 5);
+        let bookmark_count = if sh.running {
+            sh.bookmarks
+                .iter()
+                .filter(|(ts, _)| now.saturating_duration_since(*ts) <= max_age)
+                .count()
+        } else {
+            0
+        };
         ClipsRuntimeState {
             running: sh.running,
             buffered_seconds,
@@ -1040,28 +1487,80 @@ impl ClipRecorder {
             gpu_adapter_name: sh.gpu_adapter_name.clone(),
             last_error: sh.last_error.clone(),
             last_saved_path: sh.last_saved_path.clone(),
-            active_game: String::new(),
-            paused_no_game: false,
-            codec_label: String::new(),
-            bookmark_count: 0,
-            separate_tracks_active: false,
+            active_game,
+            paused_no_game: sh.paused_no_game,
+            codec_label,
+            bookmark_count,
+            separate_tracks_active: sh.running && sh.separate_tracks_active,
         }
     }
 
     /// Records a highlight bookmark at the current replay buffer position.
     pub fn add_bookmark(&self, label: Option<String>) -> Result<audio_core::ClipBookmark, String> {
-        let _ = label;
-        Err("Not implemented yet".into())
+        let (bookmark, show_overlay, count) = {
+            let mut sh = self.shared.lock();
+            if !sh.running {
+                if sh.paused_no_game {
+                    return Err("Instant Replay is paused (waiting for a game).".into());
+                }
+                return Err("Instant Replay is off. Enable Instant Replay first.".into());
+            }
+            let now = Instant::now();
+            let buf_secs = sh.config.buffer_seconds;
+            prune_expired_bookmarks(&mut sh.bookmarks, buf_secs, now);
+            let clean_label = label
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("Highlight #{}", sh.bookmarks.len() + 1));
+            let time_sec = sh
+                .started_at
+                .map(|t| {
+                    t.elapsed()
+                        .as_secs_f32()
+                        .min(sh.config.buffer_seconds as f32)
+                })
+                .unwrap_or(0.0);
+            sh.bookmarks.push((now, clean_label.clone()));
+            let count = sh.bookmarks.len();
+            (
+                audio_core::ClipBookmark {
+                    time_sec,
+                    label: clean_label,
+                },
+                sh.config.show_save_overlay,
+                count,
+            )
+        };
+
+        if show_overlay {
+            crate::clips_overlay::show_clip_toast(
+                "Bookmark ajouté",
+                &format!("{} · #{count}", bookmark.label),
+            );
+        }
+        Ok(bookmark)
     }
 
     /// Snapshots the rolling GPU replay buffer into a permanent MP4 in < 0.3s (stream copy, zero re-encoding).
     pub fn save_replay(&self) -> Result<SavedClipInfo, String> {
-        let (cfg, desktop_dev) = {
-            let sh = self.shared.lock();
+        let save_time = Instant::now();
+        let (cfg, desktop_dev, active_game, separate_tracks_active, raw_bookmarks) = {
+            let mut sh = self.shared.lock();
             if !sh.running {
+                if sh.paused_no_game {
+                    return Err("Instant Replay is paused (no active game detected).".into());
+                }
                 return Err("Instant Replay is off. Enable Instant Replay first.".into());
             }
-            (sh.config.clone(), sh.desktop_device_id.clone())
+            let buf_secs = sh.config.buffer_seconds;
+            prune_expired_bookmarks(&mut sh.bookmarks, buf_secs, save_time);
+            (
+                sh.config.clone(),
+                sh.desktop_device_id.clone(),
+                sh.active_game.clone(),
+                sh.separate_tracks_active,
+                sh.bookmarks.clone(),
+            )
         };
 
         let tools = check_studio_tools();
@@ -1079,17 +1578,7 @@ impl ClipRecorder {
 
         let m3u8_text = fs::read_to_string(&m3u8_path)
             .map_err(|e| format!("Could not read replay playlist: {e}"))?;
-        let mut segs: Vec<String> = m3u8_text
-            .lines()
-            .map(|l| l.trim())
-            .filter(|l| !l.is_empty() && !l.starts_with('#') && l.ends_with(".ts"))
-            .filter_map(|l| {
-                Path::new(l)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(String::from)
-            })
-            .collect();
+        let mut segs = parse_hls_playlist_segments(&m3u8_text);
 
         if segs.is_empty() {
             return Err("Replay buffer has no completed segments yet (wait ~2 seconds).".into());
@@ -1100,6 +1589,7 @@ impl ClipRecorder {
         if segs.len() > max_segs {
             segs = segs[segs.len() - max_segs..].to_vec();
         }
+        let is_fmp4 = segs.iter().any(|(name, _)| name.ends_with(".m4s"));
 
         // Stage snapshot OUTSIDE `clips_buffer_dir()` so replay restart/cleanup can never race it,
         // wrapped in an RAII guard so partial/error paths never leak disk space.
@@ -1108,48 +1598,68 @@ impl ClipRecorder {
         fs::create_dir_all(snap_guard.path())
             .map_err(|e| format!("Failed to create snapshot dir: {e}"))?;
 
-        let mut list_content = String::new();
-        let mut copied = 0usize;
-        for seg in &segs {
-            let src = buf_dir.join(seg);
-            let dst = snap_guard.path().join(seg);
-            if src.exists() && fs::copy(&src, &dst).is_ok() {
-                let escaped = dst.to_string_lossy().replace('\'', "'\\''");
-                list_content.push_str(&format!("file '{escaped}'\n"));
-                copied += 1;
+        if is_fmp4 {
+            let init_src = buf_dir.join("init.mp4");
+            let init_dst = snap_guard.path().join("init.mp4");
+            if !init_src.exists() || fs::copy(&init_src, &init_dst).is_err() {
+                return Err(
+                    "AV1 replay buffer is still initializing (wait ~2 seconds and try again)."
+                        .into(),
+                );
             }
         }
 
-        if copied == 0 {
+        let mut copied_segs: Vec<(String, String)> = Vec::with_capacity(segs.len());
+        let mut list_content = String::new();
+        for (seg, extinf) in &segs {
+            let src = buf_dir.join(seg);
+            let dst = snap_guard.path().join(seg);
+            if src.exists() && fs::copy(&src, &dst).is_ok() {
+                if !is_fmp4 {
+                    let escaped = dst.to_string_lossy().replace('\'', "'\\''");
+                    list_content.push_str(&format!("file '{escaped}'\n"));
+                }
+                copied_segs.push((seg.clone(), extinf.clone()));
+            }
+        }
+
+        if copied_segs.is_empty() {
             return Err("No valid replay segments were ready yet.".into());
         }
 
-        let list_path = snap_guard.path().join("concat.txt");
-        fs::write(&list_path, &list_content).map_err(|e| e.to_string())?;
+        let input_path = if is_fmp4 {
+            let snap_m3u8 = snap_guard.path().join("buffer.m3u8");
+            let playlist = build_snapshot_hls_playlist(&copied_segs, true);
+            fs::write(&snap_m3u8, playlist).map_err(|e| e.to_string())?;
+            snap_m3u8
+        } else {
+            let list_path = snap_guard.path().join("concat.txt");
+            fs::write(&list_path, &list_content).map_err(|e| e.to_string())?;
+            list_path
+        };
 
         let out_dir = clips_output_dir(&cfg.output_dir);
         let ts_label = format_local_timestamp();
-        let out_mp4 = unique_clip_path(&out_dir, &format!("JIMPEE_Clip_{ts_label}"));
+        let stem_prefix = if cfg.auto_detect_game {
+            active_game
+                .as_ref()
+                .map(|g| sanitize_clip_prefix(&g.safe_prefix))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "JIMPEE_Clip".to_string())
+        } else {
+            "JIMPEE_Clip".to_string()
+        };
+        let out_mp4 = unique_clip_path(&out_dir, &format!("{stem_prefix}_{ts_label}"));
         let mut tmp_mp4 = TempFileGuard::new(out_dir.join(format!(".replay_{uid}.tmp.mp4")));
 
+        let ffmpeg_args = build_save_replay_ffmpeg_args(
+            &input_path,
+            is_fmp4,
+            separate_tracks_active,
+            tmp_mp4.path(),
+        );
         let mut cmd = Command::new(&ffmpeg);
-        cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            &list_path.to_string_lossy(),
-            "-c",
-            "copy",
-            "-movflags",
-            "+faststart",
-            &tmp_mp4.path().to_string_lossy(),
-        ]);
+        cmd.args(&ffmpeg_args);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -1177,7 +1687,46 @@ impl ClipRecorder {
             play_clip_saved_chime(desktop_dev);
         }
 
-        let info = inspect_clip_file(&out_mp4, true);
+        let mut info = inspect_clip_file(&out_mp4, true);
+        let clip_dur = if info.duration_sec > 0.0 {
+            info.duration_sec
+        } else {
+            (copied_segs.len() as f32 * 2.0).max(1.0)
+        };
+        let saved_bookmarks = resolve_saved_bookmarks(&raw_bookmarks, save_time, clip_dur);
+        let game_display = if cfg.auto_detect_game {
+            active_game
+                .as_ref()
+                .map(|g| g.display_name.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let sidecar = crate::clips_nle::ClipSidecarMeta {
+            game_name: game_display.clone(),
+            has_separate_tracks: separate_tracks_active,
+            bookmarks: saved_bookmarks.clone(),
+            project: None,
+        };
+        let _ = crate::clips_nle::save_clip_sidecar(&info.path, &sidecar);
+        info.game_name = if !game_display.is_empty() {
+            game_display
+        } else {
+            info.game_name
+        };
+        info.has_separate_tracks = separate_tracks_active;
+        info.bookmarks = saved_bookmarks;
+
+        if cfg.show_save_overlay {
+            let dur_label = format!("{}s", clip_dur.round().max(1.0) as u32);
+            let subtitle = if !info.game_name.is_empty() {
+                format!("{} · {dur_label}", info.game_name)
+            } else {
+                format!("{} · {dur_label}", info.name)
+            };
+            crate::clips_overlay::show_clip_toast("Clip sauvegardé !", &subtitle);
+        }
+
         self.shared.lock().last_saved_path = info.path.clone();
         Ok(info)
     }
@@ -1240,6 +1789,256 @@ fn cleanup_buffer_dir(dir: &Path) {
     }
 }
 
+/// Parses `(segment_filename, extinf_line)` entries from an HLS `.m3u8` playlist
+/// supporting both MPEG-TS (`.ts`) and fMP4 (`.m4s`) segments.
+pub(crate) fn parse_hls_playlist_segments(m3u8_text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut pending_extinf = String::from("#EXTINF:2.000000,");
+    for raw_line in m3u8_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("#EXTINF:") {
+            pending_extinf = line.to_string();
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if line.ends_with(".ts") || line.ends_with(".m4s") {
+            if let Some(fname) = Path::new(line).file_name().and_then(|n| n.to_str()) {
+                out.push((fname.to_string(), pending_extinf.clone()));
+                pending_extinf = String::from("#EXTINF:2.000000,");
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn build_snapshot_hls_playlist(
+    copied_segments: &[(String, String)],
+    is_fmp4: bool,
+) -> String {
+    let mut out = String::new();
+    out.push_str("#EXTM3U\n");
+    out.push_str(if is_fmp4 {
+        "#EXT-X-VERSION:7\n"
+    } else {
+        "#EXT-X-VERSION:3\n"
+    });
+    out.push_str("#EXT-X-TARGETDURATION:4\n");
+    out.push_str("#EXT-X-MEDIA-SEQUENCE:0\n");
+    if is_fmp4 {
+        out.push_str("#EXT-X-MAP:URI=\"init.mp4\"\n");
+    }
+    for (seg, extinf) in copied_segments {
+        out.push_str(extinf);
+        out.push('\n');
+        out.push_str(seg);
+        out.push('\n');
+    }
+    out.push_str("#EXT-X-ENDLIST\n");
+    out
+}
+
+pub(crate) fn build_save_replay_ffmpeg_args(
+    input_path: &Path,
+    is_fmp4: bool,
+    separate_tracks: bool,
+    out_path: &Path,
+) -> Vec<String> {
+    let mut args = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+    ];
+    if is_fmp4 {
+        args.extend([
+            "-allowed_extensions".into(),
+            "ALL".into(),
+            "-i".into(),
+            input_path.to_string_lossy().into_owned(),
+        ]);
+    } else {
+        args.extend([
+            "-f".into(),
+            "concat".into(),
+            "-safe".into(),
+            "0".into(),
+            "-i".into(),
+            input_path.to_string_lossy().into_owned(),
+        ]);
+    }
+    args.extend(["-map".into(), "0".into(), "-c".into(), "copy".into()]);
+    if separate_tracks {
+        args.extend([
+            "-metadata:s:a:0".into(),
+            "title=Mix".into(),
+            "-metadata:s:a:1".into(),
+            "title=Game".into(),
+            "-metadata:s:a:2".into(),
+            "title=Mic".into(),
+            "-disposition:a:0".into(),
+            "default".into(),
+            "-disposition:a:1".into(),
+            "0".into(),
+            "-disposition:a:2".into(),
+            "0".into(),
+        ]);
+    }
+    args.extend([
+        "-movflags".into(),
+        "+faststart".into(),
+        out_path.to_string_lossy().into_owned(),
+    ]);
+    args
+}
+
+/// Builds the complete FFmpeg CLI argument list for rolling Instant Replay capture.
+/// Handles HEVC/AV1 codecs, AV1 fMP4 HLS segments, and 3-track audio `-filter_complex`
+/// (combining any video filter into ONE `-filter_complex` so `-vf` and `-filter_complex` are never both passed).
+pub(crate) fn build_replay_ffmpeg_args(
+    enc: &GpuEncoderInfo,
+    mode: CapturePipelineMode,
+    cfg: &ClipsConfig,
+    buf_dir: &Path,
+    mon_w: u32,
+    mon_h: u32,
+) -> Vec<String> {
+    let fps = if cfg.fps <= 30 { 30 } else { 60 };
+    let seg_count = cfg.buffer_seconds.max(10).div_ceil(2) + 2; // +2 segments safety margin
+    let (thread_args, lavfi_input, vf_opt) =
+        build_replay_capture_args(enc, mode, fps, cfg.max_height, mon_w, mon_h);
+    let include_sw_pix_fmt = !mode.is_zero_copy();
+    let separate_tracks = is_separate_tracks_mode(cfg);
+    let is_av1 = enc.codec.starts_with("av1_");
+    let audio_ch = if separate_tracks { 4 } else { AUDIO_CH };
+
+    let m3u8 = buf_dir.join("buffer.m3u8");
+    let mut args = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+    ];
+    args.extend(thread_args);
+    args.extend([
+        "-f".into(),
+        "lavfi".into(),
+        "-i".into(),
+        lavfi_input,
+        "-f".into(),
+        "s16le".into(),
+        "-ar".into(),
+        AUDIO_SR.to_string(),
+        "-ac".into(),
+        audio_ch.to_string(),
+        "-i".into(),
+        "pipe:0".into(),
+    ]);
+
+    if separate_tracks {
+        if let Some(vf) = vf_opt {
+            args.extend([
+                "-filter_complex".into(),
+                format!("[0:v]{vf}[vout];{AUDIO_3TRACK_FILTER_COMPLEX}"),
+                "-map".into(),
+                "[vout]".into(),
+                "-map".into(),
+                "[a_mix]".into(),
+                "-map".into(),
+                "[a_game]".into(),
+                "-map".into(),
+                "[a_mic]".into(),
+            ]);
+        } else {
+            args.extend([
+                "-filter_complex".into(),
+                AUDIO_3TRACK_FILTER_COMPLEX.into(),
+                "-map".into(),
+                "0:v".into(),
+                "-map".into(),
+                "[a_mix]".into(),
+                "-map".into(),
+                "[a_game]".into(),
+                "-map".into(),
+                "[a_mic]".into(),
+            ]);
+        }
+    } else {
+        args.extend(["-map".into(), "0:v".into(), "-map".into(), "1:a".into()]);
+        if let Some(vf) = vf_opt {
+            args.extend(["-vf".into(), vf]);
+        }
+    }
+
+    args.extend(build_video_encoder_args(
+        enc,
+        fps,
+        &cfg.quality,
+        include_sw_pix_fmt,
+    ));
+
+    if separate_tracks {
+        args.extend([
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a:0".into(),
+            "192k".into(),
+            "-b:a:1".into(),
+            "160k".into(),
+            "-b:a:2".into(),
+            "128k".into(),
+            "-metadata:s:a:0".into(),
+            "title=Mix".into(),
+            "-metadata:s:a:1".into(),
+            "title=Game".into(),
+            "-metadata:s:a:2".into(),
+            "title=Mic".into(),
+            "-disposition:a:0".into(),
+            "default".into(),
+            "-disposition:a:1".into(),
+            "0".into(),
+            "-disposition:a:2".into(),
+            "0".into(),
+        ]);
+    } else {
+        args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+    }
+
+    args.extend([
+        "-f".into(),
+        "hls".into(),
+        "-hls_time".into(),
+        "2".into(),
+        "-hls_list_size".into(),
+        seg_count.to_string(),
+        "-hls_flags".into(),
+        "delete_segments+temp_file".into(),
+    ]);
+    if is_av1 {
+        let seg_pattern = buf_dir.join("seg_%05d.m4s");
+        args.extend([
+            "-hls_segment_type".into(),
+            "fmp4".into(),
+            "-hls_fmp4_init_filename".into(),
+            "init.mp4".into(),
+            "-hls_segment_filename".into(),
+            seg_pattern.to_string_lossy().into_owned(),
+        ]);
+    } else {
+        let seg_pattern = buf_dir.join("seg_%05d.ts");
+        args.extend([
+            "-hls_segment_filename".into(),
+            seg_pattern.to_string_lossy().into_owned(),
+        ]);
+    }
+    args.push(m3u8.to_string_lossy().into_owned());
+    args
+}
+
 fn spawn_ffmpeg_replay(
     ffmpeg: &Path,
     enc: &GpuEncoderInfo,
@@ -1250,62 +2049,10 @@ fn spawn_ffmpeg_replay(
     mon_h: u32,
 ) -> Result<Child, String> {
     cleanup_buffer_dir(buf_dir);
-    let fps = if cfg.fps <= 30 { 30 } else { 60 };
-    let seg_count = cfg.buffer_seconds.max(10).div_ceil(2) + 2; // +2 segments safety margin
-    let (thread_args, lavfi_input, vf_opt) =
-        build_replay_capture_args(enc, mode, fps, cfg.max_height, mon_w, mon_h);
-    let include_sw_pix_fmt = !mode.is_zero_copy();
-
-    let m3u8 = buf_dir.join("buffer.m3u8");
-    let seg_pattern = buf_dir.join("seg_%05d.ts");
+    let args = build_replay_ffmpeg_args(enc, mode, cfg, buf_dir, mon_w, mon_h);
 
     let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
-    cmd.args(&thread_args);
-    cmd.args([
-        "-f",
-        "lavfi",
-        "-i",
-        &lavfi_input,
-        "-f",
-        "s16le",
-        "-ar",
-        &AUDIO_SR.to_string(),
-        "-ac",
-        &AUDIO_CH.to_string(),
-        "-i",
-        "pipe:0",
-        "-map",
-        "0:v",
-        "-map",
-        "1:a",
-    ]);
-    if let Some(vf) = vf_opt {
-        cmd.args(["-vf", &vf]);
-    }
-    cmd.args(build_video_encoder_args(
-        enc,
-        fps,
-        &cfg.quality,
-        include_sw_pix_fmt,
-    ));
-    cmd.args([
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-f",
-        "hls",
-        "-hls_time",
-        "2",
-        "-hls_list_size",
-        &seg_count.to_string(),
-        "-hls_flags",
-        "delete_segments+temp_file",
-        "-hls_segment_filename",
-        &seg_pattern.to_string_lossy(),
-        &m3u8.to_string_lossy(),
-    ]);
+    cmd.args(&args);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -1434,6 +2181,69 @@ fn mix_block_to_s16le(
     }
 }
 
+/// Interleaves stereo desktop (`[desk_L, desk_R]`) and stereo mic (`[mic_L, mic_R]`) into
+/// 4-channel `s16le` (`[desk_L, desk_R, mic_L, mic_R]` per frame) for 3-track recording.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mix_4ch_block_to_s16le(
+    desk_q: &mut VecDeque<f32>,
+    mic_q: &mut VecDeque<f32>,
+    desk_buf: &mut [f32],
+    mic_buf: &mut [f32],
+    use_desk: bool,
+    use_mic: bool,
+    desk_vol: f32,
+    mic_vol: f32,
+    out_bytes: &mut [u8],
+) {
+    let n_frames = (desk_buf.len() / 2)
+        .min(mic_buf.len() / 2)
+        .min(out_bytes.len() / 8);
+    let n_stereo_samples = n_frames * 2;
+    let desk_slice = &mut desk_buf[..n_stereo_samples];
+    let mic_slice = &mut mic_buf[..n_stereo_samples];
+
+    if use_desk {
+        pop_samples_bulk(desk_q, desk_slice);
+    } else {
+        let drop_n = desk_q.len().min(n_stereo_samples);
+        if drop_n > 0 {
+            desk_q.drain(..drop_n);
+        }
+        desk_slice.fill(0.0);
+    }
+    if use_mic {
+        pop_samples_bulk(mic_q, mic_slice);
+    } else {
+        let drop_n = mic_q.len().min(n_stereo_samples);
+        if drop_n > 0 {
+            mic_q.drain(..drop_n);
+        }
+        mic_slice.fill(0.0);
+    }
+
+    for f in 0..n_frames {
+        let si = f * 2;
+        let dl = (desk_slice[si] * desk_vol).clamp(-1.0, 1.0);
+        let dr = (desk_slice[si + 1] * desk_vol).clamp(-1.0, 1.0);
+        let ml = (mic_slice[si] * mic_vol).clamp(-1.0, 1.0);
+        let mr = (mic_slice[si + 1] * mic_vol).clamp(-1.0, 1.0);
+
+        let oi = f * 8;
+        let b0 = ((dl * 32767.0) as i16).to_le_bytes();
+        let b1 = ((dr * 32767.0) as i16).to_le_bytes();
+        let b2 = ((ml * 32767.0) as i16).to_le_bytes();
+        let b3 = ((mr * 32767.0) as i16).to_le_bytes();
+        out_bytes[oi] = b0[0];
+        out_bytes[oi + 1] = b0[1];
+        out_bytes[oi + 2] = b1[0];
+        out_bytes[oi + 3] = b1[1];
+        out_bytes[oi + 4] = b2[0];
+        out_bytes[oi + 5] = b2[1];
+        out_bytes[oi + 6] = b3[0];
+        out_bytes[oi + 7] = b3[1];
+    }
+}
+
 fn publish_pipeline_summary(enc: &GpuEncoderInfo, mode: CapturePipelineMode) {
     let summary = if enc.codec.is_empty() {
         "Detecting GPU...".to_string()
@@ -1459,8 +2269,14 @@ fn run_replay_supervisor(
 
     // Non-blocking startup probe: populate GPU adapter & hardware encoder off the UI thread.
     let adapter_name = detected_gpu_adapter_name();
-    let init_pref = shared.lock().config.encoder_preference.clone();
-    let mut detected_enc = detect_gpu_encoder_for_preference(&init_pref);
+    let (init_codec, init_pref) = {
+        let sh = shared.lock();
+        (
+            sh.config.video_codec.clone(),
+            sh.config.encoder_preference.clone(),
+        )
+    };
+    let mut detected_enc = detect_gpu_encoder_for_codec_and_pref(&init_codec, &init_pref);
     let mut pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
     {
         let mut sh = shared.lock();
@@ -1472,11 +2288,18 @@ fn run_replay_supervisor(
 
     let mut consecutive_fast_failures = 0u32;
     let mut mode_fast_failures = 0u32;
+    let mut last_game_seen_at: Option<Instant> = None;
 
     while !stop_flag.load(Ordering::Acquire) {
         if redetect_req.swap(false, Ordering::AcqRel) {
-            let pref = shared.lock().config.encoder_preference.clone();
-            detected_enc = detect_gpu_encoder_for_preference(&pref);
+            let (codec, pref) = {
+                let sh = shared.lock();
+                (
+                    sh.config.video_codec.clone(),
+                    sh.config.encoder_preference.clone(),
+                )
+            };
+            detected_enc = detect_gpu_encoder_for_codec_and_pref(&codec, &pref);
             pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
             consecutive_fast_failures = 0;
             mode_fast_failures = 0;
@@ -1493,11 +2316,16 @@ fn run_replay_supervisor(
         if !want_active.load(Ordering::Acquire) {
             consecutive_fast_failures = 0;
             mode_fast_failures = 0;
+            last_game_seen_at = None;
             pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
             {
                 let mut sh = shared.lock();
                 sh.running = false;
                 sh.started_at = None;
+                sh.paused_no_game = false;
+                sh.separate_tracks_active = false;
+                sh.active_game = None;
+                sh.bookmarks.clear();
                 sh.pipeline_mode = pipeline_mode;
                 // Sleep at 0 wakeups/sec until enabled, re-detected, or stopped
                 while !stop_flag.load(Ordering::Acquire)
@@ -1513,9 +2341,62 @@ fn run_replay_supervisor(
         if restart_req.swap(false, Ordering::AcqRel) {
             consecutive_fast_failures = 0;
             mode_fast_failures = 0;
-            let pref = shared.lock().config.encoder_preference.clone();
-            detected_enc = detect_gpu_encoder_for_preference(&pref);
+            let (codec, pref) = {
+                let sh = shared.lock();
+                (
+                    sh.config.video_codec.clone(),
+                    sh.config.encoder_preference.clone(),
+                )
+            };
+            detected_enc = detect_gpu_encoder_for_codec_and_pref(&codec, &pref);
             pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
+        }
+
+        // Check active foreground game before starting capture when auto-detect / in-game-only is enabled
+        let (auto_detect_game, only_record_in_game) = {
+            let sh = shared.lock();
+            (sh.config.auto_detect_game, sh.config.only_record_in_game)
+        };
+        if auto_detect_game || only_record_in_game {
+            let detected_game = crate::clips_overlay::detect_active_game();
+            if detected_game.is_some() {
+                last_game_seen_at = Some(Instant::now());
+            }
+            let in_grace = last_game_seen_at.is_some_and(|t| t.elapsed() < NO_GAME_GRACE_PERIOD);
+            if only_record_in_game && detected_game.is_none() && !in_grace {
+                if !shared.lock().paused_no_game {
+                    cleanup_buffer_dir(&clips_buffer_dir());
+                }
+                {
+                    let mut sh = shared.lock();
+                    sh.running = false;
+                    sh.started_at = None;
+                    sh.paused_no_game = true;
+                    sh.separate_tracks_active = false;
+                    sh.active_game = None;
+                    sh.bookmarks.clear();
+                    let deadline = Instant::now() + GAME_POLL_INTERVAL;
+                    while !stop_flag.load(Ordering::Acquire)
+                        && want_active.load(Ordering::Acquire)
+                        && !redetect_req.load(Ordering::Acquire)
+                        && sh.config.only_record_in_game
+                    {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        wake_cv.wait_for(&mut sh, deadline - now);
+                    }
+                }
+                continue;
+            }
+            let mut sh = shared.lock();
+            sh.active_game = detected_game;
+            sh.paused_no_game = false;
+        } else {
+            let mut sh = shared.lock();
+            sh.active_game = None;
+            sh.paused_no_game = false;
         }
 
         let tools = check_studio_tools();
@@ -1523,6 +2404,8 @@ fn run_replay_supervisor(
             {
                 let mut sh = shared.lock();
                 sh.running = false;
+                sh.paused_no_game = false;
+                sh.separate_tracks_active = false;
                 sh.last_error =
                     "FFmpeg is required for Instant Replay (install in Studio tab).".into();
             }
@@ -1532,8 +2415,14 @@ fn run_replay_supervisor(
 
         // Re-check if FFmpeg was just installed and we previously had "FFmpeg not installed"
         if detected_enc.label == "FFmpeg not installed" {
-            let pref = shared.lock().config.encoder_preference.clone();
-            detected_enc = detect_gpu_encoder_for_preference(&pref);
+            let (codec, pref) = {
+                let sh = shared.lock();
+                (
+                    sh.config.video_codec.clone(),
+                    sh.config.encoder_preference.clone(),
+                )
+            };
+            detected_enc = detect_gpu_encoder_for_codec_and_pref(&codec, &pref);
             pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
         }
 
@@ -1553,6 +2442,7 @@ fn run_replay_supervisor(
                 sh.mic_device_id.clone(),
             )
         };
+        let separate_tracks_active = is_separate_tracks_mode(&cfg);
         publish_pipeline_summary(&active_enc, pipeline_mode);
 
         let (mon_w, mon_h) = primary_monitor_physical_size();
@@ -1620,6 +2510,9 @@ fn run_replay_supervisor(
             let mut sh = shared.lock();
             sh.running = true;
             sh.started_at = Some(session_started);
+            sh.paused_no_game = false;
+            sh.separate_tracks_active = separate_tracks_active;
+            sh.bookmarks.clear();
             if consecutive_fast_failures == 0 {
                 sh.last_error.clear();
             }
@@ -1631,7 +2524,11 @@ fn run_replay_supervisor(
         let max_q = n_samples * 4; // cap 160 ms max audio queue
         let mut desk_buf = vec![0.0_f32; n_samples];
         let mut mic_buf = vec![0.0_f32; n_samples];
-        let mut pcm_bytes = vec![0u8; n_samples * 2];
+        let mut pcm_bytes = if separate_tracks_active {
+            vec![0u8; BLOCK_FRAMES * 4 * 2]
+        } else {
+            vec![0u8; n_samples * 2]
+        };
 
         // Flush any pre-spawn WASAPI samples so initial A/V offset stays tight
         #[cfg(windows)]
@@ -1648,13 +2545,16 @@ fn run_replay_supervisor(
 
         let mut next_tick = Instant::now();
         let mut last_reopen_try = Instant::now();
+        let mut last_game_poll = Instant::now();
         let mut pipe_ok = true;
+        let mut paused_due_to_no_game = false;
 
         while !stop_flag.load(Ordering::Relaxed)
             && want_active.load(Ordering::Relaxed)
             && !restart_req.load(Ordering::Relaxed)
             && !redetect_req.load(Ordering::Relaxed)
             && pipe_ok
+            && !paused_due_to_no_game
         {
             let now = Instant::now();
             if now < next_tick {
@@ -1664,15 +2564,48 @@ fn run_replay_supervisor(
             }
 
             // Read Copy config scalars only — zero String heap clones on the hot audio tick!
-            let (desk_vol, mic_vol, use_desk, use_mic) = {
+            let (desk_vol, mic_vol, use_desk, use_mic, auto_game, only_in_game) = {
                 let sh = shared.lock();
                 (
                     sh.config.desktop_volume.clamp(0.0, 1.5),
                     sh.config.mic_volume.clamp(0.0, 1.5),
                     sh.config.capture_desktop_audio,
                     sh.config.capture_mic_audio,
+                    sh.config.auto_detect_game,
+                    sh.config.only_record_in_game,
                 )
             };
+
+            // Poll foreground game & prune expired bookmarks every ~1.5s
+            if last_game_poll.elapsed() >= GAME_POLL_INTERVAL {
+                last_game_poll = Instant::now();
+                let detected_game = if auto_game || only_in_game {
+                    crate::clips_overlay::detect_active_game()
+                } else {
+                    None
+                };
+                if detected_game.is_some() {
+                    last_game_seen_at = Some(Instant::now());
+                }
+                {
+                    let mut sh = shared.lock();
+                    let buf_secs = sh.config.buffer_seconds;
+                    prune_expired_bookmarks(&mut sh.bookmarks, buf_secs, last_game_poll);
+                    sh.active_game = if auto_game || only_in_game {
+                        detected_game.clone()
+                    } else {
+                        None
+                    };
+                }
+                if only_in_game && detected_game.is_none() {
+                    let in_grace =
+                        last_game_seen_at.is_some_and(|t| t.elapsed() < NO_GAME_GRACE_PERIOD);
+                    if !in_grace {
+                        paused_due_to_no_game = true;
+                        break;
+                    }
+                }
+            }
 
             // Auto-recover if a headset/mic was unplugged or newly enabled (only clones device IDs once/sec when needed)
             #[cfg(windows)]
@@ -1716,17 +2649,31 @@ fn run_replay_supervisor(
                     }
                 }
 
-                mix_block_to_s16le(
-                    &mut desk_q,
-                    &mut mic_q,
-                    &mut desk_buf,
-                    &mut mic_buf,
-                    use_desk,
-                    use_mic,
-                    desk_vol,
-                    mic_vol,
-                    &mut pcm_bytes,
-                );
+                if separate_tracks_active {
+                    mix_4ch_block_to_s16le(
+                        &mut desk_q,
+                        &mut mic_q,
+                        &mut desk_buf,
+                        &mut mic_buf,
+                        use_desk,
+                        use_mic,
+                        desk_vol,
+                        mic_vol,
+                        &mut pcm_bytes,
+                    );
+                } else {
+                    mix_block_to_s16le(
+                        &mut desk_q,
+                        &mut mic_q,
+                        &mut desk_buf,
+                        &mut mic_buf,
+                        use_desk,
+                        use_mic,
+                        desk_vol,
+                        mic_vol,
+                        &mut pcm_bytes,
+                    );
+                }
 
                 if stdin.write_all(&pcm_bytes).is_err() {
                     pipe_ok = false;
@@ -1766,6 +2713,16 @@ fn run_replay_supervisor(
             let mut sh = shared.lock();
             sh.running = false;
             sh.started_at = None;
+            sh.separate_tracks_active = false;
+            if paused_due_to_no_game {
+                sh.paused_no_game = true;
+                sh.bookmarks.clear();
+            }
+        }
+
+        if paused_due_to_no_game {
+            cleanup_buffer_dir(&clips_buffer_dir());
+            continue;
         }
 
         if !pipe_ok
@@ -2137,6 +3094,59 @@ fn is_discord_clip_name(stem: &str) -> bool {
     lower.ends_with("_discord") || lower.contains("_discord_")
 }
 
+fn starts_with_clip_timestamp(s: &str) -> bool {
+    let b = s.as_bytes();
+    // Matches `YYYY-MM-DD_HH-MM-SS` (19 bytes)
+    let is_dashed = b.len() >= 19
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && b[10] == b'_'
+        && b[11..13].iter().all(u8::is_ascii_digit)
+        && b[13] == b'-'
+        && b[14..16].iter().all(u8::is_ascii_digit)
+        && b[16] == b'-'
+        && b[17..19].iter().all(u8::is_ascii_digit);
+    if is_dashed {
+        return true;
+    }
+    // Matches `YYYYMMDD_HHMMSS` (15 bytes)
+    b.len() >= 15
+        && b[0..8].iter().all(u8::is_ascii_digit)
+        && b[8] == b'_'
+        && b[9..15].iter().all(u8::is_ascii_digit)
+}
+
+/// Infers a human-readable game name from clip filenames prefixed as `{Game}_{timestamp}`
+/// (supporting both `YYYY-MM-DD_HH-MM-SS` and `YYYYMMDD_HHMMSS`), returning empty string for
+/// generic `JIMPEE_Clip_...` files or unrecognized stems.
+pub(crate) fn infer_game_name_from_filename(stem: &str) -> String {
+    for (idx, ch) in stem.char_indices() {
+        if ch == '_' && idx > 0 {
+            let rest = &stem[idx + 1..];
+            if starts_with_clip_timestamp(rest) {
+                let prefix = stem[..idx].trim_matches('_');
+                let lower = prefix.to_ascii_lowercase();
+                if prefix.is_empty()
+                    || lower == "jimpee_clip"
+                    || lower == "jimpee"
+                    || lower == "clip"
+                {
+                    return String::new();
+                }
+                return prefix
+                    .replace('_', " ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+            }
+        }
+    }
+    String::new()
+}
+
 fn inspect_clip_file_with_tools(
     path: &Path,
     generate_thumb: bool,
@@ -2188,6 +3198,12 @@ fn inspect_clip_file_with_tools(
         None
     };
     let is_discord_compressed = is_discord_clip_name(&name);
+    let sidecar = crate::clips_nle::load_clip_sidecar(&path_str);
+    let game_name = if !sidecar.game_name.trim().is_empty() {
+        sidecar.game_name.trim().to_string()
+    } else {
+        infer_game_name_from_filename(&name)
+    };
 
     (
         SavedClipInfo {
@@ -2198,9 +3214,9 @@ fn inspect_clip_file_with_tools(
             modified_epoch,
             thumb_path,
             is_discord_compressed,
-            game_name: String::new(),
-            has_separate_tracks: false,
-            bookmarks: Vec::new(),
+            game_name,
+            has_separate_tracks: sidecar.has_separate_tracks,
+            bookmarks: sidecar.bookmarks,
         },
         cache_dirty,
     )
@@ -3621,5 +4637,395 @@ mod tests {
         assert_eq!(odd_out[2], 0xAA, "trailing odd byte must remain untouched");
         assert_eq!(dq2.len(), 3);
         assert_eq!(mq2.len(), 2);
+    }
+
+    #[test]
+    fn hevc_and_av1_encoder_args_match_verified_flags_and_omit_forbidden_flags() {
+        // hevc_amf: NO -bf, NO -header_spacing, NO -frame_skipping; zero-copy omits -pix_fmt
+        let hevc_amf = GpuEncoderInfo {
+            codec: "hevc_amf".into(),
+            label: "AMD AMF HEVC".into(),
+            is_hardware: true,
+        };
+        let args_zc = build_video_encoder_args(&hevc_amf, 60, "Balanced", false);
+        assert!(!args_zc.iter().any(|a| a == "-pix_fmt"));
+        assert!(!args_zc.iter().any(|a| a == "-bf"));
+        assert!(!args_zc.iter().any(|a| a == "-header_spacing"));
+        assert!(!args_zc.iter().any(|a| a == "-frame_skipping"));
+        assert!(args_zc.windows(2).any(|w| w == ["-c:v", "hevc_amf"]));
+        assert!(args_zc.windows(2).any(|w| w == ["-usage", "transcoding"]));
+        assert!(args_zc.windows(2).any(|w| w == ["-quality", "balanced"]));
+        assert!(args_zc.windows(2).any(|w| w == ["-profile", "main"]));
+        assert!(args_zc.windows(2).any(|w| w == ["-rc", "vbr_peak"]));
+        assert!(args_zc
+            .windows(2)
+            .any(|w| w == ["-header_insertion_mode", "gop"]));
+        assert!(args_zc.windows(2).any(|w| w == ["-gops_per_idr", "1"]));
+        assert!(args_zc.windows(2).any(|w| w == ["-forced_idr", "true"]));
+        assert!(args_zc.windows(2).any(|w| w == ["-async_depth", "4"]));
+        assert!(args_zc.windows(2).any(|w| w == ["-skip_frame", "false"]));
+        let args_compat = build_video_encoder_args(&hevc_amf, 60, "Compact", true);
+        assert!(args_compat.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
+        assert!(args_compat.windows(2).any(|w| w == ["-quality", "speed"]));
+
+        // av1_amf: NO -header_spacing, NO -frame_skipping; HAS -bf 0
+        let av1_amf = GpuEncoderInfo {
+            codec: "av1_amf".into(),
+            label: "AMD AMF AV1".into(),
+            is_hardware: true,
+        };
+        let a1_zc = build_video_encoder_args(&av1_amf, 60, "High", false);
+        assert!(!a1_zc.iter().any(|a| a == "-pix_fmt"));
+        assert!(!a1_zc.iter().any(|a| a == "-header_spacing"));
+        assert!(!a1_zc.iter().any(|a| a == "-frame_skipping"));
+        assert!(a1_zc.windows(2).any(|w| w == ["-c:v", "av1_amf"]));
+        assert!(a1_zc.windows(2).any(|w| w == ["-profile", "main"]));
+        assert!(a1_zc
+            .windows(2)
+            .any(|w| w == ["-header_insertion_mode", "gop"]));
+        assert!(a1_zc.windows(2).any(|w| w == ["-bf", "0"]));
+        assert!(a1_zc.windows(2).any(|w| w == ["-skip_frame", "false"]));
+        let a1_compat = build_video_encoder_args(&av1_amf, 60, "High", true);
+        assert!(a1_compat.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
+
+        // hevc_nvenc: HAS -profile main, -forced-idr 1
+        let hevc_nv = GpuEncoderInfo {
+            codec: "hevc_nvenc".into(),
+            label: "NVIDIA NVENC HEVC".into(),
+            is_hardware: true,
+        };
+        let hnv_zc = build_video_encoder_args(&hevc_nv, 60, "Balanced", false);
+        assert!(!hnv_zc.iter().any(|a| a == "-pix_fmt"));
+        assert!(hnv_zc.windows(2).any(|w| w == ["-profile", "main"]));
+        assert!(hnv_zc.windows(2).any(|w| w == ["-tune", "ll"]));
+        assert!(hnv_zc.windows(2).any(|w| w == ["-forced-idr", "1"]));
+        let hnv_compat = build_video_encoder_args(&hevc_nv, 60, "Balanced", true);
+        assert!(hnv_compat.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
+
+        // av1_nvenc: NO -profile; CQ mapped to 0..=63
+        let av1_nv = GpuEncoderInfo {
+            codec: "av1_nvenc".into(),
+            label: "NVIDIA NVENC AV1".into(),
+            is_hardware: true,
+        };
+        let anv_zc = build_video_encoder_args(&av1_nv, 60, "Balanced", false);
+        assert!(!anv_zc.iter().any(|a| a == "-pix_fmt"));
+        assert!(!anv_zc.iter().any(|a| a == "-profile"));
+        assert!(anv_zc.windows(2).any(|w| w == ["-forced-idr", "1"]));
+        let cq_pos = anv_zc.iter().position(|a| a == "-cq").expect("-cq present");
+        let cq_val: u32 = anv_zc[cq_pos + 1].parse().expect("numeric cq");
+        assert!(
+            (24..=63).contains(&cq_val),
+            "av1_nvenc CQ should map 23 -> ~28 in 0..=63, got {cq_val}"
+        );
+        let anv_compat = build_video_encoder_args(&av1_nv, 60, "Balanced", true);
+        assert!(anv_compat.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
+
+        // hevc_qsv & av1_qsv: -profile main, -forced_idr 1, -async_depth 4
+        for codec in ["hevc_qsv", "av1_qsv"] {
+            let qsv = GpuEncoderInfo {
+                codec: codec.into(),
+                label: "Intel QSV".into(),
+                is_hardware: true,
+            };
+            let q_zc = build_video_encoder_args(&qsv, 60, "Balanced", false);
+            assert!(!q_zc.iter().any(|a| a == "-pix_fmt"));
+            assert!(q_zc.windows(2).any(|w| w == ["-profile", "main"]));
+            assert!(q_zc.windows(2).any(|w| w == ["-forced_idr", "1"]));
+            assert!(q_zc.windows(2).any(|w| w == ["-async_depth", "4"]));
+            let q_compat = build_video_encoder_args(&qsv, 60, "Balanced", true);
+            assert!(q_compat.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
+        }
+    }
+
+    #[test]
+    fn replay_ffmpeg_args_combine_3track_filter_complex_and_av1_fmp4_cleanly() {
+        let buf_dir = Path::new("C:/tmp/buf");
+        let mut cfg = ClipsConfig {
+            separate_audio_tracks: true,
+            capture_desktop_audio: true,
+            capture_mic_audio: true,
+            fps: 60,
+            max_height: 1080,
+            ..Default::default()
+        };
+
+        // 1. AV1 AMF ZeroCopyPrimary (HAS video filter + 3-track audio + fMP4 HLS)
+        let av1_amf = GpuEncoderInfo {
+            codec: "av1_amf".into(),
+            label: "AMD AMF AV1".into(),
+            is_hardware: true,
+        };
+        let args = build_replay_ffmpeg_args(
+            &av1_amf,
+            CapturePipelineMode::ZeroCopyPrimary,
+            &cfg,
+            buf_dir,
+            2560,
+            1440,
+        );
+        assert!(
+            !args.iter().any(|a| a == "-vf"),
+            "MUST NEVER emit -vf alongside -filter_complex"
+        );
+        assert!(args.windows(2).any(|w| w == ["-ac", "4"]));
+        let fc_idx = args
+            .iter()
+            .position(|a| a == "-filter_complex")
+            .expect("-filter_complex present");
+        let fc = &args[fc_idx + 1];
+        assert!(fc.starts_with("[0:v]hwmap=derive_device=amf,vpp_amf="));
+        assert!(fc.contains("[vout];[1:a]asplit=3"));
+        assert!(args.windows(2).any(|w| w == ["-map", "[vout]"]));
+        assert!(args.windows(2).any(|w| w == ["-map", "[a_mix]"]));
+        assert!(args.windows(2).any(|w| w == ["-map", "[a_game]"]));
+        assert!(args.windows(2).any(|w| w == ["-map", "[a_mic]"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-metadata:s:a:0", "title=Mix"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-metadata:s:a:1", "title=Game"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-metadata:s:a:2", "title=Mic"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-disposition:a:0", "default"]));
+        assert!(args.windows(2).any(|w| w == ["-b:a:0", "192k"]));
+        assert!(args.windows(2).any(|w| w == ["-b:a:1", "160k"]));
+        assert!(args.windows(2).any(|w| w == ["-b:a:2", "128k"]));
+        // AV1 fMP4 HLS assertions
+        assert!(args.windows(2).any(|w| w == ["-hls_segment_type", "fmp4"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-hls_fmp4_init_filename", "init.mp4"]));
+        assert!(args.iter().any(|a| a.ends_with("seg_%05d.m4s")));
+
+        // 2. AV1 NVENC ZeroCopyPrimary (NO video filter + 3-track audio + fMP4 HLS)
+        let av1_nv = GpuEncoderInfo {
+            codec: "av1_nvenc".into(),
+            label: "NVIDIA NVENC AV1".into(),
+            is_hardware: true,
+        };
+        let args_nv = build_replay_ffmpeg_args(
+            &av1_nv,
+            CapturePipelineMode::ZeroCopyPrimary,
+            &cfg,
+            buf_dir,
+            2560,
+            1440,
+        );
+        assert!(!args_nv.iter().any(|a| a == "-vf"));
+        assert!(args_nv.windows(2).any(|w| w == ["-map", "0:v"]));
+        assert!(args_nv.windows(2).any(|w| w == ["-map", "[a_mix]"]));
+        assert!(args_nv.windows(2).any(|w| w == ["-map", "[a_game]"]));
+        assert!(args_nv.windows(2).any(|w| w == ["-map", "[a_mic]"]));
+        assert!(args_nv
+            .windows(2)
+            .any(|w| w == ["-hls_segment_type", "fmp4"]));
+
+        // 3. HEVC NVENC with separate_audio_tracks = false -> 2-ch stereo + .ts HLS
+        cfg.separate_audio_tracks = false;
+        let hevc_nv = GpuEncoderInfo {
+            codec: "hevc_nvenc".into(),
+            label: "NVIDIA NVENC HEVC".into(),
+            is_hardware: true,
+        };
+        let args_2ch = build_replay_ffmpeg_args(
+            &hevc_nv,
+            CapturePipelineMode::ZeroCopyPrimary,
+            &cfg,
+            buf_dir,
+            2560,
+            1440,
+        );
+        assert!(args_2ch.windows(2).any(|w| w == ["-ac", "2"]));
+        assert!(!args_2ch.iter().any(|a| a == "-filter_complex"));
+        assert!(args_2ch.windows(2).any(|w| w == ["-map", "0:v"]));
+        assert!(args_2ch.windows(2).any(|w| w == ["-map", "1:a"]));
+        assert!(!args_2ch.iter().any(|a| a == "-hls_segment_type"));
+        assert!(args_2ch.iter().any(|a| a.ends_with("seg_%05d.ts")));
+
+        // 4. save_replay args always include -map 0 and support fMP4 + 3-track metadata
+        let save_fmp4 = build_save_replay_ffmpeg_args(
+            Path::new("snap/buffer.m3u8"),
+            true,
+            true,
+            Path::new("out.mp4"),
+        );
+        assert!(save_fmp4
+            .windows(2)
+            .any(|w| w == ["-allowed_extensions", "ALL"]));
+        assert!(save_fmp4.windows(2).any(|w| w == ["-map", "0"]));
+        assert!(save_fmp4.windows(2).any(|w| w == ["-c", "copy"]));
+        assert!(save_fmp4
+            .windows(2)
+            .any(|w| w == ["-metadata:s:a:1", "title=Game"]));
+
+        let save_ts = build_save_replay_ffmpeg_args(
+            Path::new("snap/concat.txt"),
+            false,
+            true,
+            Path::new("out.mp4"),
+        );
+        assert!(save_ts.windows(2).any(|w| w == ["-f", "concat"]));
+        assert!(save_ts.windows(2).any(|w| w == ["-map", "0"]));
+    }
+
+    #[test]
+    fn hls_playlist_parsing_and_snapshot_generation_handle_ts_and_fmp4() {
+        let m3u8 = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.000000,\nseg_00001.m4s\n#EXTINF:2.016667,\nseg_00002.m4s\n";
+        let parsed = parse_hls_playlist_segments(m3u8);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, "seg_00001.m4s");
+        assert_eq!(parsed[1].1, "#EXTINF:2.016667,");
+
+        let snap = build_snapshot_hls_playlist(&parsed, true);
+        assert!(snap.contains("#EXT-X-MAP:URI=\"init.mp4\""));
+        assert!(snap.contains("seg_00001.m4s"));
+        assert!(snap.contains("#EXT-X-ENDLIST"));
+    }
+
+    #[test]
+    fn mix_4ch_block_isolates_desktop_and_mic_channels_and_stays_bounds_safe() {
+        // 2 stereo frames: frame 0 has desk=(0.5, -0.25), mic=(0.75, -0.5); frame 1 clips >1.0
+        let mut desk_q: VecDeque<f32> = VecDeque::from(vec![0.5, -0.25, 2.0, -2.0]);
+        let mut mic_q: VecDeque<f32> = VecDeque::from(vec![0.75, -0.5, -0.1, 0.1]);
+        let mut desk_buf = [0.0_f32; 4];
+        let mut mic_buf = [0.0_f32; 4];
+        let mut out = [0u8; 16]; // 2 frames * 4 ch * 2 bytes
+
+        mix_4ch_block_to_s16le(
+            &mut desk_q,
+            &mut mic_q,
+            &mut desk_buf,
+            &mut mic_buf,
+            true,
+            true,
+            1.0,
+            1.0,
+            &mut out,
+        );
+        assert!(desk_q.is_empty());
+        assert!(mic_q.is_empty());
+
+        let sample = |idx: usize| i16::from_le_bytes([out[idx * 2], out[idx * 2 + 1]]);
+        // Frame 0: [desk_L, desk_R, mic_L, mic_R]
+        assert!((sample(0) - (0.5 * 32767.0) as i16).abs() <= 1);
+        assert!((sample(1) - (-0.25 * 32767.0) as i16).abs() <= 1);
+        assert!((sample(2) - (0.75 * 32767.0) as i16).abs() <= 1);
+        assert!((sample(3) - (-0.5 * 32767.0) as i16).abs() <= 1);
+        // Frame 1: desktop clamped cleanly to [-1, 1], mic untouched
+        assert_eq!(sample(4), 32767);
+        assert_eq!(sample(5), -32767);
+        assert!((sample(6) - (-0.1 * 32767.0) as i16).abs() <= 1);
+        assert!((sample(7) - (0.1 * 32767.0) as i16).abs() <= 1);
+
+        // Bounds safety: short output slice (11 bytes -> only 1 complete 8-byte frame)
+        let mut dq2: VecDeque<f32> = VecDeque::from(vec![0.25, 0.25, 0.5, 0.5]);
+        let mut mq2: VecDeque<f32> = VecDeque::from(vec![0.5, 0.5, 0.25, 0.25]);
+        let mut db2 = [0.0_f32; 4];
+        let mut mb2 = [0.0_f32; 4];
+        let mut short_out = [0xCCu8; 11];
+        mix_4ch_block_to_s16le(
+            &mut dq2,
+            &mut mq2,
+            &mut db2,
+            &mut mb2,
+            true,
+            true,
+            1.0,
+            1.0,
+            &mut short_out,
+        );
+        assert_eq!(&short_out[8..], &[0xCC, 0xCC, 0xCC]);
+        assert_eq!(dq2.len(), 2);
+        assert_eq!(mq2.len(), 2);
+    }
+
+    #[test]
+    fn encoder_candidate_fallback_ordering_respects_codec_and_adapter() {
+        let amd_av1: Vec<&str> = build_encoder_candidates("av1", "auto", "AMD Radeon RX 7900 XTX")
+            .into_iter()
+            .map(|(c, _, _)| c)
+            .collect();
+        assert_eq!(
+            &amd_av1[..3],
+            &["av1_amf", "hevc_amf", "h264_amf"],
+            "AMD auto AV1 must fall back av1_amf -> hevc_amf -> h264_amf first"
+        );
+        assert_eq!(&amd_av1[3..6], &["av1_nvenc", "hevc_nvenc", "h264_nvenc"]);
+        assert_eq!(&amd_av1[6..9], &["av1_qsv", "hevc_qsv", "h264_qsv"]);
+
+        let nv_hevc: Vec<&str> =
+            build_encoder_candidates("hevc", "nvenc", "NVIDIA GeForce RTX 4080")
+                .into_iter()
+                .map(|(c, _, _)| c)
+                .collect();
+        assert_eq!(nv_hevc, vec!["hevc_nvenc", "h264_nvenc"]);
+
+        let qsv_h264: Vec<&str> = build_encoder_candidates("h264", "qsv", "Intel Arc A770")
+            .into_iter()
+            .map(|(c, _, _)| c)
+            .collect();
+        assert_eq!(qsv_h264, vec!["h264_qsv"]);
+
+        assert!(build_encoder_candidates("av1", "cpu", "NVIDIA RTX 4090").is_empty());
+
+        // CapturePipelineMode step-down works for HEVC & AV1 codecs too
+        assert_eq!(
+            CapturePipelineMode::ZeroCopyPrimary.next_fallback("av1_amf", true),
+            Some(CapturePipelineMode::ZeroCopyAlt)
+        );
+        assert_eq!(
+            CapturePipelineMode::ZeroCopyPrimary.next_fallback("hevc_nvenc", false),
+            Some(CapturePipelineMode::GpuCompat)
+        );
+        assert_eq!(
+            CapturePipelineMode::ZeroCopyPrimary.next_fallback("av1_qsv", true),
+            Some(CapturePipelineMode::ZeroCopyAlt)
+        );
+    }
+
+    #[test]
+    fn infer_game_name_from_filename_handles_both_timestamp_formats_and_excludes_default() {
+        assert_eq!(
+            infer_game_name_from_filename("Valorant_2026-12-26_18-55-12"),
+            "Valorant"
+        );
+        assert_eq!(
+            infer_game_name_from_filename("Valorant_20261226_185512"),
+            "Valorant"
+        );
+        assert_eq!(
+            infer_game_name_from_filename("Counter_Strike_2_20261226_185512_discord_10mb_4821"),
+            "Counter Strike 2"
+        );
+        assert_eq!(
+            infer_game_name_from_filename("JIMPEE_Clip_20261226_185512"),
+            ""
+        );
+        assert_eq!(
+            infer_game_name_from_filename("JIMPEE_Clip_2026-12-26_18-55-12_discord"),
+            ""
+        );
+        assert_eq!(infer_game_name_from_filename("UntimedVideo"), "");
+    }
+
+    #[test]
+    fn resolve_saved_bookmarks_converts_instants_to_clamped_clip_relative_times() {
+        let now = Instant::now();
+        let raw = vec![
+            (now - Duration::from_secs(45), "Too old".to_string()),
+            (now - Duration::from_secs(10), "Clutch".to_string()),
+            (now - Duration::from_secs(25), "Opening kill".to_string()),
+        ];
+        let resolved = resolve_saved_bookmarks(&raw, now, 30.0);
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].label, "Opening kill");
+        assert!((resolved[0].time_sec - 5.0).abs() < 0.05);
+        assert_eq!(resolved[1].label, "Clutch");
+        assert!((resolved[1].time_sec - 20.0).abs() < 0.05);
     }
 }

@@ -96,6 +96,57 @@ pub(crate) fn parse_hotkey(spec: &str) -> Option<(u32, u32)> {
     vk.map(|k| (mods, k))
 }
 
+/// Collects global hotkey bindings from mixer, soundboard, and clips configurations.
+/// Only mixer hotkeys are gated on `cfg.enabled`; Soundboard and Clips hotkeys (including
+/// `ClipBookmark`) remain active independently.
+pub(crate) fn collect_hotkey_bindings(
+    cfg: &HotkeyConfig,
+    sb_cfg: &SoundboardConfig,
+    clips_cfg: &ClipsConfig,
+) -> Vec<(i32, String, HotkeyAction)> {
+    let mut bindings: Vec<(i32, String, HotkeyAction)> = Vec::new();
+    if cfg.enabled {
+        bindings.push((1, cfg.chatmix_game.clone(), HotkeyAction::ChatMixGame));
+        bindings.push((2, cfg.chatmix_chat.clone(), HotkeyAction::ChatMixChat));
+        bindings.push((3, cfg.mic_mute.clone(), HotkeyAction::MicMute));
+        bindings.push((4, cfg.master_mute.clone(), HotkeyAction::MasterMute));
+        bindings.push((
+            5,
+            cfg.streamer_mode.clone(),
+            HotkeyAction::StreamerModeToggle,
+        ));
+    }
+    if !sb_cfg.stop_hotkey.trim().is_empty() {
+        bindings.push((6, sb_cfg.stop_hotkey.clone(), HotkeyAction::StopSoundboard));
+    }
+    if !clips_cfg.save_hotkey.trim().is_empty() {
+        bindings.push((
+            7,
+            clips_cfg.save_hotkey.clone(),
+            HotkeyAction::SaveReplayClip,
+        ));
+    }
+    if !clips_cfg.bookmark_hotkey.trim().is_empty() {
+        bindings.push((
+            8,
+            clips_cfg.bookmark_hotkey.clone(),
+            HotkeyAction::ClipBookmark,
+        ));
+    }
+    let mut next_id = 100i32;
+    for clip in &sb_cfg.clips {
+        if !clip.hotkey.trim().is_empty() && next_id <= 0xBFFF {
+            bindings.push((
+                next_id,
+                clip.hotkey.clone(),
+                HotkeyAction::PlaySoundClip(clip.id.clone()),
+            ));
+            next_id += 1;
+        }
+    }
+    bindings
+}
+
 pub struct GlobalHotkeyManager {
     stop_flag: Arc<AtomicBool>,
     thread_id: Arc<AtomicU32>,
@@ -131,48 +182,7 @@ impl GlobalHotkeyManager {
                         GetMessageW, PeekMessageW, MSG, PM_NOREMOVE, WM_HOTKEY,
                     };
 
-                    let mut bindings: Vec<(i32, String, HotkeyAction)> = Vec::new();
-                    // Gate ONLY mixer hotkeys on cfg.enabled so Soundboard and Clips hotkeys
-                    // continue to function independently.
-                    if cfg.enabled {
-                        bindings.push((1, cfg.chatmix_game.clone(), HotkeyAction::ChatMixGame));
-                        bindings.push((2, cfg.chatmix_chat.clone(), HotkeyAction::ChatMixChat));
-                        bindings.push((3, cfg.mic_mute.clone(), HotkeyAction::MicMute));
-                        bindings.push((4, cfg.master_mute.clone(), HotkeyAction::MasterMute));
-                        bindings.push((
-                            5,
-                            cfg.streamer_mode.clone(),
-                            HotkeyAction::StreamerModeToggle,
-                        ));
-                    }
-                    if !sb_cfg.stop_hotkey.trim().is_empty() {
-                        bindings.push((6, sb_cfg.stop_hotkey.clone(), HotkeyAction::StopSoundboard));
-                    }
-                    if !clips_cfg.save_hotkey.trim().is_empty() {
-                        bindings.push((
-                            7,
-                            clips_cfg.save_hotkey.clone(),
-                            HotkeyAction::SaveReplayClip,
-                        ));
-                    }
-                    if !clips_cfg.bookmark_hotkey.trim().is_empty() {
-                        bindings.push((
-                            8,
-                            clips_cfg.bookmark_hotkey.clone(),
-                            HotkeyAction::ClipBookmark,
-                        ));
-                    }
-                    let mut next_id = 100i32;
-                    for clip in &sb_cfg.clips {
-                        if !clip.hotkey.trim().is_empty() && next_id <= 0xBFFF {
-                            bindings.push((
-                                next_id,
-                                clip.hotkey.clone(),
-                                HotkeyAction::PlaySoundClip(clip.id.clone()),
-                            ));
-                            next_id += 1;
-                        }
-                    }
+                    let bindings = collect_hotkey_bindings(&cfg, &sb_cfg, &clips_cfg);
 
                     if bindings.is_empty() {
                         return;
@@ -281,5 +291,50 @@ impl GlobalHotkeyManager {
 impl Drop for GlobalHotkeyManager {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_bookmark_hotkey_registers_even_when_mixer_hotkeys_disabled() {
+        let hk = HotkeyConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        let sb = SoundboardConfig::default();
+        let clips = ClipsConfig::default();
+
+        let bindings = collect_hotkey_bindings(&hk, &sb, &clips);
+        assert!(
+            !bindings
+                .iter()
+                .any(|(_, _, a)| matches!(a, HotkeyAction::MicMute | HotkeyAction::MasterMute)),
+            "mixer hotkeys must stay disabled when cfg.enabled is false"
+        );
+        assert!(bindings.iter().any(|(id, spec, a)| *id == 7
+            && spec == "Alt+F10"
+            && *a == HotkeyAction::SaveReplayClip));
+        assert!(bindings.iter().any(|(id, spec, a)| {
+            *id == 8 && spec == "Ctrl+Alt+F9" && *a == HotkeyAction::ClipBookmark
+        }));
+
+        #[cfg(windows)]
+        assert!(
+            parse_hotkey(&clips.bookmark_hotkey).is_some(),
+            "default bookmark hotkey must parse on Windows"
+        );
+
+        let empty_clips = ClipsConfig {
+            bookmark_hotkey: "   ".into(),
+            ..Default::default()
+        };
+        let b2 = collect_hotkey_bindings(&hk, &sb, &empty_clips);
+        assert!(
+            !b2.iter().any(|(_, _, a)| *a == HotkeyAction::ClipBookmark),
+            "blank bookmark_hotkey must not register"
+        );
     }
 }
