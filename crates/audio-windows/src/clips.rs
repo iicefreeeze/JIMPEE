@@ -4,14 +4,15 @@ use crate::studio::{
     next_unique_id, run_cmd_output_in_job, terminate_process_by_pid, TempFileGuard,
 };
 use audio_core::ClipsConfig;
-use parking_lot::Mutex;
-use std::collections::VecDeque;
+use parking_lot::{Condvar, Mutex};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,15 +21,74 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const AUDIO_SR: u32 = 48_000;
 const AUDIO_CH: usize = 2;
-const BLOCK_FRAMES: usize = 480; // 10 ms @ 48 kHz
+const BLOCK_FRAMES: usize = 1920; // 40 ms @ 48 kHz (4x fewer wakeups & pipe writes vs 10 ms)
+const BLOCK_MS: u64 = 40;
 const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
 const STDERR_RING_CAP: usize = 4096;
+const META_CACHE_MAX_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct GpuEncoderInfo {
     pub codec: String,
     pub label: String,
     pub is_hardware: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapturePipelineMode {
+    ZeroCopyPrimary,
+    ZeroCopyAlt,
+    GpuCompat,
+    CpuFallback,
+}
+
+impl CapturePipelineMode {
+    pub fn initial_for(enc: &GpuEncoderInfo) -> Self {
+        if enc.is_hardware {
+            Self::ZeroCopyPrimary
+        } else {
+            Self::CpuFallback
+        }
+    }
+
+    pub fn is_zero_copy(self) -> bool {
+        matches!(self, Self::ZeroCopyPrimary | Self::ZeroCopyAlt)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ZeroCopyPrimary | Self::ZeroCopyAlt => "Zero-Copy",
+            Self::GpuCompat => "Compat",
+            Self::CpuFallback => "CPU",
+        }
+    }
+
+    pub fn next_fallback(self, codec: &str, needs_scale: bool) -> Option<Self> {
+        match codec {
+            "h264_amf" => match self {
+                Self::ZeroCopyPrimary => Some(Self::ZeroCopyAlt),
+                Self::ZeroCopyAlt => Some(Self::GpuCompat),
+                Self::GpuCompat => Some(Self::CpuFallback),
+                Self::CpuFallback => None,
+            },
+            "h264_nvenc" => match self {
+                Self::ZeroCopyPrimary | Self::ZeroCopyAlt => Some(Self::GpuCompat),
+                Self::GpuCompat => Some(Self::CpuFallback),
+                Self::CpuFallback => None,
+            },
+            "h264_qsv" => match self {
+                Self::ZeroCopyPrimary => Some(if needs_scale {
+                    Self::ZeroCopyAlt
+                } else {
+                    Self::GpuCompat
+                }),
+                Self::ZeroCopyAlt => Some(Self::GpuCompat),
+                Self::GpuCompat => Some(Self::CpuFallback),
+                Self::CpuFallback => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -47,17 +107,131 @@ pub struct ClipsRuntimeState {
     pub running: bool,
     pub buffered_seconds: f32,
     pub encoder_label: String,
+    pub encoder_codec: String,
     pub is_hardware_gpu: bool,
+    pub pipeline_label: String,
+    pub is_zero_copy: bool,
+    pub gpu_adapter_name: String,
     pub last_error: String,
     pub last_saved_path: String,
 }
 
-/// Dynamic GPU encoder cache — only populated once FFmpeg is actually installed so installing
-/// FFmpeg at runtime automatically unlocks hardware NVENC/AMF/QSV detection.
-static CACHED_GPU_ENCODER: Mutex<Option<GpuEncoderInfo>> = Mutex::new(None);
+/// Dynamic GPU encoder cache keyed by normalized preference (`"auto"`, `"nvenc"`, `"amf"`, `"qsv"`, `"cpu"`).
+/// Only populated once FFmpeg is installed so runtime tool install immediately unlocks hardware detection.
+static CACHED_GPU_ENCODERS: Mutex<Option<HashMap<String, GpuEncoderInfo>>> = Mutex::new(None);
+static ACTIVE_ENCODER_PREF: Mutex<Option<String>> = Mutex::new(None);
+static ACTIVE_PIPELINE_SUMMARY: Mutex<Option<String>> = Mutex::new(None);
+static DETECTED_GPU_ADAPTER: OnceLock<String> = OnceLock::new();
 
 pub(crate) fn invalidate_gpu_encoder_cache() {
-    *CACHED_GPU_ENCODER.lock() = None;
+    *CACHED_GPU_ENCODERS.lock() = None;
+}
+
+pub(crate) fn current_clips_pipeline_summary() -> Option<String> {
+    ACTIVE_PIPELINE_SUMMARY.lock().clone()
+}
+
+fn normalize_encoder_preference(pref: &str) -> &'static str {
+    match pref.trim().to_ascii_lowercase().as_str() {
+        "nvenc" => "nvenc",
+        "amf" => "amf",
+        "qsv" => "qsv",
+        "cpu" => "cpu",
+        _ => "auto",
+    }
+}
+
+fn set_active_encoder_preference(pref: &str) {
+    *ACTIVE_ENCODER_PREF.lock() = Some(normalize_encoder_preference(pref).to_string());
+}
+
+fn active_encoder_preference() -> String {
+    ACTIVE_ENCODER_PREF
+        .lock()
+        .clone()
+        .unwrap_or_else(|| "auto".to_string())
+}
+
+/// Enumerates Windows DXGI hardware adapters via `CreateDXGIFactory1` (zero subprocesses, <1 ms)
+/// and returns the primary hardware GPU description (skipping software Basic Render Driver).
+pub fn detected_gpu_adapter_name() -> String {
+    DETECTED_GPU_ADAPTER
+        .get_or_init(|| {
+            #[cfg(windows)]
+            {
+                use windows::Win32::Graphics::Dxgi::{
+                    CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+                };
+                unsafe {
+                    if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+                        let mut idx = 0u32;
+                        while let Ok(adapter) = factory.EnumAdapters1(idx) {
+                            idx += 1;
+                            if let Ok(desc) = adapter.GetDesc1() {
+                                if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+                                    continue;
+                                }
+                                let nul = desc
+                                    .Description
+                                    .iter()
+                                    .position(|&c| c == 0)
+                                    .unwrap_or(desc.Description.len());
+                                let name = String::from_utf16_lossy(&desc.Description[..nul])
+                                    .trim()
+                                    .to_string();
+                                if !name.is_empty()
+                                    && !name.to_ascii_lowercase().contains("microsoft basic render")
+                                {
+                                    return name;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            String::new()
+        })
+        .clone()
+}
+
+/// Queries the DPI-independent physical resolution of the primary monitor via `EnumDisplaySettingsW`.
+fn primary_monitor_physical_size() -> (u32, u32) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS,
+        };
+        unsafe {
+            let mut dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm).as_bool()
+                && dm.dmPelsWidth >= 320
+                && dm.dmPelsHeight >= 240
+            {
+                return (dm.dmPelsWidth, dm.dmPelsHeight);
+            }
+        }
+    }
+    (1920, 1080)
+}
+
+/// Computes exact aspect-preserving even `(out_w, out_h)` for downscaling from `(mon_w, mon_h)` to
+/// `max_height`. Returns `None` when native resolution is requested (`max_height == 0`) or when
+/// the monitor is already `<= max_height`.
+pub(crate) fn compute_scaled_dimensions(
+    mon_w: u32,
+    mon_h: u32,
+    max_height: u32,
+) -> Option<(u32, u32)> {
+    if max_height == 0 || mon_w < 2 || mon_h < 2 || max_height >= mon_h {
+        return None;
+    }
+    let out_h = (max_height & !1).max(2);
+    let scaled_w = ((mon_w as u64 * out_h as u64) + (mon_h as u64 / 2)) / (mon_h as u64);
+    let out_w = ((scaled_w as u32) & !1).max(2);
+    Some((out_w, out_h))
 }
 
 struct TempDirGuard {
@@ -134,10 +308,40 @@ fn cpu_fallback_encoder() -> GpuEncoderInfo {
     }
 }
 
-/// Probes available GPU hardware encoders (`h264_nvenc` -> `h264_amf` -> `h264_qsv` -> `libx264`).
+fn encoder_probe_args(codec: &str) -> &'static [&'static str] {
+    match codec {
+        "h264_amf" => &[
+            "-c:v",
+            "h264_amf",
+            "-usage",
+            "transcoding",
+            "-rc",
+            "vbr_peak",
+            "-bf",
+            "0",
+        ],
+        "h264_nvenc" => &["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr"],
+        "h264_qsv" => &["-c:v", "h264_qsv", "-preset", "veryfast"],
+        _ => &["-c:v", "libx264", "-preset", "ultrafast"],
+    }
+}
+
+/// Probes available GPU hardware encoders using `"auto"` priority (adapter-aware NVENC/AMF/QSV -> x264).
 /// Never permanently caches `"FFmpeg not installed"` so installing FFmpeg at runtime works immediately.
 pub fn detect_gpu_encoder() -> GpuEncoderInfo {
-    if let Some(cached) = CACHED_GPU_ENCODER.lock().clone() {
+    detect_gpu_encoder_for_preference("auto")
+}
+
+/// Probes available GPU hardware encoders honoring a user preference
+/// (`"auto"`, `"nvenc"`, `"amf"`, `"qsv"`, or `"cpu"`).
+pub fn detect_gpu_encoder_for_preference(pref: &str) -> GpuEncoderInfo {
+    let norm = normalize_encoder_preference(pref);
+    if let Some(cached) = CACHED_GPU_ENCODERS
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(norm))
+        .cloned()
+    {
         return cached;
     }
 
@@ -150,11 +354,40 @@ pub fn detect_gpu_encoder() -> GpuEncoderInfo {
         };
     };
 
-    let candidates = [
-        ("h264_nvenc", "NVIDIA NVENC GPU", true),
-        ("h264_amf", "AMD AMF GPU", true),
-        ("h264_qsv", "Intel QuickSync GPU", true),
-    ];
+    if norm == "cpu" {
+        let cpu = GpuEncoderInfo {
+            codec: "libx264".into(),
+            label: "CPU x264".into(),
+            is_hardware: false,
+        };
+        CACHED_GPU_ENCODERS
+            .lock()
+            .get_or_insert_with(HashMap::new)
+            .insert(norm.to_string(), cpu.clone());
+        return cpu;
+    }
+
+    let candidates: Vec<(&'static str, &'static str, bool)> = match norm {
+        "nvenc" => vec![("h264_nvenc", "NVIDIA NVENC GPU", true)],
+        "amf" => vec![("h264_amf", "AMD AMF GPU", true)],
+        "qsv" => vec![("h264_qsv", "Intel QuickSync GPU", true)],
+        _ => {
+            let adapter_l = detected_gpu_adapter_name().to_ascii_lowercase();
+            if adapter_l.contains("amd") || adapter_l.contains("radeon") {
+                vec![
+                    ("h264_amf", "AMD AMF GPU", true),
+                    ("h264_nvenc", "NVIDIA NVENC GPU", true),
+                    ("h264_qsv", "Intel QuickSync GPU", true),
+                ]
+            } else {
+                vec![
+                    ("h264_nvenc", "NVIDIA NVENC GPU", true),
+                    ("h264_amf", "AMD AMF GPU", true),
+                    ("h264_qsv", "Intel QuickSync GPU", true),
+                ]
+            }
+        }
+    };
 
     let mut detected = cpu_fallback_encoder();
     for (codec, label, hw) in candidates {
@@ -166,15 +399,14 @@ pub fn detect_gpu_encoder() -> GpuEncoderInfo {
             "-f",
             "lavfi",
             "-i",
-            "color=c=black:s=256x144:d=0.1",
+            "color=c=black:s=320x180:d=0.1",
+            "-pix_fmt",
+            "nv12",
             "-frames:v",
             "2",
-            "-c:v",
-            codec,
-            "-f",
-            "null",
-            "-",
         ]);
+        cmd.args(encoder_probe_args(codec));
+        cmd.args(["-f", "null", "-"]);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -190,7 +422,10 @@ pub fn detect_gpu_encoder() -> GpuEncoderInfo {
         }
     }
 
-    *CACHED_GPU_ENCODER.lock() = Some(detected.clone());
+    CACHED_GPU_ENCODERS
+        .lock()
+        .get_or_insert_with(HashMap::new)
+        .insert(norm.to_string(), detected.clone());
     detected
 }
 
@@ -202,64 +437,112 @@ fn quality_params(quality: &str) -> (u32, u32, u32) {
     }
 }
 
-fn build_video_encoder_args(enc: &GpuEncoderInfo, fps: u32, quality: &str) -> Vec<String> {
+pub(crate) fn build_video_encoder_args(
+    enc: &GpuEncoderInfo,
+    fps: u32,
+    quality: &str,
+    include_sw_pix_fmt: bool,
+) -> Vec<String> {
     let (cq, mbps, max_mbps) = quality_params(quality);
     let gop = (fps * 2).to_string(); // exact 2-second keyframe alignment for clean HLS segments
+    let bufsize = format!("{}M", max_mbps * 2);
     match enc.codec.as_str() {
-        "h264_nvenc" => vec![
-            "-c:v".into(),
-            "h264_nvenc".into(),
-            "-preset".into(),
-            "p4".into(),
-            "-tune".into(),
-            "ll".into(),
-            "-rc".into(),
-            "vbr".into(),
-            "-cq".into(),
-            cq.to_string(),
-            "-b:v".into(),
-            format!("{mbps}M"),
-            "-maxrate".into(),
-            format!("{max_mbps}M"),
-            "-g".into(),
-            gop,
-            "-forced-idr".into(),
-            "1".into(),
-            "-pix_fmt".into(),
-            "nv12".into(),
-        ],
-        "h264_amf" => vec![
-            "-c:v".into(),
-            "h264_amf".into(),
-            "-usage".into(),
-            "ultralowlatency".into(),
-            "-quality".into(),
-            "balanced".into(),
-            "-b:v".into(),
-            format!("{mbps}M"),
-            "-maxrate".into(),
-            format!("{max_mbps}M"),
-            "-g".into(),
-            gop,
-            "-pix_fmt".into(),
-            "nv12".into(),
-        ],
-        "h264_qsv" => vec![
-            "-c:v".into(),
-            "h264_qsv".into(),
-            "-preset".into(),
-            "veryfast".into(),
-            "-global_quality".into(),
-            cq.to_string(),
-            "-b:v".into(),
-            format!("{mbps}M"),
-            "-maxrate".into(),
-            format!("{max_mbps}M"),
-            "-g".into(),
-            gop,
-            "-pix_fmt".into(),
-            "nv12".into(),
-        ],
+        "h264_nvenc" => {
+            let mut args = vec![
+                "-c:v".into(),
+                "h264_nvenc".into(),
+                "-preset".into(),
+                "p4".into(),
+                "-tune".into(),
+                "ll".into(),
+                "-rc".into(),
+                "vbr".into(),
+                "-cq".into(),
+                cq.to_string(),
+                "-b:v".into(),
+                format!("{mbps}M"),
+                "-maxrate".into(),
+                format!("{max_mbps}M"),
+                "-bufsize".into(),
+                bufsize,
+                "-g".into(),
+                gop,
+                "-forced-idr".into(),
+                "1".into(),
+            ];
+            if include_sw_pix_fmt {
+                args.push("-pix_fmt".into());
+                args.push("nv12".into());
+            }
+            args
+        }
+        "h264_amf" => {
+            let amf_quality = if quality == "Compact" {
+                "speed"
+            } else {
+                "balanced"
+            };
+            let mut args = vec![
+                "-c:v".into(),
+                "h264_amf".into(),
+                "-usage".into(),
+                "transcoding".into(),
+                "-quality".into(),
+                amf_quality.into(),
+                "-profile".into(),
+                "high".into(),
+                "-rc".into(),
+                "vbr_peak".into(),
+                "-b:v".into(),
+                format!("{mbps}M"),
+                "-maxrate".into(),
+                format!("{max_mbps}M"),
+                "-bufsize".into(),
+                bufsize,
+                "-g".into(),
+                gop.clone(),
+                "-header_spacing".into(),
+                gop,
+                "-forced_idr".into(),
+                "true".into(),
+                "-bf".into(),
+                "0".into(),
+                "-async_depth".into(),
+                "4".into(),
+                "-frame_skipping".into(),
+                "false".into(),
+            ];
+            if include_sw_pix_fmt {
+                args.push("-pix_fmt".into());
+                args.push("nv12".into());
+            }
+            args
+        }
+        "h264_qsv" => {
+            let mut args = vec![
+                "-c:v".into(),
+                "h264_qsv".into(),
+                "-preset".into(),
+                "veryfast".into(),
+                "-global_quality".into(),
+                cq.to_string(),
+                "-b:v".into(),
+                format!("{mbps}M"),
+                "-maxrate".into(),
+                format!("{max_mbps}M"),
+                "-bufsize".into(),
+                bufsize,
+                "-g".into(),
+                gop,
+                "-forced_idr".into(),
+                "true".into(),
+            ];
+            if include_sw_pix_fmt {
+                args.push("-pix_fmt".into());
+                args.push("nv12".into());
+            }
+            args
+        }
         _ => vec![
             "-c:v".into(),
             "libx264".into(),
@@ -272,7 +555,7 @@ fn build_video_encoder_args(enc: &GpuEncoderInfo, fps: u32, quality: &str) -> Ve
             "-maxrate".into(),
             format!("{max_mbps}M"),
             "-bufsize".into(),
-            format!("{}M", max_mbps * 2),
+            bufsize,
             "-g".into(),
             gop,
             "-sc_threshold".into(),
@@ -280,6 +563,86 @@ fn build_video_encoder_args(enc: &GpuEncoderInfo, fps: u32, quality: &str) -> Ve
             "-pix_fmt".into(),
             "yuv420p".into(),
         ],
+    }
+}
+
+/// Builds `(thread_args, lavfi_input_spec, optional_vf_filter)` for the active replay capture tier.
+pub(crate) fn build_replay_capture_args(
+    enc: &GpuEncoderInfo,
+    mode: CapturePipelineMode,
+    fps: u32,
+    max_height: u32,
+    mon_w: u32,
+    mon_h: u32,
+) -> (Vec<String>, String, Option<String>) {
+    let scaled = compute_scaled_dimensions(mon_w, mon_h, max_height);
+    let ddagrab = format!("ddagrab=framerate={fps}:draw_mouse=1:output_fmt=8bit:allow_fallback=1");
+    let gfxcapture = |(w, h): (u32, u32)| {
+        format!(
+            "gfxcapture=monitor_idx=0:max_framerate={fps}:width={w}:height={h}:resize_mode=scale_aspect:scale_mode=bilinear:capture_cursor=1:display_border=0"
+        )
+    };
+    let sw_vf = || match max_height {
+        720 => "hwdownload,format=bgra,scale=-2:'min(720,ih)':flags=fast_bilinear".to_string(),
+        1080 => "hwdownload,format=bgra,scale=-2:'min(1080,ih)':flags=fast_bilinear".to_string(),
+        _ => "hwdownload,format=bgra".to_string(),
+    };
+
+    let threads: Vec<String> = match mode {
+        CapturePipelineMode::ZeroCopyPrimary | CapturePipelineMode::ZeroCopyAlt => vec![
+            "-threads".into(),
+            "2".into(),
+            "-filter_threads".into(),
+            "1".into(),
+        ],
+        CapturePipelineMode::GpuCompat => vec![
+            "-threads".into(),
+            "2".into(),
+            "-filter_threads".into(),
+            "2".into(),
+        ],
+        CapturePipelineMode::CpuFallback => vec![
+            "-threads".into(),
+            "4".into(),
+            "-filter_threads".into(),
+            "2".into(),
+        ],
+    };
+
+    match (enc.codec.as_str(), mode) {
+        ("h264_amf", CapturePipelineMode::ZeroCopyPrimary) => {
+            let vf = if let Some((w, h)) = scaled {
+                format!("hwmap=derive_device=amf,vpp_amf=w={w}:h={h}:format=nv12:scale_type=bilinear:color_profile=bt709")
+            } else {
+                "hwmap=derive_device=amf,vpp_amf=format=nv12:color_profile=bt709".to_string()
+            };
+            (threads, ddagrab, Some(vf))
+        }
+        ("h264_amf", CapturePipelineMode::ZeroCopyAlt) => {
+            let input = scaled.map(gfxcapture).unwrap_or(ddagrab);
+            (threads, input, None)
+        }
+        ("h264_nvenc", CapturePipelineMode::ZeroCopyPrimary | CapturePipelineMode::ZeroCopyAlt) => {
+            let input = scaled.map(gfxcapture).unwrap_or(ddagrab);
+            (threads, input, None)
+        }
+        ("h264_qsv", CapturePipelineMode::ZeroCopyPrimary) => {
+            let vf = if let Some((w, h)) = scaled {
+                format!("hwmap=derive_device=qsv,scale_qsv=w={w}:h={h}:format=nv12")
+            } else {
+                "hwmap=derive_device=qsv,scale_qsv=format=nv12".to_string()
+            };
+            (threads, ddagrab, Some(vf))
+        }
+        ("h264_qsv", CapturePipelineMode::ZeroCopyAlt) => {
+            let input = scaled.map(gfxcapture).unwrap_or(ddagrab);
+            (
+                threads,
+                input,
+                Some("hwmap=derive_device=qsv,scale_qsv=format=nv12".to_string()),
+            )
+        }
+        _ => (threads, ddagrab, Some(sw_vf())),
     }
 }
 
@@ -334,7 +697,7 @@ impl WasapiStreamCapture {
                 flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
             }
             client
-                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 500_000, 0, &fmt, None)
+                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1_000_000, 0, &fmt, None)
                 .ok()?;
             let capture: IAudioCaptureClient = client.GetService().ok()?;
             client.Start().ok()?;
@@ -365,9 +728,7 @@ impl WasapiStreamCapture {
                 }
                 let n_samples = frames as usize * AUDIO_CH;
                 if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null() {
-                    for _ in 0..n_samples {
-                        queue.push_back(0.0);
-                    }
+                    queue.resize(queue.len() + n_samples, 0.0);
                 } else {
                     let slice = std::slice::from_raw_parts(data_ptr as *const f32, n_samples);
                     queue.extend(slice.iter().map(|&s| if s.is_finite() { s } else { 0.0 }));
@@ -511,14 +872,18 @@ struct RecorderShared {
     running: bool,
     started_at: Option<Instant>,
     encoder: GpuEncoderInfo,
+    pipeline_mode: CapturePipelineMode,
+    gpu_adapter_name: String,
     last_error: String,
     last_saved_path: String,
 }
 
 pub struct ClipRecorder {
     shared: Arc<Mutex<RecorderShared>>,
+    wake_cv: Arc<Condvar>,
     want_active: Arc<AtomicBool>,
     restart_req: Arc<AtomicBool>,
+    redetect_req: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     active_ffmpeg_pid: Arc<AtomicU32>,
     handle: Option<JoinHandle<()>>,
@@ -530,37 +895,50 @@ impl ClipRecorder {
         desktop_device_id: Option<String>,
         mic_device_id: Option<String>,
     ) -> Self {
-        let enc = detect_gpu_encoder();
+        set_active_encoder_preference(&initial_cfg.encoder_preference);
+        let initial_enc = GpuEncoderInfo {
+            codec: String::new(),
+            label: "Detecting GPU...".into(),
+            is_hardware: false,
+        };
         let want_active = Arc::new(AtomicBool::new(initial_cfg.enabled));
         let restart_req = Arc::new(AtomicBool::new(false));
+        let redetect_req = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let active_ffmpeg_pid = Arc::new(AtomicU32::new(0));
+        let wake_cv = Arc::new(Condvar::new());
         let shared = Arc::new(Mutex::new(RecorderShared {
             config: initial_cfg.clone(),
             desktop_device_id,
             mic_device_id,
             running: false,
             started_at: None,
-            encoder: enc,
+            encoder: initial_enc,
+            pipeline_mode: CapturePipelineMode::ZeroCopyPrimary,
+            gpu_adapter_name: String::new(),
             last_error: String::new(),
             last_saved_path: String::new(),
         }));
 
         let sh = shared.clone();
+        let cv = wake_cv.clone();
         let wa = want_active.clone();
         let rr = restart_req.clone();
+        let rd = redetect_req.clone();
         let sf = stop_flag.clone();
         let pid_arc = active_ffmpeg_pid.clone();
 
         let handle = thread::Builder::new()
             .name("jimpee-clip-replay".into())
-            .spawn(move || run_replay_supervisor(sh, wa, rr, sf, pid_arc))
+            .spawn(move || run_replay_supervisor(sh, cv, wa, rr, rd, sf, pid_arc))
             .ok();
 
         Self {
             shared,
+            wake_cv,
             want_active,
             restart_req,
+            redetect_req,
             stop_flag,
             active_ffmpeg_pid,
             handle,
@@ -574,16 +952,42 @@ impl ClipRecorder {
         mic_device_id: Option<String>,
         restart_if_running: bool,
     ) {
-        {
+        set_active_encoder_preference(&cfg.encoder_preference);
+        let pref_changed = {
             let mut sh = self.shared.lock();
+            let changed = sh.config.encoder_preference != cfg.encoder_preference;
             sh.config = cfg.clone();
             sh.desktop_device_id = desktop_device_id;
             sh.mic_device_id = mic_device_id;
-        }
+            changed
+        };
         self.want_active.store(cfg.enabled, Ordering::Relaxed);
-        if restart_if_running {
+        if pref_changed {
+            self.redetect_req.store(true, Ordering::Relaxed);
+        }
+        if restart_if_running || pref_changed {
             self.restart_req.store(true, Ordering::Relaxed);
         }
+        self.wake_cv.notify_all();
+    }
+
+    /// Invalidates cached GPU probe results, resets any fallback tier, and re-probes immediately
+    /// on the background supervisor thread (restarting Instant Replay if currently active).
+    pub fn redetect_gpu(&self) {
+        invalidate_gpu_encoder_cache();
+        {
+            let mut sh = self.shared.lock();
+            sh.encoder = GpuEncoderInfo {
+                codec: String::new(),
+                label: "Detecting GPU...".into(),
+                is_hardware: false,
+            };
+            sh.pipeline_mode = CapturePipelineMode::ZeroCopyPrimary;
+            sh.last_error.clear();
+        }
+        self.redetect_req.store(true, Ordering::Relaxed);
+        self.restart_req.store(true, Ordering::Relaxed);
+        self.wake_cv.notify_all();
     }
 
     pub fn runtime_state(&self) -> ClipsRuntimeState {
@@ -599,11 +1003,23 @@ impl ClipRecorder {
         } else {
             0.0
         };
+        let is_zero_copy = sh.encoder.is_hardware && sh.pipeline_mode.is_zero_copy();
+        let pipeline_label = if sh.encoder.codec.is_empty() {
+            String::new()
+        } else if sh.encoder.is_hardware {
+            sh.pipeline_mode.label().to_string()
+        } else {
+            "CPU".to_string()
+        };
         ClipsRuntimeState {
             running: sh.running,
             buffered_seconds,
             encoder_label: sh.encoder.label.clone(),
+            encoder_codec: sh.encoder.codec.clone(),
             is_hardware_gpu: sh.encoder.is_hardware,
+            pipeline_label,
+            is_zero_copy,
+            gpu_adapter_name: sh.gpu_adapter_name.clone(),
             last_error: sh.last_error.clone(),
             last_saved_path: sh.last_saved_path.clone(),
         }
@@ -740,6 +1156,7 @@ impl ClipRecorder {
     pub fn signal_stop(&self) {
         self.want_active.store(false, Ordering::Relaxed);
         self.stop_flag.store(true, Ordering::Relaxed);
+        self.wake_cv.notify_all();
     }
 }
 
@@ -792,31 +1209,30 @@ fn cleanup_buffer_dir(dir: &Path) {
 fn spawn_ffmpeg_replay(
     ffmpeg: &Path,
     enc: &GpuEncoderInfo,
+    mode: CapturePipelineMode,
     cfg: &ClipsConfig,
     buf_dir: &Path,
+    mon_w: u32,
+    mon_h: u32,
 ) -> Result<Child, String> {
     cleanup_buffer_dir(buf_dir);
     let fps = if cfg.fps <= 30 { 30 } else { 60 };
     let seg_count = cfg.buffer_seconds.max(10).div_ceil(2) + 2; // +2 segments safety margin
-    let vf = match cfg.max_height {
-        720 => "hwdownload,format=bgra,scale=-2:'min(720,ih)'",
-        1080 => "hwdownload,format=bgra,scale=-2:'min(1080,ih)'",
-        _ => "hwdownload,format=bgra",
-    };
+    let (thread_args, lavfi_input, vf_opt) =
+        build_replay_capture_args(enc, mode, fps, cfg.max_height, mon_w, mon_h);
+    let include_sw_pix_fmt = !mode.is_zero_copy();
 
     let m3u8 = buf_dir.join("buffer.m3u8");
     let seg_pattern = buf_dir.join("seg_%05d.ts");
 
     let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    cmd.args(&thread_args);
     cmd.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
         "-f",
         "lavfi",
         "-i",
-        &format!("ddagrab=framerate={fps}:draw_mouse=1"),
+        &lavfi_input,
         "-f",
         "s16le",
         "-ar",
@@ -829,10 +1245,16 @@ fn spawn_ffmpeg_replay(
         "0:v",
         "-map",
         "1:a",
-        "-vf",
-        vf,
     ]);
-    cmd.args(build_video_encoder_args(enc, fps, &cfg.quality));
+    if let Some(vf) = vf_opt {
+        cmd.args(["-vf", &vf]);
+    }
+    cmd.args(build_video_encoder_args(
+        enc,
+        fps,
+        &cfg.quality,
+        include_sw_pix_fmt,
+    ));
     cmd.args([
         "-c:a",
         "aac",
@@ -895,47 +1317,168 @@ fn spawn_bounded_stderr_drain(stderr: std::process::ChildStderr) -> Option<JoinH
 
 fn sleep_interruptible(
     dur: Duration,
+    shared: &Mutex<RecorderShared>,
+    wake_cv: &Condvar,
     stop_flag: &AtomicBool,
     want_active: &AtomicBool,
     restart_req: &AtomicBool,
+    redetect_req: &AtomicBool,
 ) {
     let deadline = Instant::now() + dur;
-    while Instant::now() < deadline
-        && !stop_flag.load(Ordering::Relaxed)
+    let mut guard = shared.lock();
+    while !stop_flag.load(Ordering::Relaxed)
         && want_active.load(Ordering::Relaxed)
         && !restart_req.load(Ordering::Relaxed)
+        && !redetect_req.load(Ordering::Relaxed)
     {
-        thread::sleep(Duration::from_millis(50));
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        wake_cv.wait_for(&mut guard, deadline - now);
     }
 }
 
+fn pop_samples_bulk(queue: &mut VecDeque<f32>, dst: &mut [f32]) {
+    let needed = dst.len();
+    let take = queue.len().min(needed);
+    if take > 0 {
+        let (s0, s1) = queue.as_slices();
+        let n0 = s0.len().min(take);
+        dst[..n0].copy_from_slice(&s0[..n0]);
+        let rem = take - n0;
+        if rem > 0 {
+            dst[n0..take].copy_from_slice(&s1[..rem]);
+        }
+        queue.drain(..take);
+    }
+    if take < needed {
+        dst[take..].fill(0.0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mix_block_to_s16le(
+    desk_q: &mut VecDeque<f32>,
+    mic_q: &mut VecDeque<f32>,
+    desk_buf: &mut [f32],
+    mic_buf: &mut [f32],
+    use_desk: bool,
+    use_mic: bool,
+    desk_vol: f32,
+    mic_vol: f32,
+    out_bytes: &mut [u8],
+) {
+    let n_samples = desk_buf.len();
+    if use_desk {
+        pop_samples_bulk(desk_q, desk_buf);
+    } else {
+        let drop_n = desk_q.len().min(n_samples);
+        if drop_n > 0 {
+            desk_q.drain(..drop_n);
+        }
+        desk_buf.fill(0.0);
+    }
+    if use_mic {
+        pop_samples_bulk(mic_q, mic_buf);
+    } else {
+        let drop_n = mic_q.len().min(n_samples);
+        if drop_n > 0 {
+            mic_q.drain(..drop_n);
+        }
+        mic_buf.fill(0.0);
+    }
+
+    for i in 0..n_samples {
+        let mixed = (desk_buf[i] * desk_vol + mic_buf[i] * mic_vol).clamp(-1.0, 1.0);
+        let le = ((mixed * 32767.0) as i16).to_le_bytes();
+        out_bytes[i * 2] = le[0];
+        out_bytes[i * 2 + 1] = le[1];
+    }
+}
+
+fn publish_pipeline_summary(enc: &GpuEncoderInfo, mode: CapturePipelineMode) {
+    let summary = if enc.codec.is_empty() {
+        "Detecting GPU...".to_string()
+    } else if enc.is_hardware {
+        format!("{} ({}) · {}", enc.label, enc.codec, mode.label())
+    } else {
+        format!("{} ({})", enc.label, enc.codec)
+    };
+    *ACTIVE_PIPELINE_SUMMARY.lock() = Some(summary);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_replay_supervisor(
     shared: Arc<Mutex<RecorderShared>>,
+    wake_cv: Arc<Condvar>,
     want_active: Arc<AtomicBool>,
     restart_req: Arc<AtomicBool>,
+    redetect_req: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     active_ffmpeg_pid: Arc<AtomicU32>,
 ) {
     let _com = ComGuard::init_mta();
+
+    // Non-blocking startup probe: populate GPU adapter & hardware encoder off the UI thread.
+    let adapter_name = detected_gpu_adapter_name();
+    let init_pref = shared.lock().config.encoder_preference.clone();
+    let mut detected_enc = detect_gpu_encoder_for_preference(&init_pref);
+    let mut pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
+    {
+        let mut sh = shared.lock();
+        sh.gpu_adapter_name = adapter_name.clone();
+        sh.encoder = detected_enc.clone();
+        sh.pipeline_mode = pipeline_mode;
+    }
+    publish_pipeline_summary(&detected_enc, pipeline_mode);
+
     let mut consecutive_fast_failures = 0u32;
-    let mut force_cpu_fallback = false;
+    let mut mode_fast_failures = 0u32;
 
     while !stop_flag.load(Ordering::Relaxed) {
+        if redetect_req.swap(false, Ordering::Relaxed) {
+            let pref = shared.lock().config.encoder_preference.clone();
+            detected_enc = detect_gpu_encoder_for_preference(&pref);
+            pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
+            consecutive_fast_failures = 0;
+            mode_fast_failures = 0;
+            {
+                let mut sh = shared.lock();
+                sh.gpu_adapter_name = adapter_name.clone();
+                sh.encoder = detected_enc.clone();
+                sh.pipeline_mode = pipeline_mode;
+                sh.last_error.clear();
+            }
+            publish_pipeline_summary(&detected_enc, pipeline_mode);
+        }
+
         if !want_active.load(Ordering::Relaxed) {
             consecutive_fast_failures = 0;
-            force_cpu_fallback = false;
+            mode_fast_failures = 0;
+            pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
             {
                 let mut sh = shared.lock();
                 sh.running = false;
                 sh.started_at = None;
+                sh.pipeline_mode = pipeline_mode;
+                // Sleep at 0 wakeups/sec until enabled, re-detected, or stopped
+                while !stop_flag.load(Ordering::Relaxed)
+                    && !want_active.load(Ordering::Relaxed)
+                    && !redetect_req.load(Ordering::Relaxed)
+                {
+                    wake_cv.wait(&mut sh);
+                }
             }
-            thread::sleep(Duration::from_millis(80));
             continue;
         }
 
         if restart_req.swap(false, Ordering::Relaxed) {
             consecutive_fast_failures = 0;
-            force_cpu_fallback = false;
+            mode_fast_failures = 0;
+            let pref = shared.lock().config.encoder_preference.clone();
+            detected_enc = detect_gpu_encoder_for_preference(&pref);
+            pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
         }
 
         let tools = check_studio_tools();
@@ -950,26 +1493,36 @@ fn run_replay_supervisor(
             continue;
         };
 
-        // Re-probe GPU encoder dynamically so installing FFmpeg in-app immediately upgrades from fallback
-        let detected_enc = if force_cpu_fallback {
+        // Re-check if FFmpeg was just installed and we previously had "FFmpeg not installed"
+        if detected_enc.label == "FFmpeg not installed" {
+            let pref = shared.lock().config.encoder_preference.clone();
+            detected_enc = detect_gpu_encoder_for_preference(&pref);
+            pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
+        }
+
+        let active_enc = if pipeline_mode == CapturePipelineMode::CpuFallback {
             cpu_fallback_encoder()
         } else {
-            detect_gpu_encoder()
+            detected_enc.clone()
         };
 
-        let (cfg, desktop_dev, mic_dev, enc) = {
+        let (cfg, desktop_dev, mic_dev) = {
             let mut sh = shared.lock();
-            sh.encoder = detected_enc.clone();
+            sh.encoder = active_enc.clone();
+            sh.pipeline_mode = pipeline_mode;
             (
                 sh.config.clone(),
                 sh.desktop_device_id.clone(),
                 sh.mic_device_id.clone(),
-                detected_enc,
             )
         };
+        publish_pipeline_summary(&active_enc, pipeline_mode);
+
+        let (mon_w, mon_h) = primary_monitor_physical_size();
+        let needs_scale = compute_scaled_dimensions(mon_w, mon_h, cfg.max_height).is_some();
         let buf_dir = clips_buffer_dir();
 
-        // Open WASAPI audio capture BEFORE spawning FFmpeg so audio starts aligned with ddagrab
+        // Open WASAPI audio capture BEFORE spawning FFmpeg so audio starts aligned with video capture
         #[cfg(windows)]
         let mut desktop_cap = if cfg.capture_desktop_audio {
             WasapiStreamCapture::open(true, desktop_dev.as_deref())
@@ -983,15 +1536,26 @@ fn run_replay_supervisor(
             None
         };
 
-        let mut child = match spawn_ffmpeg_replay(&ffmpeg, &enc, &cfg, &buf_dir) {
+        let mut child = match spawn_ffmpeg_replay(
+            &ffmpeg,
+            &active_enc,
+            pipeline_mode,
+            &cfg,
+            &buf_dir,
+            mon_w,
+            mon_h,
+        ) {
             Ok(c) => c,
             Err(e) => {
                 shared.lock().last_error = e;
                 sleep_interruptible(
                     Duration::from_secs(2),
+                    &shared,
+                    &wake_cv,
                     &stop_flag,
                     &want_active,
                     &restart_req,
+                    &redetect_req,
                 );
                 continue;
             }
@@ -1024,10 +1588,13 @@ fn run_replay_supervisor(
             }
         }
 
-        let mut desk_q: VecDeque<f32> = VecDeque::with_capacity(BLOCK_FRAMES * AUDIO_CH * 8);
-        let mut mic_q: VecDeque<f32> = VecDeque::with_capacity(BLOCK_FRAMES * AUDIO_CH * 8);
-        let max_q = BLOCK_FRAMES * AUDIO_CH * 10; // cap 100 ms max audio queue
-        let mut pcm_bytes = vec![0u8; BLOCK_FRAMES * AUDIO_CH * 2];
+        let n_samples = BLOCK_FRAMES * AUDIO_CH;
+        let mut desk_q: VecDeque<f32> = VecDeque::with_capacity(n_samples * 4);
+        let mut mic_q: VecDeque<f32> = VecDeque::with_capacity(n_samples * 4);
+        let max_q = n_samples * 4; // cap 160 ms max audio queue
+        let mut desk_buf = vec![0.0_f32; n_samples];
+        let mut mic_buf = vec![0.0_f32; n_samples];
+        let mut pcm_bytes = vec![0u8; n_samples * 2];
 
         // Flush any pre-spawn WASAPI samples so initial A/V offset stays tight
         #[cfg(windows)]
@@ -1049,50 +1616,51 @@ fn run_replay_supervisor(
         while !stop_flag.load(Ordering::Relaxed)
             && want_active.load(Ordering::Relaxed)
             && !restart_req.load(Ordering::Relaxed)
+            && !redetect_req.load(Ordering::Relaxed)
             && pipe_ok
         {
             let now = Instant::now();
             if now < next_tick {
                 let rem = next_tick - now;
-                thread::sleep(rem.min(Duration::from_millis(5)));
+                thread::sleep(rem.min(Duration::from_millis(20)));
                 continue;
             }
 
-            let (desk_vol, mic_vol, use_desk, use_mic, cur_desk_dev, cur_mic_dev) = {
+            // Read Copy config scalars only — zero String heap clones on the hot audio tick!
+            let (desk_vol, mic_vol, use_desk, use_mic) = {
                 let sh = shared.lock();
                 (
                     sh.config.desktop_volume.clamp(0.0, 1.5),
                     sh.config.mic_volume.clamp(0.0, 1.5),
                     sh.config.capture_desktop_audio,
                     sh.config.capture_mic_audio,
-                    sh.desktop_device_id.clone(),
-                    sh.mic_device_id.clone(),
                 )
             };
 
-            // Auto-recover if a headset/mic was unplugged or newly enabled
+            // Auto-recover if a headset/mic was unplugged or newly enabled (only clones device IDs once/sec when needed)
             #[cfg(windows)]
-            if last_reopen_try.elapsed() >= Duration::from_secs(1) {
-                let mut tried = false;
+            if last_reopen_try.elapsed() >= Duration::from_secs(1)
+                && ((use_desk && desktop_cap.is_none()) || (use_mic && mic_cap.is_none()))
+            {
+                let (cur_desk_dev, cur_mic_dev) = {
+                    let sh = shared.lock();
+                    (sh.desktop_device_id.clone(), sh.mic_device_id.clone())
+                };
                 if use_desk && desktop_cap.is_none() {
                     desktop_cap = WasapiStreamCapture::open(true, cur_desk_dev.as_deref());
-                    tried = true;
                 }
                 if use_mic && mic_cap.is_none() {
                     mic_cap = WasapiStreamCapture::open(false, cur_mic_dev.as_deref());
-                    tried = true;
                 }
-                if tried {
-                    last_reopen_try = Instant::now();
-                }
+                last_reopen_try = Instant::now();
             }
             #[cfg(not(windows))]
-            let _ = (&cur_desk_dev, &cur_mic_dev, &mut last_reopen_try);
+            let _ = &mut last_reopen_try;
 
-            // Drift-free 10ms catch-up (up to 50 blocks = 500 ms on OS stalls) so raw PCM sample
-            // count on pipe:0 stays locked to ddagrab wall-clock instead of silently skipping ahead.
+            // Drift-free 40ms catch-up (up to 12 blocks = 480 ms on OS stalls) so raw PCM sample
+            // count on pipe:0 stays locked to capture wall-clock instead of silently skipping ahead.
             let mut blocks_written = 0usize;
-            while next_tick <= now && blocks_written < 50 {
+            while next_tick <= now && blocks_written < 12 {
                 #[cfg(windows)]
                 {
                     if let Some(d) = &desktop_cap {
@@ -1111,39 +1679,29 @@ fn run_replay_supervisor(
                     }
                 }
 
-                let n_samples = BLOCK_FRAMES * AUDIO_CH;
-                for i in 0..n_samples {
-                    let ds = if use_desk {
-                        desk_q.pop_front().unwrap_or(0.0) * desk_vol
-                    } else {
-                        let _ = desk_q.pop_front();
-                        0.0
-                    };
-                    let ms = if use_mic {
-                        mic_q.pop_front().unwrap_or(0.0) * mic_vol
-                    } else {
-                        let _ = mic_q.pop_front();
-                        0.0
-                    };
-                    let mixed = (ds + ms).clamp(-1.0, 1.0);
-                    let s16 = (mixed * 32767.0) as i16;
-                    let le = s16.to_le_bytes();
-                    pcm_bytes[i * 2] = le[0];
-                    pcm_bytes[i * 2 + 1] = le[1];
-                }
+                mix_block_to_s16le(
+                    &mut desk_q,
+                    &mut mic_q,
+                    &mut desk_buf,
+                    &mut mic_buf,
+                    use_desk,
+                    use_mic,
+                    desk_vol,
+                    mic_vol,
+                    &mut pcm_bytes,
+                );
 
                 if stdin.write_all(&pcm_bytes).is_err() {
                     pipe_ok = false;
                     break;
                 }
-                next_tick += Duration::from_millis(10);
+                next_tick += Duration::from_millis(BLOCK_MS);
                 blocks_written += 1;
             }
 
             if next_tick + Duration::from_millis(500) < now {
-                next_tick = now + Duration::from_millis(10);
+                next_tick = now + Duration::from_millis(BLOCK_MS);
             }
-            thread::sleep(Duration::from_millis(4));
         }
 
         // Clean shutdown of FFmpeg process (closing stdin signals EOF cleanly)
@@ -1173,7 +1731,12 @@ fn run_replay_supervisor(
             sh.started_at = None;
         }
 
-        if !pipe_ok && want_active.load(Ordering::Relaxed) && !stop_flag.load(Ordering::Relaxed) {
+        if !pipe_ok
+            && want_active.load(Ordering::Relaxed)
+            && !stop_flag.load(Ordering::Relaxed)
+            && !restart_req.load(Ordering::Relaxed)
+            && !redetect_req.load(Ordering::Relaxed)
+        {
             let last_line = stderr_tail
                 .lines()
                 .rev()
@@ -1184,17 +1747,49 @@ fn run_replay_supervisor(
 
             if session_started.elapsed() < Duration::from_secs(5) {
                 consecutive_fast_failures += 1;
-                if enc.is_hardware && consecutive_fast_failures >= 2 && !force_cpu_fallback {
-                    force_cpu_fallback = true;
-                    shared.lock().last_error = format!(
-                        "GPU encoder ({}) failed ({last_line}); switching to CPU x264 fallback.",
-                        enc.label
-                    );
+                mode_fast_failures += 1;
+
+                // Step down cleanly: ZeroCopyPrimary -> ZeroCopyAlt -> GpuCompat -> CpuFallback
+                // Zero-copy tiers step down immediately on first failure (250ms retry) so users
+                // on hybrid GPUs or older drivers transparently stay on GPU hardware encoding!
+                let should_step_down = if pipeline_mode.is_zero_copy() {
+                    true
+                } else {
+                    mode_fast_failures >= 2
+                };
+
+                if should_step_down {
+                    if let Some(next_mode) =
+                        pipeline_mode.next_fallback(&detected_enc.codec, needs_scale)
+                    {
+                        pipeline_mode = next_mode;
+                        mode_fast_failures = 0;
+                        if next_mode == CapturePipelineMode::CpuFallback {
+                            shared.lock().last_error = format!(
+                                "GPU encoder ({}) failed ({last_line}); switching to CPU x264 fallback.",
+                                active_enc.label
+                            );
+                        } else {
+                            // Transient step-down within hardware GPU modes: stay quiet and retry fast
+                            sleep_interruptible(
+                                Duration::from_millis(250),
+                                &shared,
+                                &wake_cv,
+                                &stop_flag,
+                                &want_active,
+                                &restart_req,
+                                &redetect_req,
+                            );
+                            continue;
+                        }
+                    } else {
+                        shared.lock().last_error = format!("Replay capture error: {last_line}");
+                    }
                 } else {
                     shared.lock().last_error = format!("Replay capture error: {last_line}");
                 }
 
-                if consecutive_fast_failures >= 6 {
+                if consecutive_fast_failures >= 8 {
                     want_active.store(false, Ordering::Relaxed);
                     shared.lock().last_error =
                         format!("Instant Replay paused after repeated errors: {last_line}");
@@ -1204,18 +1799,25 @@ fn run_replay_supervisor(
                 let backoff_ms = (500u64 << (consecutive_fast_failures - 1).min(4)).min(8000);
                 sleep_interruptible(
                     Duration::from_millis(backoff_ms),
+                    &shared,
+                    &wake_cv,
                     &stop_flag,
                     &want_active,
                     &restart_req,
+                    &redetect_req,
                 );
             } else {
-                // Ran cleanly for >= 5s (e.g. fullscreen/display mode switch): brief recovery pause
+                // Ran cleanly for >= 5s (e.g. fullscreen/display mode switch): keep working tier & recover fast
                 consecutive_fast_failures = 0;
+                mode_fast_failures = 0;
                 sleep_interruptible(
                     Duration::from_millis(500),
+                    &shared,
+                    &wake_cv,
                     &stop_flag,
                     &want_active,
                     &restart_req,
+                    &redetect_req,
                 );
             }
         }
@@ -1267,8 +1869,119 @@ pub(crate) fn parse_ffmpeg_duration_stderr(stderr: &str) -> Option<f32> {
     }
 }
 
-fn probe_duration_opt(path: &Path) -> Option<f32> {
-    if let Some(ffprobe) = find_ffprobe_path() {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ClipMetaEntry {
+    size_bytes: u64,
+    modified_epoch: u64,
+    duration_sec: f32,
+}
+
+static CLIP_META_CACHE: Mutex<Option<HashMap<String, ClipMetaEntry>>> = Mutex::new(None);
+
+fn clip_meta_cache_path() -> PathBuf {
+    clips_thumbs_dir().join("meta_cache.json")
+}
+
+fn ensure_meta_cache_loaded(guard: &mut Option<HashMap<String, ClipMetaEntry>>) {
+    if guard.is_some() {
+        return;
+    }
+    let loaded = fs::read_to_string(clip_meta_cache_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<HashMap<String, ClipMetaEntry>>(&s).ok())
+        .unwrap_or_default();
+    *guard = Some(loaded);
+}
+
+fn persist_meta_cache(map: &mut HashMap<String, ClipMetaEntry>) {
+    if map.len() > META_CACHE_MAX_ENTRIES {
+        // Keep newest entries by modified_epoch
+        let mut keys: Vec<(u64, String)> = map
+            .iter()
+            .map(|(k, v)| (v.modified_epoch, k.clone()))
+            .collect();
+        keys.sort_by_key(|(m, _)| std::cmp::Reverse(*m));
+        let keep: std::collections::HashSet<String> = keys
+            .into_iter()
+            .take(META_CACHE_MAX_ENTRIES)
+            .map(|(_, k)| k)
+            .collect();
+        map.retain(|k, _| keep.contains(k));
+    }
+    if let Ok(json) = serde_json::to_string(map) {
+        let final_path = clip_meta_cache_path();
+        let tmp_path = final_path.with_extension(format!("json.tmp.{}", next_unique_id()));
+        if fs::write(&tmp_path, json).is_ok() {
+            let _ = fs::rename(&tmp_path, &final_path);
+            let _ = fs::remove_file(&tmp_path);
+        }
+    }
+}
+
+fn lookup_cached_duration(path: &str, size_bytes: u64, modified_epoch: u64) -> Option<f32> {
+    let mut guard = CLIP_META_CACHE.lock();
+    ensure_meta_cache_loaded(&mut guard);
+    guard.as_ref().and_then(|m| {
+        m.get(path)
+            .filter(|e| {
+                e.size_bytes == size_bytes
+                    && e.modified_epoch == modified_epoch
+                    && e.duration_sec.is_finite()
+                    && e.duration_sec > 0.0
+            })
+            .map(|e| e.duration_sec)
+    })
+}
+
+fn store_cached_duration(
+    path: &str,
+    size_bytes: u64,
+    modified_epoch: u64,
+    duration_sec: f32,
+    flush_now: bool,
+) {
+    if !duration_sec.is_finite() || duration_sec <= 0.0 {
+        return;
+    }
+    let mut guard = CLIP_META_CACHE.lock();
+    ensure_meta_cache_loaded(&mut guard);
+    if let Some(map) = guard.as_mut() {
+        map.insert(
+            path.to_string(),
+            ClipMetaEntry {
+                size_bytes,
+                modified_epoch,
+                duration_sec,
+            },
+        );
+        if flush_now {
+            persist_meta_cache(map);
+        }
+    }
+}
+
+fn flush_meta_cache_to_disk() {
+    let mut guard = CLIP_META_CACHE.lock();
+    if let Some(map) = guard.as_mut() {
+        persist_meta_cache(map);
+    }
+}
+
+fn evict_cached_duration(path: &str) {
+    let mut guard = CLIP_META_CACHE.lock();
+    if let Some(map) = guard.as_mut() {
+        if map.remove(path).is_some() {
+            persist_meta_cache(map);
+        }
+    }
+}
+
+fn probe_duration_with_tools(
+    path: &Path,
+    ffprobe: Option<&Path>,
+    ffmpeg: Option<&Path>,
+) -> Option<f32> {
+    if let Some(ffprobe) = ffprobe {
         let mut cmd = Command::new(ffprobe);
         cmd.args([
             "-v",
@@ -1299,8 +2012,8 @@ fn probe_duration_opt(path: &Path) -> Option<f32> {
     }
 
     // Fallback: parse `Duration: HH:MM:SS.xx` from `ffmpeg -i` stderr when ffprobe.exe is absent
-    let ffmpeg = check_studio_tools().ffmpeg_path?;
-    let mut cmd = Command::new(&ffmpeg);
+    let ffmpeg = ffmpeg?;
+    let mut cmd = Command::new(ffmpeg);
     cmd.args(["-hide_banner", "-i", &path.to_string_lossy()]);
     #[cfg(windows)]
     {
@@ -1312,8 +2025,10 @@ fn probe_duration_opt(path: &Path) -> Option<f32> {
     parse_ffmpeg_duration_stderr(&stderr)
 }
 
-fn probe_duration_sec(path: &Path) -> f32 {
-    probe_duration_opt(path).unwrap_or(0.0)
+fn probe_duration_opt(path: &Path) -> Option<f32> {
+    let ffprobe = find_ffprobe_path();
+    let ffmpeg = check_studio_tools().ffmpeg_path;
+    probe_duration_with_tools(path, ffprobe.as_deref(), ffmpeg.as_deref())
 }
 
 fn thumb_cache_key(mp4_path: &Path) -> Option<PathBuf> {
@@ -1333,28 +2048,34 @@ fn thumb_cache_key(mp4_path: &Path) -> Option<PathBuf> {
     Some(clips_thumbs_dir().join(format!("{stem}_{:08x}.png", (hash ^ (hash >> 32)) as u32)))
 }
 
-pub fn ensure_clip_thumbnail(mp4_path: &Path, duration_sec: f32) -> Option<String> {
+fn ensure_clip_thumbnail_with_ffmpeg(
+    mp4_path: &Path,
+    duration_sec: f32,
+    ffmpeg: Option<&Path>,
+) -> Option<String> {
     let thumb = thumb_cache_key(mp4_path)?;
     if thumb.exists() {
         return Some(thumb.to_string_lossy().to_string());
     }
-    let tools = check_studio_tools();
-    let ffmpeg = tools.ffmpeg_path?;
+    let ffmpeg = ffmpeg?;
     let seek = (duration_sec * 0.25).clamp(0.0, 5.0);
-    let mut cmd = Command::new(&ffmpeg);
+    let mut cmd = Command::new(ffmpeg);
     cmd.args([
         "-hide_banner",
         "-loglevel",
         "error",
         "-y",
+        "-threads",
+        "2",
         "-ss",
         &format!("{seek:.2}"),
         "-i",
         &mp4_path.to_string_lossy(),
+        "-an",
         "-frames:v",
         "1",
         "-vf",
-        "scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2:color=#111318",
+        "scale=320:180:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=320:180:(ow-iw)/2:(oh-ih)/2:color=#111318",
         &thumb.to_string_lossy(),
     ]);
     #[cfg(windows)]
@@ -1369,12 +2090,23 @@ pub fn ensure_clip_thumbnail(mp4_path: &Path, duration_sec: f32) -> Option<Strin
     }
 }
 
+pub fn ensure_clip_thumbnail(mp4_path: &Path, duration_sec: f32) -> Option<String> {
+    let ffmpeg = check_studio_tools().ffmpeg_path;
+    ensure_clip_thumbnail_with_ffmpeg(mp4_path, duration_sec, ffmpeg.as_deref())
+}
+
 fn is_discord_clip_name(stem: &str) -> bool {
     let lower = stem.to_ascii_lowercase();
     lower.ends_with("_discord") || lower.contains("_discord_")
 }
 
-fn inspect_clip_file(path: &Path, generate_thumb: bool) -> SavedClipInfo {
+fn inspect_clip_file_with_tools(
+    path: &Path,
+    generate_thumb: bool,
+    ffprobe: Option<&Path>,
+    ffmpeg: Option<&Path>,
+    flush_cache_now: bool,
+) -> (SavedClipInfo, bool) {
     let meta = fs::metadata(path).ok();
     let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
     let modified_epoch = meta
@@ -1382,37 +2114,73 @@ fn inspect_clip_file(path: &Path, generate_thumb: bool) -> SavedClipInfo {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let path_str = path.to_string_lossy().to_string();
     let name = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Clip")
         .to_string();
-    let duration_sec = probe_duration_sec(path);
+
+    let mut cache_dirty = false;
+    let duration_sec =
+        if let Some(cached) = lookup_cached_duration(&path_str, size_bytes, modified_epoch) {
+            cached
+        } else if let Some(probed) = probe_duration_with_tools(path, ffprobe, ffmpeg) {
+            store_cached_duration(
+                &path_str,
+                size_bytes,
+                modified_epoch,
+                probed,
+                flush_cache_now,
+            );
+            cache_dirty = true;
+            probed
+        } else {
+            0.0
+        };
+
     let thumb_path = if generate_thumb {
-        ensure_clip_thumbnail(path, duration_sec)
+        ensure_clip_thumbnail_with_ffmpeg(path, duration_sec, ffmpeg)
     } else if let Some(cand) = thumb_cache_key(path) {
         if cand.exists() {
             Some(cand.to_string_lossy().to_string())
         } else {
-            ensure_clip_thumbnail(path, duration_sec)
+            ensure_clip_thumbnail_with_ffmpeg(path, duration_sec, ffmpeg)
         }
     } else {
         None
     };
     let is_discord_compressed = is_discord_clip_name(&name);
 
-    SavedClipInfo {
-        path: path.to_string_lossy().to_string(),
-        name,
-        duration_sec,
-        size_bytes,
-        modified_epoch,
-        thumb_path,
-        is_discord_compressed,
-    }
+    (
+        SavedClipInfo {
+            path: path_str,
+            name,
+            duration_sec,
+            size_bytes,
+            modified_epoch,
+            thumb_path,
+            is_discord_compressed,
+        },
+        cache_dirty,
+    )
 }
 
-/// Lists all saved `.mp4` clips in the Clips folder, newest first, with auto-generated thumbnails.
+fn inspect_clip_file(path: &Path, generate_thumb: bool) -> SavedClipInfo {
+    let ffprobe = find_ffprobe_path();
+    let ffmpeg = check_studio_tools().ffmpeg_path;
+    inspect_clip_file_with_tools(
+        path,
+        generate_thumb,
+        ffprobe.as_deref(),
+        ffmpeg.as_deref(),
+        true,
+    )
+    .0
+}
+
+/// Lists all saved `.mp4` clips in the Clips folder, newest first, with cached duration metadata
+/// and auto-generated thumbnails (0 `ffprobe` spawns for unchanged clips).
 pub fn list_saved_clips(custom_dir: &str) -> Vec<SavedClipInfo> {
     let dir = clips_output_dir(custom_dir);
     let mut files: Vec<(u64, PathBuf)> = fs::read_dir(&dir)
@@ -1443,11 +2211,28 @@ pub fn list_saved_clips(custom_dir: &str) -> Vec<SavedClipInfo> {
         .collect();
 
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    files
+    let ffprobe = find_ffprobe_path();
+    let ffmpeg = check_studio_tools().ffmpeg_path;
+    let mut any_dirty = false;
+    let list: Vec<SavedClipInfo> = files
         .into_iter()
         .take(40)
-        .map(|(_, p)| inspect_clip_file(&p, false))
-        .collect()
+        .map(|(_, p)| {
+            let (info, dirty) = inspect_clip_file_with_tools(
+                &p,
+                false,
+                ffprobe.as_deref(),
+                ffmpeg.as_deref(),
+                false,
+            );
+            any_dirty |= dirty;
+            info
+        })
+        .collect();
+    if any_dirty {
+        flush_meta_cache_to_disk();
+    }
+    list
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1521,16 +2306,20 @@ fn run_size_capped_encode(
     tmp_out: &Path,
 ) -> Result<(), String> {
     let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-threads", "4"]);
     if let Some((s0, dur)) = trim {
         cmd.args(["-ss", &format!("{s0:.3}"), "-t", &format!("{dur:.3}")]);
     }
     cmd.args(["-i", src_path]);
     if let Some(h) = plan.max_height {
-        cmd.args(["-vf", &format!("scale=-2:'min({h},ih)'")]);
+        cmd.args([
+            "-vf",
+            &format!("scale=-2:'min({h},ih)':flags=fast_bilinear"),
+        ]);
     }
     // Size-capped encodes intentionally omit NVENC `-cq` so bitrate respects `-b:v`/`-maxrate`
-    // even on high-motion gameplay clips.
+    // even on high-motion gameplay clips. Hardware encoders use `nv12` (still emits standard
+    // H.264 4:2:0 `yuv420p` bitstream for Discord, avoids CPU conversion, and fixes QSV!).
     match enc.codec.as_str() {
         "h264_nvenc" => {
             cmd.args([
@@ -1547,29 +2336,41 @@ fn run_size_capped_encode(
                 "-bufsize",
                 &format!("{}k", plan.buf_kbps),
                 "-pix_fmt",
-                "yuv420p",
+                "nv12",
             ]);
         }
         "h264_amf" => {
             cmd.args([
                 "-c:v",
                 "h264_amf",
+                "-usage",
+                "transcoding",
+                "-quality",
+                "balanced",
+                "-profile",
+                "high",
                 "-rc",
-                "cbr",
+                "vbr_peak",
                 "-b:v",
                 &format!("{}k", plan.video_kbps),
                 "-maxrate",
                 &format!("{}k", plan.max_kbps),
                 "-bufsize",
                 &format!("{}k", plan.buf_kbps),
+                "-bf",
+                "0",
+                "-async_depth",
+                "4",
                 "-pix_fmt",
-                "yuv420p",
+                "nv12",
             ]);
         }
         "h264_qsv" => {
             cmd.args([
                 "-c:v",
                 "h264_qsv",
+                "-preset",
+                "veryfast",
                 "-b:v",
                 &format!("{}k", plan.video_kbps),
                 "-maxrate",
@@ -1577,7 +2378,7 @@ fn run_size_capped_encode(
                 "-bufsize",
                 &format!("{}k", plan.buf_kbps),
                 "-pix_fmt",
-                "yuv420p",
+                "nv12",
             ]);
         }
         _ => {
@@ -1692,7 +2493,7 @@ pub fn compress_clip_for_discord(src_path: &str, max_mb: f32) -> Result<SavedCli
     let mut tmp_guard =
         TempFileGuard::new(parent.join(format!(".{stem}_discord_{}.tmp.mp4", next_unique_id())));
 
-    let enc = detect_gpu_encoder();
+    let enc = detect_gpu_encoder_for_preference(&active_encoder_preference());
     encode_under_size_limit(
         &ffmpeg,
         src_path,
@@ -1749,6 +2550,7 @@ pub fn delete_clip_file(path: &str) -> Result<(), String> {
             }
         }
     }
+    evict_cached_duration(path);
     fs::remove_file(p).map_err(|e| format!("Could not delete clip: {e}"))
 }
 
@@ -1836,7 +2638,7 @@ impl DiscordTier {
     pub fn estimate_summary(self, duration_sec: f32) -> String {
         let dur = duration_sec.max(0.5);
         if self == DiscordTier::NitroOriginal {
-            return format!("{dur:.1}s · 1080p60 High Quality (NVENC)");
+            return format!("{dur:.1}s · 1080p60 High Quality (GPU)");
         }
         match compute_discord_bitrate_plan(dur, self.target_mib(), 14_000) {
             Ok(plan) => {
@@ -1884,16 +2686,17 @@ fn extract_filmstrip_frames(
 ) -> Vec<RgbFrame> {
     let fps = (FILMSTRIP_COUNT as f32 / duration_sec).clamp(0.05, 30.0);
     let vf = format!(
-        "fps={fps:.4},scale={FILMSTRIP_W}:{FILMSTRIP_H}:force_original_aspect_ratio=decrease,pad={FILMSTRIP_W}:{FILMSTRIP_H}:(ow-iw)/2:(oh-ih)/2:color=#0E1016"
+        "fps={fps:.4},scale={FILMSTRIP_W}:{FILMSTRIP_H}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={FILMSTRIP_W}:{FILMSTRIP_H}:(ow-iw)/2:(oh-ih)/2:color=#0E1016"
     );
     let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-threads", "2"]);
     if keyframes_only {
         cmd.args(["-skip_frame", "nokey"]);
     }
     cmd.args([
         "-i",
         mp4_path,
+        "-an",
         "-vf",
         &vf,
         "-frames:v",
@@ -1999,17 +2802,20 @@ pub fn extract_preview_frame_rgb(mp4_path: &str, time_sec: f32) -> Result<RgbFra
         0.0
     };
     let vf = format!(
-        "scale={PREVIEW_W}:{PREVIEW_H}:force_original_aspect_ratio=decrease,pad={PREVIEW_W}:{PREVIEW_H}:(ow-iw)/2:(oh-ih)/2:color=#0D0F14"
+        "scale={PREVIEW_W}:{PREVIEW_H}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={PREVIEW_W}:{PREVIEW_H}:(ow-iw)/2:(oh-ih)/2:color=#0D0F14"
     );
     let mut cmd = Command::new(&ffmpeg);
     cmd.args([
         "-hide_banner",
         "-loglevel",
         "error",
+        "-threads",
+        "2",
         "-ss",
         &format!("{seek:.3}"),
         "-i",
         mp4_path,
+        "-an",
         "-frames:v",
         "1",
         "-vf",
@@ -2140,7 +2946,7 @@ fn run_video_preview_stream(
     let dur = (end_sec - start_sec).max(0.1);
     let fps = 30.0_f32;
     let vf = format!(
-        "scale={PREVIEW_W}:{PREVIEW_H}:force_original_aspect_ratio=decrease,pad={PREVIEW_W}:{PREVIEW_H}:(ow-iw)/2:(oh-ih)/2:color=#0D0F14"
+        "scale={PREVIEW_W}:{PREVIEW_H}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={PREVIEW_W}:{PREVIEW_H}:(ow-iw)/2:(oh-ih)/2:color=#0D0F14"
     );
 
     let mut cmd = Command::new(&ffmpeg);
@@ -2148,12 +2954,17 @@ fn run_video_preview_stream(
         "-hide_banner",
         "-loglevel",
         "error",
+        "-threads",
+        "2",
+        "-filter_threads",
+        "1",
         "-ss",
         &format!("{:.3}", start_sec.max(0.0)),
         "-t",
         &format!("{dur:.3}"),
         "-i",
         &mp4_path,
+        "-an",
         "-vf",
         &vf,
         "-r",
@@ -2270,6 +3081,8 @@ fn run_nitro_original_encode(
         "-loglevel",
         "error",
         "-y",
+        "-threads",
+        "4",
         "-ss",
         &format!("{s0:.3}"),
         "-t",
@@ -2292,21 +3105,48 @@ fn run_nitro_original_encode(
                 "14M",
                 "-maxrate",
                 "20M",
+                "-bufsize",
+                "28M",
                 "-pix_fmt",
-                "yuv420p",
+                "nv12",
             ]);
         }
         "h264_amf" => {
-            cmd.args(["-c:v", "h264_amf", "-b:v", "14M", "-pix_fmt", "yuv420p"]);
+            cmd.args([
+                "-c:v",
+                "h264_amf",
+                "-usage",
+                "transcoding",
+                "-quality",
+                "balanced",
+                "-profile",
+                "high",
+                "-rc",
+                "vbr_peak",
+                "-b:v",
+                "14M",
+                "-maxrate",
+                "20M",
+                "-bufsize",
+                "28M",
+                "-bf",
+                "0",
+                "-async_depth",
+                "4",
+                "-pix_fmt",
+                "nv12",
+            ]);
         }
         "h264_qsv" => {
             cmd.args([
                 "-c:v",
                 "h264_qsv",
+                "-preset",
+                "veryfast",
                 "-global_quality",
                 "20",
                 "-pix_fmt",
-                "yuv420p",
+                "nv12",
             ]);
         }
         _ => {
@@ -2376,7 +3216,7 @@ pub fn export_clip_for_discord_tier(
         next_unique_id()
     )));
 
-    let enc = detect_gpu_encoder();
+    let enc = detect_gpu_encoder_for_preference(&active_encoder_preference());
     if tier == DiscordTier::NitroOriginal {
         let res = run_nitro_original_encode(&ffmpeg, src_path, s0, dur, &enc, tmp_guard.path());
         if res.is_err() && enc.is_hardware {
@@ -2467,5 +3307,256 @@ mod tests {
         assert!(is_discord_clip_name("JIMPEE_Clip_2026_discord_10mb_4821"));
         assert!(is_discord_clip_name("JIMPEE_Clip_2026_discord_hq_0012"));
         assert!(!is_discord_clip_name("JIMPEE_Clip_20260101_120000"));
+    }
+
+    #[test]
+    fn compute_scaled_dimensions_preserves_aspect_and_even_alignment() {
+        assert_eq!(
+            compute_scaled_dimensions(2560, 1440, 1080),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            compute_scaled_dimensions(2560, 1440, 720),
+            Some((1280, 720))
+        );
+        assert_eq!(
+            compute_scaled_dimensions(3840, 2160, 1080),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            compute_scaled_dimensions(3440, 1440, 1080),
+            Some((2580, 1080))
+        );
+        assert_eq!(
+            compute_scaled_dimensions(3440, 1440, 720),
+            Some((1720, 720))
+        );
+        // Native / no downscaling needed returns None
+        assert_eq!(compute_scaled_dimensions(2560, 1440, 0), None);
+        assert_eq!(compute_scaled_dimensions(1920, 1080, 1080), None);
+        assert_eq!(compute_scaled_dimensions(1280, 720, 1080), None);
+        // Odd width/height inputs always yield even output dimensions
+        let (uw, uh) = compute_scaled_dimensions(2561, 1441, 1081).expect("scaled odd");
+        assert_eq!(uw % 2, 0);
+        assert_eq!(uh % 2, 0);
+    }
+
+    #[test]
+    fn video_encoder_args_zero_copy_vs_compat_and_amf_flags() {
+        let amf = GpuEncoderInfo {
+            codec: "h264_amf".into(),
+            label: "AMD AMF GPU".into(),
+            is_hardware: true,
+        };
+        let amf_zc = build_video_encoder_args(&amf, 60, "Balanced", false);
+        assert!(
+            !amf_zc.iter().any(|a| a == "-pix_fmt"),
+            "zero-copy must omit -pix_fmt"
+        );
+        assert!(amf_zc.windows(2).any(|w| w == ["-usage", "transcoding"]));
+        assert!(amf_zc.windows(2).any(|w| w == ["-rc", "vbr_peak"]));
+        assert!(amf_zc.windows(2).any(|w| w == ["-bf", "0"]));
+        assert!(amf_zc.windows(2).any(|w| w == ["-forced_idr", "true"]));
+        assert!(amf_zc.windows(2).any(|w| w == ["-header_spacing", "120"]));
+        assert!(amf_zc.windows(2).any(|w| w == ["-async_depth", "4"]));
+        assert!(amf_zc.windows(2).any(|w| w == ["-frame_skipping", "false"]));
+
+        let amf_compat = build_video_encoder_args(&amf, 60, "Compact", true);
+        assert!(amf_compat.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
+        assert!(amf_compat.windows(2).any(|w| w == ["-quality", "speed"]));
+
+        let nvenc = GpuEncoderInfo {
+            codec: "h264_nvenc".into(),
+            label: "NVIDIA NVENC GPU".into(),
+            is_hardware: true,
+        };
+        let nv_zc = build_video_encoder_args(&nvenc, 60, "Balanced", false);
+        assert!(!nv_zc.iter().any(|a| a == "-pix_fmt"));
+        assert!(nv_zc.windows(2).any(|w| w == ["-forced-idr", "1"]));
+        let nv_compat = build_video_encoder_args(&nvenc, 60, "Balanced", true);
+        assert!(nv_compat.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
+
+        let qsv = GpuEncoderInfo {
+            codec: "h264_qsv".into(),
+            label: "Intel QuickSync GPU".into(),
+            is_hardware: true,
+        };
+        let qsv_zc = build_video_encoder_args(&qsv, 60, "Balanced", false);
+        assert!(!qsv_zc.iter().any(|a| a == "-pix_fmt"));
+        let qsv_compat = build_video_encoder_args(&qsv, 60, "Balanced", true);
+        assert!(qsv_compat.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
+
+        let x264 = cpu_fallback_encoder();
+        let cpu_args = build_video_encoder_args(&x264, 60, "Balanced", true);
+        assert!(cpu_args.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
+    }
+
+    #[test]
+    fn replay_capture_args_build_expected_zero_copy_and_fallback_pipelines() {
+        let amf = GpuEncoderInfo {
+            codec: "h264_amf".into(),
+            label: "AMD AMF GPU".into(),
+            is_hardware: true,
+        };
+        let (t1, in1, vf1) = build_replay_capture_args(
+            &amf,
+            CapturePipelineMode::ZeroCopyPrimary,
+            60,
+            1080,
+            2560,
+            1440,
+        );
+        assert_eq!(t1, vec!["-threads", "2", "-filter_threads", "1"]);
+        assert!(in1.starts_with("ddagrab="));
+        assert!(in1.contains("allow_fallback=1"));
+        assert_eq!(
+            vf1.as_deref(),
+            Some("hwmap=derive_device=amf,vpp_amf=w=1920:h=1080:format=nv12:scale_type=bilinear:color_profile=bt709")
+        );
+
+        let (_, in2, vf2) =
+            build_replay_capture_args(&amf, CapturePipelineMode::ZeroCopyAlt, 60, 1080, 2560, 1440);
+        assert!(in2.starts_with("gfxcapture="));
+        assert!(in2.contains("width=1920:height=1080"));
+        assert!(vf2.is_none());
+
+        let nvenc = GpuEncoderInfo {
+            codec: "h264_nvenc".into(),
+            label: "NVIDIA NVENC GPU".into(),
+            is_hardware: true,
+        };
+        // Native NVENC uses ddagrab directly with no -vf
+        let (_, nv_in_nat, nv_vf_nat) = build_replay_capture_args(
+            &nvenc,
+            CapturePipelineMode::ZeroCopyPrimary,
+            60,
+            0,
+            2560,
+            1440,
+        );
+        assert!(nv_in_nat.starts_with("ddagrab="));
+        assert!(nv_vf_nat.is_none());
+
+        // Scaled NVENC uses gfxcapture with exact even width/height
+        let (_, nv_in_sc, nv_vf_sc) = build_replay_capture_args(
+            &nvenc,
+            CapturePipelineMode::ZeroCopyPrimary,
+            60,
+            720,
+            2560,
+            1440,
+        );
+        assert!(nv_in_sc.starts_with("gfxcapture="));
+        assert!(nv_in_sc.contains("width=1280:height=720"));
+        assert!(nv_vf_sc.is_none());
+
+        // QSV uses hwmap=derive_device=qsv,scale_qsv=...
+        let qsv = GpuEncoderInfo {
+            codec: "h264_qsv".into(),
+            label: "Intel QuickSync GPU".into(),
+            is_hardware: true,
+        };
+        let (_, qsv_in, qsv_vf) = build_replay_capture_args(
+            &qsv,
+            CapturePipelineMode::ZeroCopyPrimary,
+            60,
+            1080,
+            2560,
+            1440,
+        );
+        assert!(qsv_in.starts_with("ddagrab="));
+        assert_eq!(
+            qsv_vf.as_deref(),
+            Some("hwmap=derive_device=qsv,scale_qsv=w=1920:h=1080:format=nv12")
+        );
+
+        // GpuCompat uses fast_bilinear hwdownload fallback
+        let (tc, inc, vfc) =
+            build_replay_capture_args(&amf, CapturePipelineMode::GpuCompat, 60, 1080, 2560, 1440);
+        assert_eq!(tc, vec!["-threads", "2", "-filter_threads", "2"]);
+        assert!(inc.starts_with("ddagrab="));
+        assert!(vfc.as_deref().unwrap().contains("fast_bilinear"));
+    }
+
+    #[test]
+    fn capture_pipeline_fallback_order_steps_down_gracefully() {
+        assert_eq!(
+            CapturePipelineMode::ZeroCopyPrimary.next_fallback("h264_amf", true),
+            Some(CapturePipelineMode::ZeroCopyAlt)
+        );
+        assert_eq!(
+            CapturePipelineMode::ZeroCopyAlt.next_fallback("h264_amf", true),
+            Some(CapturePipelineMode::GpuCompat)
+        );
+        assert_eq!(
+            CapturePipelineMode::GpuCompat.next_fallback("h264_amf", true),
+            Some(CapturePipelineMode::CpuFallback)
+        );
+        assert_eq!(
+            CapturePipelineMode::CpuFallback.next_fallback("h264_amf", true),
+            None
+        );
+
+        assert_eq!(
+            CapturePipelineMode::ZeroCopyPrimary.next_fallback("h264_nvenc", true),
+            Some(CapturePipelineMode::GpuCompat)
+        );
+        assert_eq!(
+            CapturePipelineMode::GpuCompat.next_fallback("h264_nvenc", true),
+            Some(CapturePipelineMode::CpuFallback)
+        );
+
+        assert_eq!(
+            CapturePipelineMode::ZeroCopyPrimary.next_fallback("h264_qsv", true),
+            Some(CapturePipelineMode::ZeroCopyAlt)
+        );
+        assert_eq!(
+            CapturePipelineMode::ZeroCopyPrimary.next_fallback("h264_qsv", false),
+            Some(CapturePipelineMode::GpuCompat)
+        );
+        assert_eq!(
+            CapturePipelineMode::CpuFallback.next_fallback("libx264", false),
+            None
+        );
+    }
+
+    #[test]
+    fn discord_nitro_estimate_is_vendor_neutral() {
+        let s = DiscordTier::NitroOriginal.estimate_summary(15.0);
+        assert!(
+            s.contains("(GPU)"),
+            "expected vendor-neutral (GPU), got {s}"
+        );
+        assert!(!s.contains("NVENC"), "must not hardcode NVENC, got {s}");
+    }
+
+    #[test]
+    fn bulk_audio_mix_matches_sample_scaling_and_clamping() {
+        let mut desk_q: VecDeque<f32> = VecDeque::from(vec![0.5, -0.5, 0.9, -0.9]);
+        let mut mic_q: VecDeque<f32> = VecDeque::from(vec![0.25, 0.25]);
+        let mut desk_buf = [0.0_f32; 4];
+        let mut mic_buf = [0.0_f32; 4];
+        let mut out = [0u8; 8];
+        mix_block_to_s16le(
+            &mut desk_q,
+            &mut mic_q,
+            &mut desk_buf,
+            &mut mic_buf,
+            true,
+            true,
+            1.0,
+            1.0,
+            &mut out,
+        );
+        assert!(desk_q.is_empty());
+        assert!(mic_q.is_empty());
+        let s0 = i16::from_le_bytes([out[0], out[1]]);
+        let s1 = i16::from_le_bytes([out[2], out[3]]);
+        let s2 = i16::from_le_bytes([out[4], out[5]]);
+        let s3 = i16::from_le_bytes([out[6], out[7]]);
+        assert!((s0 - (0.75 * 32767.0) as i16).abs() <= 1);
+        assert!((s1 - (-0.25 * 32767.0) as i16).abs() <= 1);
+        assert!((s2 - (0.9 * 32767.0) as i16).abs() <= 1);
+        assert!((s3 - (-0.9 * 32767.0) as i16).abs() <= 1);
     }
 }

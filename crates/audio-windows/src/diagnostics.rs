@@ -1,4 +1,6 @@
-use crate::clips::detect_gpu_encoder;
+use crate::clips::{
+    current_clips_pipeline_summary, detect_gpu_encoder_for_preference, detected_gpu_adapter_name,
+};
 use crate::com::{program_data_dir, system32_binary};
 use crate::updater::CURRENT_VERSION;
 use audio_core::{AudioDeviceInfo, DeviceFlow, DriverStatus, JimpeeConfig, MicApoStatus};
@@ -34,8 +36,17 @@ pub fn collect_diagnostics(
     apo_status: &MicApoStatus,
 ) -> DiagnosticSnapshot {
     let os_info = query_windows_version_summary();
-    let gpu_enc = detect_gpu_encoder();
-    let gpu_encoder = format!("{} (codec: {})", gpu_enc.label, gpu_enc.codec);
+    let gpu_enc = detect_gpu_encoder_for_preference(&cfg.clips.encoder_preference);
+    let adapter = detected_gpu_adapter_name();
+    let pipeline = current_clips_pipeline_summary();
+    let mut gpu_parts = vec![format!("{} (codec: {})", gpu_enc.label, gpu_enc.codec)];
+    if !adapter.is_empty() {
+        gpu_parts.push(format!("adapter: {adapter}"));
+    }
+    if let Some(pipe) = pipeline {
+        gpu_parts.push(format!("pipeline: {pipe}"));
+    }
+    let gpu_encoder = gpu_parts.join(" · ");
 
     let apo_guid = apo_status
         .attached_device_id
@@ -74,7 +85,7 @@ pub fn collect_diagnostics(
 
     let mic_ai = &cfg.mic_dsp.ai_noise_cancel;
     let config_summary = format!(
-        "streamer_mode={}, hotkeys={}, minimize_to_tray={}, mic_ai=(enabled={}, model={:?}, strength={:.2}), mic_gate=(enabled={}, thr={:.1}dB), soundboard=(clips={}, normalize={}, overlap={}, monitor={}), clips=(enabled={}, {}s, {}fps, {}p, quality={})",
+        "streamer_mode={}, hotkeys={}, minimize_to_tray={}, mic_ai=(enabled={}, model={:?}, strength={:.2}), mic_gate=(enabled={}, thr={:.1}dB), soundboard=(clips={}, normalize={}, overlap={}, monitor={}), clips=(enabled={}, {}s, {}fps, {}p, quality={}, enc_pref={})",
         cfg.streamer_mode.enabled,
         cfg.hotkeys.enabled,
         cfg.minimize_to_tray,
@@ -92,6 +103,7 @@ pub fn collect_diagnostics(
         cfg.clips.fps,
         cfg.clips.max_height,
         cfg.clips.quality,
+        cfg.clips.encoder_preference,
     );
 
     let recent_logs = collect_recent_logs();

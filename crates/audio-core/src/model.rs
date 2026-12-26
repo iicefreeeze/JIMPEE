@@ -206,6 +206,10 @@ impl Default for SoundboardConfig {
     }
 }
 
+fn default_encoder_preference() -> String {
+    "auto".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClipsConfig {
@@ -219,6 +223,9 @@ pub struct ClipsConfig {
     pub max_height: u32,
     /// Video quality preset ("High", "Balanced", "Compact")
     pub quality: String,
+    /// Preferred video encoder ("auto", "nvenc", "amf", "qsv", "cpu")
+    #[serde(default = "default_encoder_preference")]
+    pub encoder_preference: String,
     /// Capture desktop / game audio via WASAPI Render Loopback
     pub capture_desktop_audio: bool,
     /// Capture processed microphone (Direct Mic APO + Soundboard)
@@ -243,6 +250,7 @@ impl Default for ClipsConfig {
             fps: 60,
             max_height: 1080,
             quality: "Balanced".to_string(),
+            encoder_preference: default_encoder_preference(),
             capture_desktop_audio: true,
             capture_mic_audio: true,
             desktop_volume: 1.0,
@@ -410,6 +418,11 @@ impl JimpeeConfig {
         }
         self.clips.desktop_volume = clamp_finite(self.clips.desktop_volume, 0.0, 1.5, 1.0);
         self.clips.mic_volume = clamp_finite(self.clips.mic_volume, 0.0, 1.5, 1.0);
+        let enc_pref = self.clips.encoder_preference.trim().to_ascii_lowercase();
+        self.clips.encoder_preference = match enc_pref.as_str() {
+            "nvenc" | "amf" | "qsv" | "cpu" => enc_pref,
+            _ => "auto".to_string(),
+        };
 
         let mut normalized_routes = HashMap::with_capacity(self.app_routes.len());
         for (k, v) in self.app_routes.drain() {

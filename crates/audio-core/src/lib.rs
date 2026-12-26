@@ -255,4 +255,24 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn clips_encoder_preference_sanitizes_and_defaults() {
+        // Legacy ClipsConfig JSON without encoder_preference defaults to "auto"
+        let legacy: ClipsConfig = serde_json::from_str(r#"{"fps": 60}"#).unwrap();
+        assert_eq!(legacy.encoder_preference, "auto");
+
+        let mut cfg = JimpeeConfig::default();
+        cfg.clips.encoder_preference = " AMF ".into();
+        cfg.sanitize();
+        assert_eq!(cfg.clips.encoder_preference, "amf");
+
+        cfg.clips.encoder_preference = "nvenc".into();
+        cfg.sanitize();
+        assert_eq!(cfg.clips.encoder_preference, "nvenc");
+
+        cfg.clips.encoder_preference = "bogus_encoder".into();
+        cfg.sanitize();
+        assert_eq!(cfg.clips.encoder_preference, "auto");
+    }
 }

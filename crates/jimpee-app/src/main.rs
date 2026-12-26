@@ -1706,7 +1706,7 @@ impl eframe::App for JimpeeApp {
                 self.stop_clip_video_player_async();
                 self.studio_preview.stop();
             } else {
-                ctx.request_repaint_after(Duration::from_millis(25));
+                ctx.request_repaint_after(Duration::from_millis(33));
             }
         }
 
@@ -2065,9 +2065,19 @@ impl eframe::App for JimpeeApp {
             },
             AppCategory::Clips => {
                 if self.clip_video_player.is_some() {
-                    schedule(Duration::from_millis(25));
+                    schedule(Duration::from_millis(33));
                 } else if self.clips_runtime.running && self.clips_ui.editor.is_none() {
-                    schedule(Duration::from_millis(500));
+                    let target_buf = self.config.lock().clips.buffer_seconds as f32;
+                    let interval_ms = if self.clips_runtime.buffered_seconds >= target_buf {
+                        2000
+                    } else {
+                        500
+                    };
+                    schedule(Duration::from_millis(interval_ms));
+                } else if self.clips_runtime.encoder_label.is_empty()
+                    || self.clips_runtime.encoder_label == "Detecting GPU..."
+                {
+                    schedule(Duration::from_millis(250));
                 }
             }
         }
@@ -2430,6 +2440,13 @@ impl eframe::App for JimpeeApp {
                             }
                             ClipsEvent::ConfigChanged { restart_recorder } => {
                                 self.sync_clip_recorder(restart_recorder);
+                            }
+                            ClipsEvent::RedetectGpu => {
+                                self.clip_recorder.redetect_gpu();
+                                self.clips_ui.error_msg.clear();
+                                self.clips_ui.status_msg =
+                                    "Re-detecting GPU hardware encoder...".into();
+                                ctx.request_repaint();
                             }
                             ClipsEvent::HotkeyChanged => {
                                 self.last_save_request = Some(Instant::now());

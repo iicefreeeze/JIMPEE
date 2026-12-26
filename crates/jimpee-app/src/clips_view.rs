@@ -20,6 +20,7 @@ pub enum ClipsEvent {
     ConfigChanged {
         restart_recorder: bool,
     },
+    RedetectGpu,
     HotkeyChanged,
     SaveReplayNow,
     RefreshGallery,
@@ -1052,10 +1053,48 @@ fn render_clips_gallery_view(
                         "Continuously buffers the last 15–120 seconds of gameplay directly on your GPU (DXGI Desktop Duplication + NVENC/AMF/QSV) with near-zero CPU/FPS impact and 100% anti-cheat safety.",
                     );
 
-                    let enc_col = if rt.is_hardware_gpu {
-                        ACCENT_GREEN
+                    let detecting =
+                        rt.encoder_label.is_empty() || rt.encoder_label == "Detecting GPU...";
+                    let (badge_txt, enc_col, badge_tip) = if detecting {
+                        (
+                            "Detecting GPU...".to_string(),
+                            TEXT_MUTED,
+                            "Probing available GPU hardware encoders (AMD AMF / NVIDIA NVENC / Intel QSV)...".to_string(),
+                        )
+                    } else if rt.is_hardware_gpu && rt.is_zero_copy {
+                        let adapter_note = if rt.gpu_adapter_name.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\nGPU Adapter: {}", rt.gpu_adapter_name)
+                        };
+                        (
+                            format!("{} · Zero-Copy", rt.encoder_label),
+                            ACCENT_GREEN,
+                            format!(
+                                "True Zero-Copy D3D11 hardware pipeline ({}). Frames stay in GPU VRAM from desktop capture through encoding for minimal CPU & FPS impact.{adapter_note}",
+                                rt.encoder_codec
+                            ),
+                        )
+                    } else if rt.is_hardware_gpu {
+                        let adapter_note = if rt.gpu_adapter_name.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\nGPU Adapter: {}", rt.gpu_adapter_name)
+                        };
+                        (
+                            format!("{} · Compat", rt.encoder_label),
+                            ACCENT_CYAN,
+                            format!(
+                                "Hardware GPU encoding ({}) in compatibility mode (automatic fallback when Zero-Copy D3D11 isn't supported by the active display/driver).{adapter_note}",
+                                rt.encoder_codec
+                            ),
+                        )
                     } else {
-                        ACCENT_AMBER
+                        (
+                            rt.encoder_label.clone(),
+                            ACCENT_AMBER,
+                            "Running on CPU software x264 fallback. Update your GPU driver or click Re-detect GPU below to use hardware AMD AMF / NVIDIA NVENC / Intel QSV.".to_string(),
+                        )
                     };
                     egui::Frame::new()
                         .fill(BG_WELL)
@@ -1063,15 +1102,8 @@ fn render_clips_gallery_view(
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(egui::Margin::symmetric(8, 2))
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(if rt.encoder_label.is_empty() {
-                                    "Detecting GPU..."
-                                } else {
-                                    &rt.encoder_label
-                                })
-                                .size(10.8)
-                                .color(enc_col),
-                            );
+                            ui.label(RichText::new(badge_txt).size(10.8).color(enc_col))
+                                .on_hover_text(badge_tip);
                         });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1197,6 +1229,52 @@ fn render_clips_gallery_view(
                             events.push(ClipsEvent::ConfigChanged {
                                 restart_recorder: true,
                             });
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(RichText::new("Encoder").size(11.2).color(TEXT_SECONDARY));
+                        let mut enc_idx = match cfg.encoder_preference.as_str() {
+                            "amf" => 1u32,
+                            "nvenc" => 2u32,
+                            "qsv" => 3u32,
+                            "cpu" => 4u32,
+                            _ => 0u32,
+                        };
+                        if draw_pill_selector(
+                            ui,
+                            &[
+                                (0, "Auto"),
+                                (1, "AMD AMF"),
+                                (2, "NVENC"),
+                                (3, "QSV"),
+                                (4, "CPU"),
+                            ],
+                            &mut enc_idx,
+                        ) {
+                            cfg.encoder_preference = match enc_idx {
+                                1 => "amf".into(),
+                                2 => "nvenc".into(),
+                                3 => "qsv".into(),
+                                4 => "cpu".into(),
+                                _ => "auto".into(),
+                            };
+                            events.push(ClipsEvent::ConfigChanged {
+                                restart_recorder: true,
+                            });
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Re-detect").size(10.6))
+                                    .corner_radius(CornerRadius::same(6)),
+                            )
+                            .on_hover_text(
+                                "Re-probe GPU hardware encoders (AMD AMF / NVIDIA NVENC / Intel QSV) and reset zero-copy pipeline",
+                            )
+                            .clicked()
+                        {
+                            events.push(ClipsEvent::RedetectGpu);
                         }
                     });
                 });

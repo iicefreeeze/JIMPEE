@@ -15,10 +15,10 @@ pub mod window_ops;
 
 pub use clips::{
     clips_output_dir, compress_clip_for_discord, delete_clip_file, detect_gpu_encoder,
-    export_clip_for_discord_tier, extract_preview_frame_rgb, list_saved_clips,
-    load_clip_for_editor, open_clip_in_player, play_clip_saved_chime, reveal_clip_in_explorer,
-    ClipEditorMedia, ClipRecorder, ClipVideoPlayer, ClipsRuntimeState, DiscordTier, GpuEncoderInfo,
-    RgbFrame, SavedClipInfo,
+    detect_gpu_encoder_for_preference, export_clip_for_discord_tier, extract_preview_frame_rgb,
+    list_saved_clips, load_clip_for_editor, open_clip_in_player, play_clip_saved_chime,
+    reveal_clip_in_explorer, CapturePipelineMode, ClipEditorMedia, ClipRecorder, ClipVideoPlayer,
+    ClipsRuntimeState, DiscordTier, GpuEncoderInfo, RgbFrame, SavedClipInfo,
 };
 pub use devices::{
     auto_map_virtual_endpoints, classify_virtual_device, default_physical_capture_device,
