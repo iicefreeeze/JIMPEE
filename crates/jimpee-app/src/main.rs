@@ -7,6 +7,7 @@ mod eq_widget;
 mod mic_view;
 mod mixer_view;
 mod settings_modal;
+mod setup_view;
 mod soundboard_view;
 mod studio_view;
 mod theme;
@@ -50,6 +51,7 @@ use mic_view::{render_mic_view, MicUiState, MicViewEvent};
 use mixer_view::{render_mixer_view, MixerEvent, MixerUiState};
 use parking_lot::Mutex;
 use settings_modal::{render_settings_modal, SettingsAction, UpdateUiStatus, UpdaterUiState};
+use setup_view::{render_setup_view, SetupEvent, SetupStep, SetupUiState, SetupViewContext};
 use soundboard_view::{render_soundboard_view, SoundboardEvent, SoundboardUiState};
 use std::collections::HashMap;
 use std::path::Path;
@@ -400,8 +402,10 @@ struct JimpeeApp {
     clips_ui: ClipsUiState,
     updater_ui: UpdaterUiState,
     bug_report_ui: BugReportUiState,
+    setup_ui: SetupUiState,
     channel_eq_states: HashMap<ChannelId, EqUiState>,
 
+    show_setup: bool,
     show_settings: bool,
     show_bug_report: bool,
     driver_feedback: String,
@@ -419,6 +423,7 @@ impl JimpeeApp {
     fn new(
         cc: &eframe::CreationContext<'_>,
         capture_dir: Option<std::path::PathBuf>,
+        force_setup: bool,
         single_instance: Option<SingleInstanceGuard>,
     ) -> Self {
         let preview_mode = capture_dir.is_some();
@@ -547,6 +552,17 @@ impl JimpeeApp {
             studio_ui.cookies_browser = "file".into();
         }
         let updater_ui = UpdaterUiState::default();
+        let (show_setup, setup_ui) = {
+            let cfg = config_arc.lock();
+            let should_show = !preview_mode && (force_setup || !cfg.setup_completed);
+            let ui_state = SetupUiState::from_config(
+                &cfg,
+                &devices,
+                updater_ui.start_with_windows,
+                cfg.setup_completed,
+            );
+            (should_show, ui_state)
+        };
 
         // Query Start-with-Windows state asynchronously (respects user's choice instead of forcing ON every launch)
         if !preview_mode {
@@ -852,7 +868,9 @@ impl JimpeeApp {
             clips_ui: ClipsUiState::default(),
             updater_ui,
             bug_report_ui: BugReportUiState::default(),
+            setup_ui,
             channel_eq_states,
+            show_setup,
             show_settings: false,
             show_bug_report: false,
             driver_feedback: String::new(),
@@ -1481,6 +1499,141 @@ impl JimpeeApp {
                 },
             },
         );
+    }
+
+    fn run_install_clips_tools(&mut self, ctx: &egui::Context) {
+        self.clips_ui.busy = true;
+        self.clips_ui.error_msg.clear();
+        self.clips_ui.status_msg = "Downloading portable FFmpeg (no admin required)...".into();
+        let cq = self.clips_bg_queue.clone();
+        let cfg_snap = self.config.lock().clone();
+        let ctx_c = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("jimpee-clips-tools".into())
+            .spawn(move || {
+                match install_studio_tools(|m| {
+                    cq.lock().push(ClipsBgMsg::Status(m));
+                    ctx_c.request_repaint();
+                }) {
+                    Ok(st) => {
+                        let desk = cfg_snap
+                            .channels
+                            .get(&ChannelId::Master)
+                            .and_then(|c| c.device_id.clone());
+                        let mic = cfg_snap
+                            .channels
+                            .get(&ChannelId::Mic)
+                            .and_then(|c| c.device_id.clone());
+                        let recorder = Arc::new(ClipRecorder::new(&cfg_snap.clips, desk, mic));
+                        cq.lock().push(ClipsBgMsg::ToolsReady {
+                            status: st,
+                            recorder,
+                            message: "FFmpeg ready! Toggle Instant Replay ON to start.".into(),
+                        });
+                    }
+                    Err(e) => cq.lock().push(ClipsBgMsg::Error(e)),
+                }
+                ctx_c.request_repaint();
+            });
+    }
+
+    fn apply_setup_wizard(&mut self, ctx: &egui::Context) {
+        let output_to_set_default = if self.setup_ui.set_as_windows_default {
+            self.setup_ui.selected_output_id.clone()
+        } else {
+            None
+        };
+        let apply_startup = if self.setup_ui.start_with_windows_touched {
+            Some(self.setup_ui.start_with_windows)
+        } else {
+            None
+        };
+
+        let cfg_snap = {
+            let mut cfg = self.config.lock();
+            if let Some(master) = cfg.channels.get_mut(&ChannelId::Master) {
+                master.device_id = self.setup_ui.selected_output_id.clone();
+            }
+            cfg.streamer_mode.personal_device_id = self.setup_ui.selected_output_id.clone();
+            if let Some(mic) = cfg.channels.get_mut(&ChannelId::Mic) {
+                mic.device_id = self.setup_ui.selected_mic_id.clone();
+            }
+            cfg.mic_dsp.ai_noise_cancel.enabled = self.setup_ui.mic_ai_nc_enabled;
+            cfg.mic_dsp.noise_gate.enabled = self.setup_ui.mic_noise_gate_enabled;
+
+            cfg.clips.enabled = self.setup_ui.clips_enabled;
+            cfg.clips.buffer_seconds = self.setup_ui.clips_buffer_seconds;
+            cfg.clips.max_height = self.setup_ui.clips_max_height;
+            cfg.clips.fps = self.setup_ui.clips_fps;
+            cfg.clips.quality = self.setup_ui.clips_quality.clone();
+            cfg.clips.capture_mic_audio = self.setup_ui.clips_capture_mic;
+            cfg.clips.separate_audio_tracks = self.setup_ui.clips_separate_tracks;
+            cfg.clips.only_record_in_game = self.setup_ui.clips_only_in_game;
+            let trimmed_hk = self.setup_ui.clips_save_hotkey.trim();
+            if !trimmed_hk.is_empty() && parse_hotkey(trimmed_hk).is_some() {
+                cfg.clips.save_hotkey = trimmed_hk.to_string();
+            }
+
+            cfg.minimize_to_tray = self.setup_ui.minimize_to_tray;
+            cfg.streamer_mode.enabled = self.setup_ui.streamer_mode;
+            cfg.hotkeys.enabled = self.setup_ui.hotkeys_enabled;
+            cfg.setup_completed = true;
+            cfg.clone()
+        };
+
+        spawn_save_config_serialized(cfg_snap);
+
+        if let Some(dev_id) = output_to_set_default {
+            let _ = std::thread::spawn(move || {
+                if let Err(e) = audio_windows::set_default_audio_endpoint(&dev_id) {
+                    log::warn!("Failed to switch Windows default output: {e}");
+                }
+            });
+        }
+
+        if let Some(enabled) = apply_startup {
+            self.updater_ui.start_with_windows = enabled;
+            let uq = self.update_bg_queue.clone();
+            let ctx_u = ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("jimpee-startup-reg-set".into())
+                .spawn(move || {
+                    if let Err(e) = set_start_with_windows(enabled) {
+                        let actual = is_start_with_windows_enabled();
+                        uq.lock()
+                            .push(UpdateBgMsg::StartWithWindowsError(e, actual));
+                        ctx_u.request_repaint();
+                    }
+                });
+        }
+
+        self.sync_soundboard_settings();
+        self.sync_clip_recorder(true);
+        self.sync_audio(ctx, true);
+        self.reload_hotkeys(ctx);
+        self.show_setup = false;
+        ctx.request_repaint();
+    }
+
+    fn skip_setup_wizard(&mut self, ctx: &egui::Context) {
+        let mut restart_engine = false;
+        let cfg_snap = {
+            let mut cfg = self.config.lock();
+            if let Some(mic) = cfg.channels.get_mut(&ChannelId::Mic) {
+                if mic.device_id != self.setup_ui.original_mic_id {
+                    mic.device_id = self.setup_ui.original_mic_id.clone();
+                    restart_engine = true;
+                }
+            }
+            cfg.setup_completed = true;
+            cfg.clone()
+        };
+        spawn_save_config_serialized(cfg_snap);
+        if restart_engine {
+            self.sync_audio(ctx, true);
+        }
+        self.show_setup = false;
+        ctx.request_repaint();
     }
 
     fn run_refresh_devices(&mut self, ctx: &egui::Context) {
@@ -2189,6 +2342,9 @@ impl eframe::App for JimpeeApp {
                 }
                 UpdateBgMsg::StartWithWindowsStatus(enabled) => {
                     self.updater_ui.start_with_windows = enabled;
+                    if !self.setup_ui.start_with_windows_touched {
+                        self.setup_ui.start_with_windows = enabled;
+                    }
                 }
                 UpdateBgMsg::StartWithWindowsError(err, actual) => {
                     self.updater_ui.error_text = err;
@@ -2295,7 +2451,7 @@ impl eframe::App for JimpeeApp {
                 .filter_map(|f| f.path.as_ref().map(|p| p.to_string_lossy().to_string()))
                 .collect()
         });
-        if !dropped.is_empty() {
+        if !dropped.is_empty() && !self.show_setup {
             if self.active_category == AppCategory::Soundboard
                 && self.soundboard_tab == SoundboardTab::Studio
             {
@@ -2329,6 +2485,92 @@ impl eframe::App for JimpeeApp {
         }
 
         self.hotkey_dirty.swap(false, Ordering::Relaxed);
+
+        // First-launch / Re-run Full-Page Setup Wizard
+        if self.show_setup {
+            let mut setup_repaint: Option<Duration> = None;
+            let mut sched_setup = |d: Duration| {
+                setup_repaint = Some(match setup_repaint {
+                    Some(cur) => cur.min(d),
+                    None => d,
+                });
+            };
+            match self.setup_ui.step {
+                SetupStep::Audio => {
+                    sched_setup(Duration::from_millis(if is_focused { 40 } else { 125 }));
+                }
+                SetupStep::Clips => {
+                    if self.clips_ui.busy
+                        || self.clips_runtime.encoder_label.is_empty()
+                        || self.clips_runtime.encoder_label == "Detecting GPU..."
+                    {
+                        sched_setup(Duration::from_millis(160));
+                    }
+                }
+                SetupStep::Preferences => {}
+            }
+            if self.bg_busy.load(Ordering::Acquire) {
+                sched_setup(Duration::from_millis(160));
+            }
+            if let Some(d) = setup_repaint {
+                ctx.request_repaint_after(d);
+            }
+
+            let view_ctx = SetupViewContext {
+                devices: &self.devices,
+                meters: &self.meters,
+                driver_status: &self.driver_status,
+                apo_status: &self.apo_status,
+                studio_tools: &self.studio_tools,
+                clips_runtime: &self.clips_runtime,
+                clips_busy: self.clips_ui.busy,
+                clips_status: &self.clips_ui.status_msg,
+                clips_error: &self.clips_ui.error_msg,
+                driver_feedback: &self.driver_feedback,
+                bg_busy: self.bg_busy.load(Ordering::Acquire),
+            };
+            let setup_events = render_setup_view(ctx, &mut self.setup_ui, &view_ctx);
+            for ev in setup_events {
+                match ev {
+                    SetupEvent::RefreshDevices => self.run_refresh_devices(ctx),
+                    SetupEvent::PreviewMicDevice(dev_id) => {
+                        {
+                            let mut cfg = self.config.lock();
+                            if let Some(mic) = cfg.channels.get_mut(&ChannelId::Mic) {
+                                mic.device_id = dev_id;
+                            }
+                        }
+                        // Restart engine for live mic meter preview without persisting draft yet
+                        let cfg = self.config.lock().clone();
+                        let eng_arc = self.engine.clone();
+                        let ctx_clone = ctx.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("jimpee-setup-mic-preview".into())
+                            .spawn(move || {
+                                let mut eng = eng_arc.lock();
+                                eng.update_config(cfg);
+                                eng.start();
+                                ctx_clone.request_repaint();
+                            });
+                    }
+                    SetupEvent::InstallFfmpeg => self.run_install_clips_tools(ctx),
+                    SetupEvent::InstallMicApo(mic_id) => {
+                        {
+                            let mut cfg = self.config.lock();
+                            if let Some(mic) = cfg.channels.get_mut(&ChannelId::Mic) {
+                                mic.device_id = mic_id.clone();
+                            }
+                        }
+                        self.setup_ui.original_mic_id = mic_id;
+                        self.run_install_mic_apo(ctx);
+                    }
+                    SetupEvent::InstallDrivers => self.run_install_virtual_drivers(ctx),
+                    SetupEvent::Complete => self.apply_setup_wizard(ctx),
+                    SetupEvent::Skip => self.skip_setup_wizard(ctx),
+                }
+            }
+            return;
+        }
 
         // Adaptive Zero-Idle-GPU repaint cadence: only tick continuously when live visual telemetry,
         // playback, recording, or a pending debounced save requires it — static tabs sleep at 0 FPS.
@@ -2873,44 +3115,7 @@ impl eframe::App for JimpeeApp {
                                 open_clip_in_player(&dir.to_string_lossy());
                             }
                             ClipsEvent::InstallTools => {
-                                self.clips_ui.busy = true;
-                                self.clips_ui.error_msg.clear();
-                                self.clips_ui.status_msg =
-                                    "Downloading portable FFmpeg (no admin required)...".into();
-                                let cq = self.clips_bg_queue.clone();
-                                let cfg_snap = self.config.lock().clone();
-                                let ctx_c = ctx.clone();
-                                let _ = std::thread::Builder::new()
-                                    .name("jimpee-clips-tools".into())
-                                    .spawn(move || {
-                                        match install_studio_tools(|m| {
-                                            cq.lock().push(ClipsBgMsg::Status(m));
-                                            ctx_c.request_repaint();
-                                        }) {
-                                            Ok(st) => {
-                                                let desk = cfg_snap
-                                                    .channels
-                                                    .get(&ChannelId::Master)
-                                                    .and_then(|c| c.device_id.clone());
-                                                let mic = cfg_snap
-                                                    .channels
-                                                    .get(&ChannelId::Mic)
-                                                    .and_then(|c| c.device_id.clone());
-                                                let recorder = Arc::new(ClipRecorder::new(
-                                                    &cfg_snap.clips,
-                                                    desk,
-                                                    mic,
-                                                ));
-                                                cq.lock().push(ClipsBgMsg::ToolsReady {
-                                                    status: st,
-                                                    recorder,
-                                                    message: "FFmpeg ready! Toggle Instant Replay ON to start.".into(),
-                                                });
-                                            }
-                                            Err(e) => cq.lock().push(ClipsBgMsg::Error(e)),
-                                        }
-                                        ctx_c.request_repaint();
-                                    });
+                                self.run_install_clips_tools(ctx);
                             }
                             ClipsEvent::OpenClipEditor(path) => {
                                 self.stop_clip_video_player_async();
@@ -3734,6 +3939,24 @@ impl eframe::App for JimpeeApp {
                             }
                         });
                 }
+                SettingsAction::OpenSetupWizard => {
+                    self.show_settings = false;
+                    self.show_bug_report = false;
+                    self.stop_clip_video_player_async();
+                    self.studio_preview.stop();
+                    if let Some(ed) = &mut self.clips_ui.editor {
+                        ed.is_playing = false;
+                    }
+                    let cfg_snap = self.config.lock().clone();
+                    self.setup_ui = SetupUiState::from_config(
+                        &cfg_snap,
+                        &self.devices,
+                        self.updater_ui.start_with_windows,
+                        true,
+                    );
+                    self.request_studio_tools_check(ctx);
+                    self.show_setup = true;
+                }
             }
         }
     }
@@ -3844,11 +4067,14 @@ fn main() -> eframe::Result<()> {
 
     let mut args = std::env::args().skip(1);
     let mut capture_dir: Option<std::path::PathBuf> = None;
+    let mut force_setup = false;
     while let Some(arg) = args.next() {
         if arg == "--capture-previews" {
             if let Some(dir) = args.next() {
                 capture_dir = Some(std::path::PathBuf::from(dir));
             }
+        } else if arg == "--setup" {
+            force_setup = true;
         }
     }
 
@@ -3884,6 +4110,13 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "JIMPEE",
         options,
-        Box::new(move |cc| Ok(Box::new(JimpeeApp::new(cc, capture_dir, guard_slot.take())))),
+        Box::new(move |cc| {
+            Ok(Box::new(JimpeeApp::new(
+                cc,
+                capture_dir,
+                force_setup,
+                guard_slot.take(),
+            )))
+        }),
     )
 }

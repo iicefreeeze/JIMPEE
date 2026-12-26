@@ -59,6 +59,7 @@ pub enum SettingsAction {
     InstallUpdate,
     OpenReleasesPage,
     ToggleStartWithWindows(bool),
+    OpenSetupWizard,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -569,6 +570,34 @@ pub fn render_settings_modal(
                                 actions.push(SettingsAction::ToggleStartWithWindows(
                                     updater.start_with_windows,
                                 ));
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                RichText::new("Setup Wizard")
+                                    .strong()
+                                    .size(13.0)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Re-run the initial setup to pick your headset, mic, and Clips.",
+                                )
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Run Setup Wizard").clicked() {
+                                actions.push(SettingsAction::OpenSetupWizard);
                             }
                         });
                     });

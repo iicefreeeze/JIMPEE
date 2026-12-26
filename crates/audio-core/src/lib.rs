@@ -113,6 +113,15 @@ mod tests {
         empty.sanitize();
         assert_eq!(empty.channels.len(), 6);
         assert_eq!(empty.channel_dsp.len(), 4);
+        assert!(!empty.setup_completed);
+
+        let done_cfg = JimpeeConfig {
+            setup_completed: true,
+            ..Default::default()
+        };
+        let done_json = serde_json::to_string(&done_cfg).unwrap();
+        let done_back: JimpeeConfig = serde_json::from_str(&done_json).unwrap();
+        assert!(done_back.setup_completed);
 
         // Partial legacy JSON missing newer fields & missing channels
         let legacy = r#"{

@@ -602,6 +602,9 @@ pub struct JimpeeConfig {
     /// Unix timestamp (secs) of the Windows boot during which the last auto re-attach ran.
     #[serde(default)]
     pub apo_last_auto_boot: u64,
+    /// Whether the first-launch onboarding setup wizard has been completed (or skipped).
+    #[serde(default)]
+    pub setup_completed: bool,
 }
 
 fn default_true_bool() -> bool {
@@ -638,6 +641,7 @@ impl Default for JimpeeConfig {
             minimize_to_tray: true,
             auto_reattach_mic_apo: true,
             apo_last_auto_boot: 0,
+            setup_completed: false,
         }
     }
 }
