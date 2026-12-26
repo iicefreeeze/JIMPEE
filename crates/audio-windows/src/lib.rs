@@ -41,7 +41,7 @@ pub use driver_setup::{
 };
 pub use engine::AudioEngine;
 pub use file_drag::{copy_file_to_clipboard, start_native_file_drag};
-pub use hotkeys::{GlobalHotkeyManager, HotkeyAction};
+pub use hotkeys::{parse_hotkey, GlobalHotkeyManager, HotkeyAction};
 pub use policy::{set_default_audio_endpoint, set_process_audio_endpoint};
 pub use sessions::{list_audio_sessions, sync_session_volumes};
 pub use soundboard::{

@@ -19,7 +19,7 @@ pub enum HotkeyAction {
 /// Parses a hotkey string such as `"Ctrl+Alt+S"`, `"F13"`, `"Ctrl+-"`, or `"Numpad1"` into
 /// Windows `(modifiers, virtual_key)` values.
 #[cfg(windows)]
-pub(crate) fn parse_hotkey(spec: &str) -> Option<(u32, u32)> {
+pub fn parse_hotkey(spec: &str) -> Option<(u32, u32)> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_ADD, VK_BACK, VK_DECIMAL,
         VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT, VK_LEFT,
@@ -89,11 +89,16 @@ pub(crate) fn parse_hotkey(spec: &str) -> Option<(u32, u32)> {
                     }
                 }
             }
-            _ => {}
+            _ => return None,
         }
     }
 
     vk.map(|k| (mods, k))
+}
+
+#[cfg(not(windows))]
+pub fn parse_hotkey(_spec: &str) -> Option<(u32, u32)> {
+    None
 }
 
 /// Collects global hotkey bindings from mixer, soundboard, and clips configurations.

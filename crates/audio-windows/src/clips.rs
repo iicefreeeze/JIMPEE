@@ -122,6 +122,7 @@ pub struct ClipsRuntimeState {
     pub codec_label: String,
     pub bookmark_count: usize,
     pub separate_tracks_active: bool,
+    pub probe_gen: u64,
 }
 
 /// Dynamic GPU encoder cache keyed by normalized preference (`"auto"`, `"nvenc"`, `"amf"`, `"qsv"`, `"cpu"`).
@@ -508,6 +509,37 @@ pub(crate) fn build_encoder_candidates(
     out
 }
 
+/// Runs a short FFmpeg GPU encoder probe with a hard wall-clock timeout and null stdio
+/// so a hanging/broken GPU driver DLL can never block the supervisor thread indefinitely.
+fn run_probe_with_timeout(cmd: &mut Command, timeout: Duration) -> bool {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    assign_child_to_kill_job(&child);
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 /// Probes available GPU hardware encoders using `"auto"` priority (adapter-aware NVENC/AMF/QSV -> x264).
 /// Never permanently caches `"FFmpeg not installed"` so installing FFmpeg at runtime works immediately.
 pub fn detect_gpu_encoder() -> GpuEncoderInfo {
@@ -584,7 +616,7 @@ pub fn detect_gpu_encoder_for_codec_and_pref(video_codec: &str, pref: &str) -> G
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        if run_cmd_output_in_job(&mut cmd).is_ok_and(|o| o.status.success()) {
+        if run_probe_with_timeout(&mut cmd, Duration::from_secs(4)) {
             detected = GpuEncoderInfo {
                 codec: codec.into(),
                 label: label.into(),
@@ -1308,6 +1340,7 @@ struct RecorderShared {
     paused_no_game: bool,
     separate_tracks_active: bool,
     bookmarks: Vec<(Instant, String)>,
+    probe_gen: u64,
 }
 
 pub struct ClipRecorder {
@@ -1354,6 +1387,7 @@ impl ClipRecorder {
             paused_no_game: false,
             separate_tracks_active: false,
             bookmarks: Vec::new(),
+            probe_gen: 0,
         }));
 
         let sh = shared.clone();
@@ -1492,6 +1526,7 @@ impl ClipRecorder {
             codec_label,
             bookmark_count,
             separate_tracks_active: sh.running && sh.separate_tracks_active,
+            probe_gen: sh.probe_gen,
         }
     }
 
@@ -2280,9 +2315,10 @@ fn run_replay_supervisor(
     let mut pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
     {
         let mut sh = shared.lock();
-        sh.gpu_adapter_name = adapter_name.clone();
+        sh.gpu_adapter_name = adapter_name;
         sh.encoder = detected_enc.clone();
         sh.pipeline_mode = pipeline_mode;
+        sh.probe_gen = sh.probe_gen.saturating_add(1);
     }
     publish_pipeline_summary(&detected_enc, pipeline_mode);
 
@@ -2291,7 +2327,11 @@ fn run_replay_supervisor(
     let mut last_game_seen_at: Option<Instant> = None;
 
     while !stop_flag.load(Ordering::Acquire) {
+        let mut just_redetected = false;
         if redetect_req.swap(false, Ordering::AcqRel) {
+            restart_req.store(false, Ordering::Release);
+            just_redetected = true;
+            let fresh_adapter = detected_gpu_adapter_name();
             let (codec, pref) = {
                 let sh = shared.lock();
                 (
@@ -2305,10 +2345,11 @@ fn run_replay_supervisor(
             mode_fast_failures = 0;
             {
                 let mut sh = shared.lock();
-                sh.gpu_adapter_name = adapter_name.clone();
+                sh.gpu_adapter_name = fresh_adapter;
                 sh.encoder = detected_enc.clone();
                 sh.pipeline_mode = pipeline_mode;
                 sh.last_error.clear();
+                sh.probe_gen = sh.probe_gen.saturating_add(1);
             }
             publish_pipeline_summary(&detected_enc, pipeline_mode);
         }
@@ -2338,7 +2379,7 @@ fn run_replay_supervisor(
             continue;
         }
 
-        if restart_req.swap(false, Ordering::AcqRel) {
+        if !just_redetected && restart_req.swap(false, Ordering::AcqRel) {
             consecutive_fast_failures = 0;
             mode_fast_failures = 0;
             let (codec, pref) = {
@@ -2350,6 +2391,13 @@ fn run_replay_supervisor(
             };
             detected_enc = detect_gpu_encoder_for_codec_and_pref(&codec, &pref);
             pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
+            {
+                let mut sh = shared.lock();
+                sh.encoder = detected_enc.clone();
+                sh.pipeline_mode = pipeline_mode;
+                sh.probe_gen = sh.probe_gen.saturating_add(1);
+            }
+            publish_pipeline_summary(&detected_enc, pipeline_mode);
         }
 
         // Check active foreground game before starting capture when auto-detect / in-game-only is enabled
@@ -2424,6 +2472,13 @@ fn run_replay_supervisor(
             };
             detected_enc = detect_gpu_encoder_for_codec_and_pref(&codec, &pref);
             pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
+            {
+                let mut sh = shared.lock();
+                sh.encoder = detected_enc.clone();
+                sh.pipeline_mode = pipeline_mode;
+                sh.probe_gen = sh.probe_gen.saturating_add(1);
+            }
+            publish_pipeline_summary(&detected_enc, pipeline_mode);
         }
 
         let active_enc = if pipeline_mode == CapturePipelineMode::CpuFallback {
@@ -2549,10 +2604,10 @@ fn run_replay_supervisor(
         let mut pipe_ok = true;
         let mut paused_due_to_no_game = false;
 
-        while !stop_flag.load(Ordering::Relaxed)
-            && want_active.load(Ordering::Relaxed)
-            && !restart_req.load(Ordering::Relaxed)
-            && !redetect_req.load(Ordering::Relaxed)
+        while !stop_flag.load(Ordering::Acquire)
+            && want_active.load(Ordering::Acquire)
+            && !restart_req.load(Ordering::Acquire)
+            && !redetect_req.load(Ordering::Acquire)
             && pipe_ok
             && !paused_due_to_no_game
         {
@@ -5027,5 +5082,57 @@ mod tests {
         assert!((resolved[0].time_sec - 5.0).abs() < 0.05);
         assert_eq!(resolved[1].label, "Clutch");
         assert!((resolved[1].time_sec - 20.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn clips_runtime_state_defaults_cleanly_and_probe_gen_increments_on_redetect() {
+        let def = ClipsRuntimeState::default();
+        assert!(!def.running);
+        assert_eq!(def.probe_gen, 0);
+        assert!(def.encoder_label.is_empty());
+        assert!(def.last_error.is_empty());
+
+        let cfg = ClipsConfig {
+            enabled: false,
+            encoder_preference: "cpu".into(),
+            ..Default::default()
+        };
+        let rec = ClipRecorder::new(&cfg, None, None);
+
+        // Wait for startup probe to finish (completes in < 50ms for cpu preference)
+        let start = Instant::now();
+        let mut init_gen = 0;
+        while start.elapsed() < Duration::from_secs(3) {
+            let rt = rec.runtime_state();
+            if rt.probe_gen >= 1 && rt.encoder_label != "Detecting GPU..." {
+                init_gen = rt.probe_gen;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            init_gen >= 1,
+            "startup probe should increment probe_gen (got {init_gen})"
+        );
+
+        // Trigger explicit GPU re-detect and confirm probe_gen strictly advances
+        rec.redetect_gpu();
+        let start2 = Instant::now();
+        let mut after_gen = init_gen;
+        let mut after_label = String::new();
+        while start2.elapsed() < Duration::from_secs(3) {
+            let rt = rec.runtime_state();
+            if rt.probe_gen > init_gen && rt.encoder_label != "Detecting GPU..." {
+                after_gen = rt.probe_gen;
+                after_label = rt.encoder_label;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            after_gen > init_gen,
+            "redetect_gpu should increment probe_gen past {init_gen} (got {after_gen})"
+        );
+        assert!(!after_label.is_empty() && after_label != "Detecting GPU...");
     }
 }

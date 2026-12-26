@@ -26,10 +26,10 @@ use audio_windows::{
     extract_preview_frame_rgb, find_process_main_hwnd, install_mic_apo, install_studio_tools,
     install_virtual_drivers, is_start_with_windows_enabled, list_audio_devices,
     list_audio_sessions, list_saved_clips, load_clip_for_editor, load_clip_sidecar,
-    load_local_media, open_clip_in_player, open_url_in_browser, pick_cookies_txt_file,
-    pick_sound_files, pick_studio_media_file, post_close_window, probe_clip_tracks,
-    render_nle_preview_audio, restore_and_focus_window, reveal_clip_in_explorer, save_clip_sidecar,
-    saved_cookies_txt_path, set_process_audio_endpoint, set_start_with_windows,
+    load_local_media, open_clip_in_player, open_url_in_browser, parse_hotkey,
+    pick_cookies_txt_file, pick_sound_files, pick_studio_media_file, post_close_window,
+    probe_clip_tracks, render_nle_preview_audio, restore_and_focus_window, reveal_clip_in_explorer,
+    save_clip_sidecar, saved_cookies_txt_path, set_process_audio_endpoint, set_start_with_windows,
     start_native_file_drag, sync_session_volumes, uninstall_mic_apo, windows_boot_unix_secs,
     AudioEngine, ClipEditorMedia, ClipRecorder, ClipSidecarMeta, ClipTrackInfo, ClipVideoPlayer,
     ClipsRuntimeState, DiagnosticSnapshot, DiscordTier, GlobalHotkeyManager, HotkeyAction,
@@ -1244,6 +1244,7 @@ impl JimpeeApp {
             self.save_editor_sidecar_async();
             self.stop_clip_video_player_async();
             self.studio_preview.stop();
+            self.clips_ui.show_settings = false;
             if let Some(ed) = &mut self.clips_ui.editor {
                 ed.is_playing = false;
             }
@@ -1880,6 +1881,27 @@ impl eframe::App for JimpeeApp {
         self.studio_preview_state = self.studio_preview.state();
         self.clips_runtime = self.clip_recorder.runtime_state();
 
+        if let Some(target) = self.clips_ui.redetect_wait_gen {
+            let rt = &self.clips_runtime;
+            let still_detecting =
+                rt.encoder_label.is_empty() || rt.encoder_label == "Detecting GPU...";
+            if rt.probe_gen >= target && !still_detecting {
+                self.clips_ui.redetect_wait_gen = None;
+                self.clips_ui.error_msg.clear();
+                self.clips_ui.status_msg = if rt.is_hardware_gpu {
+                    format!(
+                        "Detected: {} · {} ({})",
+                        rt.encoder_label, rt.codec_label, rt.pipeline_label
+                    )
+                } else {
+                    format!(
+                        "Detected: {} (no compatible GPU encoder found)",
+                        rt.encoder_label
+                    )
+                };
+            }
+        }
+
         // Poll live 30 FPS video preview frames if playing inside Clip Video Editor
         // Automatically skips CUT segments via `nle.next_kept_time()` so playback previews the exact montage!
         if let Some(vp) = &mut self.clip_video_player {
@@ -1969,6 +1991,7 @@ impl eframe::App for JimpeeApp {
                     sidecar,
                 } => {
                     self.clips_ui.busy = false;
+                    self.clips_ui.show_settings = false;
                     self.clips_ui.error_msg.clear();
                     self.clips_ui.status_msg.clear();
                     self.stop_clip_video_player_async();
@@ -2080,6 +2103,7 @@ impl eframe::App for JimpeeApp {
                 } => {
                     self.clip_recorder.signal_stop();
                     self.clip_recorder = recorder;
+                    self.clips_ui.redetect_wait_gen = None;
                     self.studio_tools = status;
                     self.clips_ui.busy = false;
                     self.studio_ui.busy = false;
@@ -2381,6 +2405,11 @@ impl eframe::App for JimpeeApp {
                     .unwrap_or(false)
                 {
                     schedule(Duration::from_millis(40));
+                } else if self.clips_ui.redetect_wait_gen.is_some()
+                    || self.clips_runtime.encoder_label.is_empty()
+                    || self.clips_runtime.encoder_label == "Detecting GPU..."
+                {
+                    schedule(Duration::from_millis(200));
                 } else if self.clips_runtime.running && self.clips_ui.editor.is_none() {
                     let target_buf = self.config.lock().clips.buffer_seconds as f32;
                     let interval_ms = if self.clips_runtime.buffered_seconds >= target_buf {
@@ -2389,10 +2418,6 @@ impl eframe::App for JimpeeApp {
                         500
                     };
                     schedule(Duration::from_millis(interval_ms));
-                } else if self.clips_runtime.encoder_label.is_empty()
-                    || self.clips_runtime.encoder_label == "Detecting GPU..."
-                {
-                    schedule(Duration::from_millis(250));
                 }
             }
         }
@@ -2758,6 +2783,8 @@ impl eframe::App for JimpeeApp {
                                 ctx.request_repaint();
                             }
                             ClipsEvent::RedetectGpu => {
+                                let target = self.clips_runtime.probe_gen.saturating_add(1);
+                                self.clips_ui.redetect_wait_gen = Some(target);
                                 self.clip_recorder.redetect_gpu();
                                 self.clips_ui.error_msg.clear();
                                 self.clips_ui.status_msg =
@@ -2765,9 +2792,35 @@ impl eframe::App for JimpeeApp {
                                 ctx.request_repaint();
                             }
                             ClipsEvent::HotkeyChanged => {
-                                self.last_save_request = Some(Instant::now());
-                                self.reload_hotkeys(ctx);
-                                self.clips_ui.status_msg = "Replay hotkey updated!".into();
+                                let (save_hk, bookmark_hk) = {
+                                    let c = self.config.lock();
+                                    (
+                                        c.clips.save_hotkey.trim().to_string(),
+                                        c.clips.bookmark_hotkey.trim().to_string(),
+                                    )
+                                };
+                                let invalid_spec = if !save_hk.is_empty()
+                                    && parse_hotkey(&save_hk).is_none()
+                                {
+                                    Some(("Save Clip", save_hk))
+                                } else if !bookmark_hk.is_empty()
+                                    && parse_hotkey(&bookmark_hk).is_none()
+                                {
+                                    Some(("Drop Bookmark", bookmark_hk))
+                                } else {
+                                    None
+                                };
+                                if let Some((field, bad)) = invalid_spec {
+                                    self.clips_ui.status_msg.clear();
+                                    self.clips_ui.error_msg = format!(
+                                        "Invalid {field} hotkey '{bad}' — use '+' between modifiers and key (e.g. Alt+F10 or Ctrl+Alt+F9)."
+                                    );
+                                } else {
+                                    self.clips_ui.error_msg.clear();
+                                    self.last_save_request = Some(Instant::now());
+                                    self.reload_hotkeys(ctx);
+                                    self.clips_ui.status_msg = "Clips hotkeys updated!".into();
+                                }
                             }
                             ClipsEvent::SaveReplayNow => {
                                 self.clips_ui.busy = true;
@@ -2862,6 +2915,7 @@ impl eframe::App for JimpeeApp {
                             ClipsEvent::OpenClipEditor(path) => {
                                 self.stop_clip_video_player_async();
                                 self.studio_preview.stop();
+                                self.clips_ui.show_settings = false;
                                 self.clips_ui.busy = true;
                                 self.clips_ui.error_msg.clear();
                                 self.clips_ui.status_msg =
@@ -2981,6 +3035,7 @@ impl eframe::App for JimpeeApp {
                             ClipsEvent::EditAudioInSoundboardStudio(path) => {
                                 self.stop_clip_video_player_async();
                                 self.clips_ui.editor = None;
+                                self.clips_ui.show_settings = false;
                                 self.active_category = AppCategory::Soundboard;
                                 self.soundboard_tab = SoundboardTab::Studio;
                                 self.studio_preview.stop();

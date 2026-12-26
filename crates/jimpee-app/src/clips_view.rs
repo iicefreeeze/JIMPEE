@@ -347,6 +347,8 @@ pub struct ClipsUiState {
     pub clips: Vec<SavedClipInfo>,
     pub editor: Option<ClipEditorState>,
     pub drop_popup: Option<DiscordDropPopupState>,
+    pub show_settings: bool,
+    pub redetect_wait_gen: Option<u64>,
     pub busy: bool,
     pub status_msg: String,
     pub error_msg: String,
@@ -442,6 +444,16 @@ pub fn render_clips_view(
     st.poll_loaded_thumbs(ui.ctx());
     if st.editor.is_some() {
         return render_clip_editor_view(ui, st, modals_open);
+    }
+    if st.show_settings {
+        if !modals_open
+            && !ui.ctx().wants_keyboard_input()
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            st.show_settings = false;
+        } else {
+            return show_clips_settings_page(ui, st, cfg, rt, tools);
+        }
     }
     render_clips_gallery_view(ui, st, cfg, rt, tools)
 }
@@ -2026,7 +2038,714 @@ pub fn render_discord_drop_popup_viewport(
 }
 
 // ============================================================================
-// 3. Clips Gallery View (Instant Replay Controls + Game Filters + 16:9 Clip Cards)
+// 3. Dedicated Clips Settings Page & Shared Encoder Badge Helper
+// ============================================================================
+
+fn resolve_clips_folder_display(custom_dir: &str) -> String {
+    if !custom_dir.trim().is_empty() {
+        custom_dir.trim().to_string()
+    } else if let Some(home) = std::env::var_os("USERPROFILE") {
+        std::path::PathBuf::from(home)
+            .join("Videos")
+            .join("JIMPEE Clips")
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        "clips".to_string()
+    }
+}
+
+fn active_codec_display<'a>(cfg: &ClipsConfig, rt: &'a ClipsRuntimeState) -> &'a str {
+    if !rt.codec_label.is_empty() {
+        rt.codec_label.as_str()
+    } else {
+        match cfg.video_codec.as_str() {
+            "hevc" => "HEVC",
+            "av1" => "AV1",
+            _ => "H.264",
+        }
+    }
+}
+
+fn draw_encoder_status_badge(
+    ui: &mut Ui,
+    cfg: &ClipsConfig,
+    rt: &ClipsRuntimeState,
+    scanning: bool,
+) {
+    let detecting =
+        scanning || rt.encoder_label.is_empty() || rt.encoder_label == "Detecting GPU...";
+    let codec_disp = active_codec_display(cfg, rt);
+    let (badge_txt, enc_col, badge_tip) = if detecting {
+        (
+            "Scanning GPU...".to_string(),
+            ACCENT_CYAN,
+            "Probing available GPU hardware encoders (AMD AMF / NVIDIA NVENC / Intel QSV)..."
+                .to_string(),
+        )
+    } else if rt.is_hardware_gpu && rt.is_zero_copy {
+        let adapter_note = if rt.gpu_adapter_name.is_empty() {
+            String::new()
+        } else {
+            format!("\nGPU Adapter: {}", rt.gpu_adapter_name)
+        };
+        (
+            format!("{} · {} · Zero-Copy", rt.encoder_label, codec_disp),
+            ACCENT_GREEN,
+            format!(
+                "True Zero-Copy D3D11 hardware pipeline ({}). Frames stay in GPU VRAM from desktop capture through encoding for minimal CPU & FPS impact.{adapter_note}",
+                rt.encoder_codec
+            ),
+        )
+    } else if rt.is_hardware_gpu {
+        let adapter_note = if rt.gpu_adapter_name.is_empty() {
+            String::new()
+        } else {
+            format!("\nGPU Adapter: {}", rt.gpu_adapter_name)
+        };
+        (
+            format!("{} · {} · Compat", rt.encoder_label, codec_disp),
+            ACCENT_CYAN,
+            format!(
+                "Hardware GPU encoding ({}) in compatibility mode (automatic fallback when Zero-Copy D3D11 isn't supported by the active display/driver).{adapter_note}",
+                rt.encoder_codec
+            ),
+        )
+    } else {
+        (
+            format!("{} · {}", rt.encoder_label, codec_disp),
+            ACCENT_AMBER,
+            "Running on CPU software fallback. Update your GPU driver or click Re-detect GPU in Clips Settings to use hardware AMD AMF / NVIDIA NVENC / Intel QSV.".to_string(),
+        )
+    };
+
+    egui::Frame::new()
+        .fill(BG_WELL)
+        .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if detecting {
+                    ui.add(egui::Spinner::new().size(11.0).color(ACCENT_CYAN));
+                }
+                ui.label(RichText::new(badge_txt).size(10.8).color(enc_col))
+                    .on_hover_text(badge_tip);
+            });
+        });
+}
+
+fn show_clips_settings_page(
+    ui: &mut Ui,
+    st: &mut ClipsUiState,
+    cfg: &mut ClipsConfig,
+    rt: &ClipsRuntimeState,
+    tools: &StudioToolsStatus,
+) -> Vec<ClipsEvent> {
+    let mut events = Vec::new();
+    let detecting = rt.encoder_label.is_empty() || rt.encoder_label == "Detecting GPU...";
+    let scanning = st.redetect_wait_gen.is_some() || detecting;
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // Top Settings Header Bar
+            apple_card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("← Back to Clips")
+                                    .size(11.5)
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .fill(BG_WELL)
+                            .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(vec2(118.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        st.show_settings = false;
+                    }
+
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Clips Settings")
+                            .strong()
+                            .size(15.0)
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new("· Press Esc to return")
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        draw_encoder_status_badge(ui, cfg, rt, scanning);
+                    });
+                });
+            });
+
+            ui.add_space(12.0);
+
+            // Card 1 — Capture & Video Quality
+            apple_card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Capture & Video Quality")
+                        .strong()
+                        .size(13.5)
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new(
+                        "Configure rolling replay length, output resolution, frame rate, and video bitrate preset.",
+                    )
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(10.0);
+
+                egui::Grid::new("clips_settings_capture_grid")
+                    .num_columns(2)
+                    .spacing([24.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Buffer Duration")
+                                .size(11.8)
+                                .color(TEXT_SECONDARY),
+                        );
+                        if draw_pill_selector(
+                            ui,
+                            &[(15, "15s"), (30, "30s"), (60, "60s"), (120, "2m")],
+                            &mut cfg.buffer_seconds,
+                        ) {
+                            events.push(ClipsEvent::ConfigChanged {
+                                restart_recorder: true,
+                            });
+                        }
+                        ui.end_row();
+
+                        ui.label(RichText::new("Resolution").size(11.8).color(TEXT_SECONDARY));
+                        if draw_pill_selector(
+                            ui,
+                            &[(0, "Native"), (1080, "1080p"), (720, "720p")],
+                            &mut cfg.max_height,
+                        ) {
+                            events.push(ClipsEvent::ConfigChanged {
+                                restart_recorder: true,
+                            });
+                        }
+                        ui.end_row();
+
+                        ui.label(RichText::new("Frame Rate").size(11.8).color(TEXT_SECONDARY));
+                        if draw_pill_selector(
+                            ui,
+                            &[(60, "60 FPS"), (30, "30 FPS")],
+                            &mut cfg.fps,
+                        ) {
+                            events.push(ClipsEvent::ConfigChanged {
+                                restart_recorder: true,
+                            });
+                        }
+                        ui.end_row();
+
+                        ui.label(RichText::new("Quality").size(11.8).color(TEXT_SECONDARY));
+                        let mut q_idx = match cfg.quality.as_str() {
+                            "High" => 0u32,
+                            "Compact" => 2u32,
+                            _ => 1u32,
+                        };
+                        if draw_pill_selector(
+                            ui,
+                            &[(0, "High"), (1, "Balanced"), (2, "Compact")],
+                            &mut q_idx,
+                        ) {
+                            cfg.quality = match q_idx {
+                                0 => "High".into(),
+                                2 => "Compact".into(),
+                                _ => "Balanced".into(),
+                            };
+                            events.push(ClipsEvent::ConfigChanged {
+                                restart_recorder: true,
+                            });
+                        }
+                        ui.end_row();
+                    });
+            });
+
+            ui.add_space(12.0);
+
+            // Card 2 — Hardware GPU & Codec
+            apple_card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Hardware GPU & Codec")
+                        .strong()
+                        .size(13.5)
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new(
+                        "Hardware encoding keeps gameplay FPS untouched. HEVC & AV1 automatically fall back to H.264 if your GPU does not support them.",
+                    )
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(10.0);
+
+                egui::Grid::new("clips_settings_gpu_grid")
+                    .num_columns(2)
+                    .spacing([24.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Video Codec").size(11.8).color(TEXT_SECONDARY));
+                        ui.vertical(|ui| {
+                            let mut codec_idx = match cfg.video_codec.as_str() {
+                                "hevc" => 1u32,
+                                "av1" => 2u32,
+                                _ => 0u32,
+                            };
+                            if draw_pill_selector(
+                                ui,
+                                &[(0, "H.264"), (1, "HEVC (H.265)"), (2, "AV1")],
+                                &mut codec_idx,
+                            ) {
+                                cfg.video_codec = match codec_idx {
+                                    1 => "hevc".into(),
+                                    2 => "av1".into(),
+                                    _ => "h264".into(),
+                                };
+                                events.push(ClipsEvent::ConfigChanged {
+                                    restart_recorder: true,
+                                });
+                            }
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(
+                                    "Auto-fallback order: AV1 → HEVC → H.264 → CPU x264.",
+                                )
+                                .size(10.5)
+                                .color(TEXT_MUTED),
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.label(
+                            RichText::new("Hardware Encoder")
+                                .size(11.8)
+                                .color(TEXT_SECONDARY),
+                        );
+                        let mut enc_idx = match cfg.encoder_preference.as_str() {
+                            "amf" => 1u32,
+                            "nvenc" => 2u32,
+                            "qsv" => 3u32,
+                            "cpu" => 4u32,
+                            _ => 0u32,
+                        };
+                        if draw_pill_selector(
+                            ui,
+                            &[
+                                (0, "Auto"),
+                                (1, "AMD AMF"),
+                                (2, "NVENC"),
+                                (3, "QSV"),
+                                (4, "CPU"),
+                            ],
+                            &mut enc_idx,
+                        ) {
+                            cfg.encoder_preference = match enc_idx {
+                                1 => "amf".into(),
+                                2 => "nvenc".into(),
+                                3 => "qsv".into(),
+                                4 => "cpu".into(),
+                                _ => "auto".into(),
+                            };
+                            events.push(ClipsEvent::ConfigChanged {
+                                restart_recorder: true,
+                            });
+                        }
+                        ui.end_row();
+                    });
+
+                ui.add_space(10.0);
+
+                // Active GPU Adapter & Pipeline Readout
+                let adapter_disp = if rt.gpu_adapter_name.is_empty() {
+                    "Default Display Adapter"
+                } else {
+                    rt.gpu_adapter_name.as_str()
+                };
+                let pipeline_disp = if scanning {
+                    "Detecting..."
+                } else if rt.is_hardware_gpu && rt.is_zero_copy {
+                    "Zero-Copy D3D11"
+                } else if rt.is_hardware_gpu {
+                    "Hardware Compat"
+                } else if rt.encoder_label == "FFmpeg not installed" {
+                    "FFmpeg Missing"
+                } else {
+                    "CPU Software"
+                };
+
+                egui::Frame::new()
+                    .fill(BG_WELL)
+                    .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("GPU:").size(11.2).color(TEXT_MUTED));
+                            ui.label(
+                                RichText::new(adapter_disp)
+                                    .size(11.2)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.label(RichText::new("·").size(11.2).color(TEXT_MUTED));
+                            ui.label(RichText::new("Pipeline:").size(11.2).color(TEXT_MUTED));
+                            let pipe_col = if scanning {
+                                ACCENT_CYAN
+                            } else if rt.is_hardware_gpu && rt.is_zero_copy {
+                                ACCENT_GREEN
+                            } else if rt.is_hardware_gpu {
+                                ACCENT_CYAN
+                            } else {
+                                ACCENT_AMBER
+                            };
+                            ui.label(
+                                RichText::new(pipeline_disp)
+                                    .size(11.2)
+                                    .strong()
+                                    .color(pipe_col),
+                            );
+                        });
+                    });
+
+                ui.add_space(10.0);
+
+                // Re-detect GPU Button + Live Spinner + Result Message
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if scanning {
+                        ui.add(egui::Spinner::new().size(15.0).color(ACCENT_CYAN));
+                    }
+                    let redetect_btn = egui::Button::new(
+                        RichText::new(if scanning {
+                            "Scanning GPU..."
+                        } else {
+                            "Re-detect GPU"
+                        })
+                        .size(11.4)
+                        .strong()
+                        .color(if scanning {
+                            TEXT_MUTED
+                        } else {
+                            Color32::WHITE
+                        }),
+                    )
+                    .fill(if scanning { BG_WELL } else { ACCENT_BLUE })
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(vec2(126.0, 28.0));
+
+                    if ui
+                        .add_enabled(!scanning, redetect_btn)
+                        .on_hover_text(
+                            "Re-probe GPU hardware encoders (AMD AMF / NVIDIA NVENC / Intel QSV) with a 4s per-probe safety timeout",
+                        )
+                        .clicked()
+                    {
+                        events.push(ClipsEvent::RedetectGpu);
+                    }
+
+                    if !tools.ready() {
+                        let install_btn = egui::Button::new(
+                            RichText::new("Install FFmpeg (Portable)")
+                                .size(11.2)
+                                .color(Color32::WHITE),
+                        )
+                        .fill(ACCENT_BLUE)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(vec2(156.0, 28.0));
+                        if ui.add_enabled(!st.busy, install_btn).clicked() {
+                            events.push(ClipsEvent::InstallTools);
+                        }
+                    }
+
+                    let is_hotkey_status = st.status_msg.contains("hotkey");
+                    if !st.status_msg.is_empty() && st.error_msg.is_empty() && !is_hotkey_status {
+                        ui.label(
+                            RichText::new(&st.status_msg)
+                                .size(11.2)
+                                .color(if scanning || st.busy {
+                                    ACCENT_CYAN
+                                } else {
+                                    ACCENT_GREEN
+                                }),
+                        );
+                    } else if !rt.last_error.is_empty() {
+                        ui.label(RichText::new(&rt.last_error).size(11.2).color(ACCENT_AMBER));
+                    } else if !detecting {
+                        let codec_disp = active_codec_display(cfg, rt);
+                        ui.label(
+                            RichText::new(format!(
+                                "Active: {} · {}",
+                                rt.encoder_label, codec_disp
+                            ))
+                            .size(11.2)
+                            .color(TEXT_SECONDARY),
+                        );
+                    }
+                });
+            });
+
+            ui.add_space(12.0);
+
+            // Card 3 — Audio, Game Detection & Overlay
+            apple_card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Audio, Game Detection & Overlay")
+                        .strong()
+                        .size(13.5)
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new(
+                        "Choose which audio streams to include in clips and how Instant Replay behaves while gaming.",
+                    )
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(10.0);
+
+                ui.columns(2, |cols| {
+                    cols[0].vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 7.0;
+                        ui.label(
+                            RichText::new("Audio Capture")
+                                .size(11.5)
+                                .strong()
+                                .color(TEXT_SECONDARY),
+                        );
+                        if ui
+                            .checkbox(&mut cfg.capture_desktop_audio, "Game / PC Audio")
+                            .changed()
+                        {
+                            events.push(ClipsEvent::ConfigChanged {
+                                restart_recorder: true,
+                            });
+                        }
+                        if ui
+                            .checkbox(&mut cfg.capture_mic_audio, "Mic (Post-AI & Soundboard)")
+                            .on_hover_text(
+                                "Records your microphone after Direct Mic APO AI Noise Cancellation, Noise Gate, and Soundboard injection.",
+                            )
+                            .changed()
+                        {
+                            events.push(ClipsEvent::ConfigChanged {
+                                restart_recorder: true,
+                            });
+                        }
+                        if ui
+                            .checkbox(
+                                &mut cfg.separate_audio_tracks,
+                                "Separate Audio Tracks (Game + Mic)",
+                            )
+                            .on_hover_text(
+                                "Saves Game/Desktop and Microphone into separate MP4 audio tracks so you can balance or mute your mic later in the Mini-NLE Editor.",
+                            )
+                            .changed()
+                        {
+                            events.push(ClipsEvent::ConfigChanged {
+                                restart_recorder: true,
+                            });
+                        }
+                    });
+
+                    cols[1].vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 7.0;
+                        ui.label(
+                            RichText::new("Game Detection & Notifications")
+                                .size(11.5)
+                                .strong()
+                                .color(TEXT_SECONDARY),
+                        );
+                        if ui
+                            .checkbox(&mut cfg.auto_detect_game, "Auto-Detect Game")
+                            .on_hover_text(
+                                "Automatically detects the active game to tag, name, and filter your saved clips.",
+                            )
+                            .changed()
+                        {
+                            events.push(ClipsEvent::ConfigChanged {
+                                restart_recorder: false,
+                            });
+                        }
+                        if ui
+                            .checkbox(&mut cfg.only_record_in_game, "Record Only In-Game")
+                            .on_hover_text(
+                                "Automatically pauses GPU replay capture on the desktop and resumes as soon as you enter a game.",
+                            )
+                            .changed()
+                        {
+                            events.push(ClipsEvent::ConfigChanged {
+                                restart_recorder: false,
+                            });
+                        }
+                        if ui
+                            .checkbox(&mut cfg.show_save_overlay, "Save Overlay Toast")
+                            .on_hover_text(
+                                "Shows a sleek non-intrusive corner toast notification when you save a clip or drop a bookmark.",
+                            )
+                            .changed()
+                        {
+                            events.push(ClipsEvent::ConfigChanged {
+                                restart_recorder: false,
+                            });
+                        }
+                        if ui.checkbox(&mut cfg.save_sound, "Save Chime").changed() {
+                            events.push(ClipsEvent::ConfigChanged {
+                                restart_recorder: false,
+                            });
+                        }
+                    });
+                });
+            });
+
+            ui.add_space(12.0);
+
+            // Card 4 — Hotkeys & Storage
+            apple_card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Hotkeys & Storage")
+                        .strong()
+                        .size(13.5)
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new(
+                        "Use '+' between modifiers and key (e.g. Alt+F10, Ctrl+Alt+F9, F13). Leave empty to disable.",
+                    )
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(10.0);
+
+                egui::Grid::new("clips_settings_hotkeys_grid")
+                    .num_columns(2)
+                    .spacing([20.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Save Clip Hotkey")
+                                .size(11.8)
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut cfg.save_hotkey)
+                                    .hint_text("e.g. Alt+F10")
+                                    .desired_width(148.0),
+                            );
+                            let enter =
+                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if enter
+                                || ui
+                                    .add(
+                                        egui::Button::new(RichText::new("Set").size(11.0))
+                                            .corner_radius(CornerRadius::same(6))
+                                            .min_size(vec2(46.0, 24.0)),
+                                    )
+                                    .clicked()
+                            {
+                                events.push(ClipsEvent::HotkeyChanged);
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label(
+                            RichText::new("Drop Bookmark Hotkey")
+                                .size(11.8)
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut cfg.bookmark_hotkey)
+                                    .hint_text("e.g. Ctrl+Alt+F9")
+                                    .desired_width(148.0),
+                            );
+                            let enter =
+                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if enter
+                                || ui
+                                    .add(
+                                        egui::Button::new(RichText::new("Set").size(11.0))
+                                            .corner_radius(CornerRadius::same(6))
+                                            .min_size(vec2(46.0, 24.0)),
+                                    )
+                                    .clicked()
+                            {
+                                events.push(ClipsEvent::HotkeyChanged);
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label(
+                            RichText::new("Clips Output Folder")
+                                .size(11.8)
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let folder_path = resolve_clips_folder_display(&cfg.output_dir);
+                            egui::Frame::new()
+                                .fill(BG_WELL)
+                                .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(folder_path)
+                                            .size(11.0)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                });
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("Open Folder").size(11.2))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .min_size(vec2(92.0, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                events.push(ClipsEvent::OpenClipsFolder);
+                            }
+                        });
+                        ui.end_row();
+                    });
+
+                if !st.error_msg.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(&st.error_msg).size(11.2).color(DANGER_RED));
+                } else if st.status_msg.contains("hotkey") {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(&st.status_msg).size(11.2).color(ACCENT_GREEN));
+                }
+            });
+        });
+
+    events
+}
+
+// ============================================================================
+// 4. Clips Gallery View (Clean Instant Replay Header + Game Filters + 16:9 Cards)
 // ============================================================================
 
 fn render_clips_gallery_view(
@@ -2038,11 +2757,12 @@ fn render_clips_gallery_view(
 ) -> Vec<ClipsEvent> {
     let mut events = Vec::new();
     let ctx = ui.ctx().clone();
+    let scanning = st.redetect_wait_gen.is_some();
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // 1. Instant Replay Control Card
+            // 1. Sleek Single-Row Instant Replay Header Card
             apple_card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
 
@@ -2059,67 +2779,7 @@ fn render_clips_gallery_view(
                     );
 
                     // Active Encoder + Codec + Zero-Copy status pill
-                    let detecting =
-                        rt.encoder_label.is_empty() || rt.encoder_label == "Detecting GPU...";
-                    let codec_disp = if !rt.codec_label.is_empty() {
-                        rt.codec_label.as_str()
-                    } else {
-                        match cfg.video_codec.as_str() {
-                            "hevc" => "HEVC",
-                            "av1" => "AV1",
-                            _ => "H.264",
-                        }
-                    };
-                    let (badge_txt, enc_col, badge_tip) = if detecting {
-                        (
-                            "Detecting GPU...".to_string(),
-                            TEXT_MUTED,
-                            "Probing available GPU hardware encoders (AMD AMF / NVIDIA NVENC / Intel QSV)...".to_string(),
-                        )
-                    } else if rt.is_hardware_gpu && rt.is_zero_copy {
-                        let adapter_note = if rt.gpu_adapter_name.is_empty() {
-                            String::new()
-                        } else {
-                            format!("\nGPU Adapter: {}", rt.gpu_adapter_name)
-                        };
-                        (
-                            format!("{} · {} · Zero-Copy", rt.encoder_label, codec_disp),
-                            ACCENT_GREEN,
-                            format!(
-                                "True Zero-Copy D3D11 hardware pipeline ({}). Frames stay in GPU VRAM from desktop capture through encoding for minimal CPU & FPS impact.{adapter_note}",
-                                rt.encoder_codec
-                            ),
-                        )
-                    } else if rt.is_hardware_gpu {
-                        let adapter_note = if rt.gpu_adapter_name.is_empty() {
-                            String::new()
-                        } else {
-                            format!("\nGPU Adapter: {}", rt.gpu_adapter_name)
-                        };
-                        (
-                            format!("{} · {} · Compat", rt.encoder_label, codec_disp),
-                            ACCENT_CYAN,
-                            format!(
-                                "Hardware GPU encoding ({}) in compatibility mode (automatic fallback when Zero-Copy D3D11 isn't supported by the active display/driver).{adapter_note}",
-                                rt.encoder_codec
-                            ),
-                        )
-                    } else {
-                        (
-                            format!("{} · {}", rt.encoder_label, codec_disp),
-                            ACCENT_AMBER,
-                            "Running on CPU software fallback. Update your GPU driver or click Re-detect below to use hardware AMD AMF / NVIDIA NVENC / Intel QSV.".to_string(),
-                        )
-                    };
-                    egui::Frame::new()
-                        .fill(BG_WELL)
-                        .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(egui::Margin::symmetric(8, 2))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(badge_txt).size(10.8).color(enc_col))
-                                .on_hover_text(badge_tip);
-                        });
+                    draw_encoder_status_badge(ui, cfg, rt, scanning);
 
                     // Live Active Game pill OR Amber Paused (No Game) pill
                     if rt.paused_no_game {
@@ -2165,6 +2825,25 @@ fn render_clips_gallery_view(
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let settings_btn = egui::Button::new(
+                            RichText::new("⚙ Settings")
+                                .size(11.3)
+                                .color(TEXT_PRIMARY),
+                        )
+                        .fill(BG_WELL)
+                        .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(vec2(88.0, 28.0));
+                        if ui
+                            .add(settings_btn)
+                            .on_hover_text(
+                                "Configure capture quality, GPU encoder, audio tracks, hotkeys & output folder",
+                            )
+                            .clicked()
+                        {
+                            st.show_settings = true;
+                        }
+
                         if !tools.ready() {
                             let btn = egui::Button::new(
                                 RichText::new("Install FFmpeg (Portable)")
@@ -2172,7 +2851,8 @@ fn render_clips_gallery_view(
                                     .color(Color32::WHITE),
                             )
                             .fill(ACCENT_BLUE)
-                            .corner_radius(CornerRadius::same(8));
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(vec2(150.0, 28.0));
                             if ui.add_enabled(!st.busy, btn).clicked() {
                                 events.push(ClipsEvent::InstallTools);
                             }
@@ -2273,253 +2953,9 @@ fn render_clips_gallery_view(
                     });
                 });
 
-                ui.add_space(10.0);
-
-                // Row 1: Video Encoding Controls (Buffer, Res, FPS, Quality, Codec, Encoder)
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    ui.spacing_mut().item_spacing.y = 6.0;
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(RichText::new("Buffer").size(11.2).color(TEXT_SECONDARY));
-                        if draw_pill_selector(
-                            ui,
-                            &[(15, "15s"), (30, "30s"), (60, "60s"), (120, "2m")],
-                            &mut cfg.buffer_seconds,
-                        ) {
-                            events.push(ClipsEvent::ConfigChanged {
-                                restart_recorder: true,
-                            });
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(RichText::new("Res").size(11.2).color(TEXT_SECONDARY));
-                        if draw_pill_selector(
-                            ui,
-                            &[(0, "Native"), (1080, "1080p"), (720, "720p")],
-                            &mut cfg.max_height,
-                        ) {
-                            events.push(ClipsEvent::ConfigChanged {
-                                restart_recorder: true,
-                            });
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(RichText::new("FPS").size(11.2).color(TEXT_SECONDARY));
-                        if draw_pill_selector(ui, &[(60, "60"), (30, "30")], &mut cfg.fps) {
-                            events.push(ClipsEvent::ConfigChanged {
-                                restart_recorder: true,
-                            });
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(RichText::new("Quality").size(11.2).color(TEXT_SECONDARY));
-                        let mut q_idx = match cfg.quality.as_str() {
-                            "High" => 0u32,
-                            "Compact" => 2u32,
-                            _ => 1u32,
-                        };
-                        if draw_pill_selector(
-                            ui,
-                            &[(0, "High"), (1, "Balanced"), (2, "Compact")],
-                            &mut q_idx,
-                        ) {
-                            cfg.quality = match q_idx {
-                                0 => "High".into(),
-                                2 => "Compact".into(),
-                                _ => "Balanced".into(),
-                            };
-                            events.push(ClipsEvent::ConfigChanged {
-                                restart_recorder: true,
-                            });
-                        }
-                    });
-
-                    // Video Codec selector (H.264, HEVC (H.265), AV1)
-                    let codec_row = ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(RichText::new("Codec").size(11.2).color(TEXT_SECONDARY));
-                        let mut codec_idx = match cfg.video_codec.as_str() {
-                            "hevc" => 1u32,
-                            "av1" => 2u32,
-                            _ => 0u32,
-                        };
-                        if draw_pill_selector(
-                            ui,
-                            &[(0, "H.264"), (1, "HEVC (H.265)"), (2, "AV1")],
-                            &mut codec_idx,
-                        ) {
-                            cfg.video_codec = match codec_idx {
-                                1 => "hevc".into(),
-                                2 => "av1".into(),
-                                _ => "h264".into(),
-                            };
-                            events.push(ClipsEvent::ConfigChanged {
-                                restart_recorder: true,
-                            });
-                        }
-                    });
-                    codec_row.response.on_hover_text(
-                        "Hardware video codec for clips (HEVC & AV1 give sharper quality at smaller file sizes). Automatically falls back to H.264 if your GPU lacks hardware AV1 or HEVC support.",
-                    );
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(RichText::new("Encoder").size(11.2).color(TEXT_SECONDARY));
-                        let mut enc_idx = match cfg.encoder_preference.as_str() {
-                            "amf" => 1u32,
-                            "nvenc" => 2u32,
-                            "qsv" => 3u32,
-                            "cpu" => 4u32,
-                            _ => 0u32,
-                        };
-                        if draw_pill_selector(
-                            ui,
-                            &[
-                                (0, "Auto"),
-                                (1, "AMD AMF"),
-                                (2, "NVENC"),
-                                (3, "QSV"),
-                                (4, "CPU"),
-                            ],
-                            &mut enc_idx,
-                        ) {
-                            cfg.encoder_preference = match enc_idx {
-                                1 => "amf".into(),
-                                2 => "nvenc".into(),
-                                3 => "qsv".into(),
-                                4 => "cpu".into(),
-                                _ => "auto".into(),
-                            };
-                            events.push(ClipsEvent::ConfigChanged {
-                                restart_recorder: true,
-                            });
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Re-detect").size(10.6))
-                                    .corner_radius(CornerRadius::same(6)),
-                            )
-                            .on_hover_text(
-                                "Re-probe GPU hardware encoders (AMD AMF / NVIDIA NVENC / Intel QSV) and reset zero-copy pipeline",
-                            )
-                            .clicked()
-                        {
-                            events.push(ClipsEvent::RedetectGpu);
-                        }
-                    });
-                });
-
-                ui.add_space(8.0);
-
-                // Row 2: Audio Capture, Pro Toggles & Save Hotkey
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    ui.spacing_mut().item_spacing.y = 5.0;
-
-                    if ui
-                        .checkbox(&mut cfg.capture_desktop_audio, "Game / PC Audio")
-                        .changed()
-                    {
-                        events.push(ClipsEvent::ConfigChanged {
-                            restart_recorder: true,
-                        });
-                    }
-                    if ui
-                        .checkbox(&mut cfg.capture_mic_audio, "Mic (Post-AI & Soundboard)")
-                        .on_hover_text(
-                            "Records your microphone after Direct Mic APO AI Noise Cancellation, Noise Gate, and Soundboard injection.",
-                        )
-                        .changed()
-                    {
-                        events.push(ClipsEvent::ConfigChanged {
-                            restart_recorder: true,
-                        });
-                    }
-                    if ui
-                        .checkbox(
-                            &mut cfg.separate_audio_tracks,
-                            "Separate Audio Tracks (Game + Mic)",
-                        )
-                        .on_hover_text(
-                            "Saves Game/Desktop and Microphone into two separate MP4 audio tracks so you can balance or mute your mic later in the Mini-NLE Editor.",
-                        )
-                        .changed()
-                    {
-                        events.push(ClipsEvent::ConfigChanged {
-                            restart_recorder: true,
-                        });
-                    }
-                    if ui
-                        .checkbox(&mut cfg.auto_detect_game, "Auto-Detect Game")
-                        .on_hover_text(
-                            "Automatically detects the active game to tag, name, and filter your saved clips.",
-                        )
-                        .changed()
-                    {
-                        events.push(ClipsEvent::ConfigChanged {
-                            restart_recorder: false,
-                        });
-                    }
-                    if ui
-                        .checkbox(&mut cfg.only_record_in_game, "Record Only In-Game")
-                        .on_hover_text(
-                            "Automatically pauses GPU replay capture on the desktop and resumes as soon as you enter a game.",
-                        )
-                        .changed()
-                    {
-                        events.push(ClipsEvent::ConfigChanged {
-                            restart_recorder: false,
-                        });
-                    }
-                    if ui
-                        .checkbox(&mut cfg.show_save_overlay, "Save Overlay Toast")
-                        .on_hover_text(
-                            "Shows a sleek non-intrusive corner toast notification when you save a clip or drop a bookmark.",
-                        )
-                        .changed()
-                    {
-                        events.push(ClipsEvent::ConfigChanged {
-                            restart_recorder: false,
-                        });
-                    }
-                    if ui.checkbox(&mut cfg.save_sound, "Save Chime").changed() {
-                        events.push(ClipsEvent::ConfigChanged {
-                            restart_recorder: false,
-                        });
-                    }
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(RichText::new("Hotkey").size(11.2).color(TEXT_SECONDARY));
-                        let hk_resp = ui.add(
-                            egui::TextEdit::singleline(&mut cfg.save_hotkey).desired_width(82.0),
-                        );
-                        let enter =
-                            hk_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if enter
-                            || ui
-                                .add(
-                                    egui::Button::new(RichText::new("Set").size(10.8))
-                                        .corner_radius(CornerRadius::same(6)),
-                                )
-                                .clicked()
-                        {
-                            events.push(ClipsEvent::HotkeyChanged);
-                        }
-                    });
-                });
-
                 if !rt.last_error.is_empty() || !st.error_msg.is_empty() || !st.status_msg.is_empty()
                 {
-                    ui.add_space(8.0);
+                    ui.add_space(7.0);
                     if !st.error_msg.is_empty() {
                         ui.label(RichText::new(&st.error_msg).size(11.2).color(DANGER_RED));
                     } else if !rt.last_error.is_empty() {
@@ -2528,7 +2964,11 @@ fn render_clips_gallery_view(
                         ui.label(
                             RichText::new(&st.status_msg)
                                 .size(11.2)
-                                .color(if st.busy { ACCENT_CYAN } else { ACCENT_GREEN }),
+                                .color(if st.busy || scanning {
+                                    ACCENT_CYAN
+                                } else {
+                                    ACCENT_GREEN
+                                }),
                         );
                     }
                 }
