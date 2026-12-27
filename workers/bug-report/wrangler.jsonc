@@ -1,0 +1,44 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "jimpee-bug-report",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-27",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "vars": {
+    "GITHUB_REPO": "iicefreeeze/JIMPEE",
+    "ISSUE_LABELS": "bug,in-app-report"
+  },
+  // Native Workers Rate Limiting bindings (supported on Free plan, zero extra provisioning)
+  "ratelimits": [
+    {
+      "name": "REPORT_IP_LIMITER",
+      "namespace_id": "1001",
+      "simple": {
+        "limit": 3,
+        "period": 60
+      }
+    },
+    {
+      "name": "REPORT_GLOBAL_LIMITER",
+      "namespace_id": "1002",
+      "simple": {
+        "limit": 30,
+        "period": 60
+      }
+    }
+  ]
+  // Secrets (NEVER commit here — set via `npx wrangler secret put <NAME>`):
+  // - GITHUB_TOKEN : Fine-grained GitHub PAT with ONLY `Issues: Read & Write` on iicefreeeze/JIMPEE
+  // - SHARED_APP_KEY (optional) : If set, clients must send matching `X-Jimpee-Key` header
+}
