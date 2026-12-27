@@ -457,33 +457,40 @@ pub fn render_setup_view(
                 .show(ui, |ui| {
                     let max_w = ui.available_width().min(820.0);
                     let pad = ((ui.available_width() - max_w) * 0.5).max(0.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_top(|ui| {
                         if pad > 0.0 {
                             ui.add_space(pad);
                         }
-                        ui.vertical(|ui| {
-                            ui.set_width(max_w);
-                            match state.step {
-                                SetupStep::Audio => render_step_audio(
-                                    ui,
-                                    state,
-                                    &render_devices,
-                                    &capture_devices,
-                                    view,
-                                    &mut events,
-                                ),
-                                SetupStep::Clips => render_step_clips(ui, state, view, &mut events),
-                                SetupStep::Preferences => render_step_preferences(
-                                    ui,
-                                    state,
-                                    &render_devices,
-                                    &capture_devices,
-                                    view,
-                                    &mut events,
-                                ),
-                            }
-                            ui.add_space(12.0);
-                        });
+                        ui.allocate_ui_with_layout(
+                            vec2(max_w, 0.0),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.set_width(max_w);
+                                ui.set_max_width(max_w);
+                                match state.step {
+                                    SetupStep::Audio => render_step_audio(
+                                        ui,
+                                        state,
+                                        &render_devices,
+                                        &capture_devices,
+                                        view,
+                                        &mut events,
+                                    ),
+                                    SetupStep::Clips => {
+                                        render_step_clips(ui, state, view, &mut events)
+                                    }
+                                    SetupStep::Preferences => render_step_preferences(
+                                        ui,
+                                        state,
+                                        &render_devices,
+                                        &capture_devices,
+                                        view,
+                                        &mut events,
+                                    ),
+                                }
+                                ui.add_space(12.0);
+                            },
+                        );
                     });
                 });
         });
@@ -501,28 +508,34 @@ fn render_step_audio(
 ) {
     let meters = view.meters;
     let bg_busy = view.bg_busy;
+    let avail_w = ui.available_width();
     // Heading + Refresh button
     ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
-            ui.label(
-                RichText::new(if state.is_rerun {
-                    "Choose your headset & microphone"
-                } else {
-                    "Welcome to JIMPEE"
-                })
-                .size(22.0)
-                .strong()
-                .color(TEXT_PRIMARY),
-            );
-            ui.label(
-                RichText::new(
-                    "Pick your primary headset and microphone. Everything can be changed later in the Mixer.",
-                )
-                .size(12.5)
-                .color(TEXT_SECONDARY),
-            );
-        });
+        ui.set_width(avail_w);
+        ui.allocate_ui_with_layout(
+            vec2((avail_w - 138.0).max(200.0), 0.0),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.label(
+                    RichText::new(if state.is_rerun {
+                        "Choose your headset & microphone"
+                    } else {
+                        "Welcome to JIMPEE"
+                    })
+                    .size(22.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new(
+                        "Pick your primary headset and microphone. Everything can be changed later in the Mixer.",
+                    )
+                    .size(12.5)
+                    .color(TEXT_SECONDARY),
+                );
+            },
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
                 .add_enabled(
@@ -539,7 +552,6 @@ fn render_step_audio(
 
     ui.add_space(16.0);
 
-    let avail_w = ui.available_width();
     let two_col = avail_w >= 660.0;
     let col_gap = 14.0;
     let col_w = if two_col {
@@ -547,230 +559,304 @@ fn render_step_audio(
     } else {
         avail_w
     };
+    let max_rows = (render_devices.len() + 1)
+        .max(capture_devices.len() + 1)
+        .max(2);
+    let list_h = if two_col {
+        (max_rows as f32 * 39.0).clamp(120.0, 190.0)
+    } else {
+        190.0
+    };
+
+    let orig_item_spacing_x = ui.spacing().item_spacing.x;
 
     let render_headset_card = |ui: &mut Ui, state: &mut SetupUiState, card_w: f32| {
-        apple_card_frame().show(ui, |ui| {
-            ui.set_width((card_w - 32.0).max(200.0));
-            ui.horizontal(|ui| {
-                let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                draw_channel_icon(ui.painter(), ir.center(), ChannelId::Master, ACCENT_BLUE);
-                ui.label(
-                    RichText::new("Headset / Output")
-                        .size(14.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{} found", render_devices.len()))
-                            .size(11.0)
-                            .color(TEXT_MUTED),
+        ui.allocate_ui_with_layout(
+            vec2(card_w, 0.0),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = orig_item_spacing_x;
+                apple_card_frame().show(ui, |ui| {
+                    let inner_w = (card_w - 32.0).max(200.0);
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.horizontal(|ui| {
+                        ui.set_width(inner_w);
+                        let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                        draw_channel_icon(ui.painter(), ir.center(), ChannelId::Master, ACCENT_BLUE);
+                        ui.label(
+                            RichText::new("Headset / Output")
+                                .size(14.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{} found", render_devices.len()))
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+                    ui.allocate_ui_with_layout(
+                        vec2(inner_w, if two_col { 30.0 } else { 0.0 }),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Where JIMPEE sends all your mixed game, chat, and media audio.",
+                                )
+                                .size(11.2)
+                                .color(TEXT_MUTED),
+                            );
+                        },
+                    );
+                    ui.add_space(8.0);
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("setup_output_devices_scroll")
+                        .min_scrolled_height(if two_col { list_h } else { 80.0 })
+                        .max_height(list_h)
+                        .auto_shrink([false, !two_col])
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            if render_devices.is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "No physical output devices detected. Plug in your headset and click Refresh Devices.",
+                                    )
+                                    .size(11.5)
+                                    .color(ACCENT_AMBER),
+                                );
+                            } else {
+                                if device_radio_row(
+                                    ui,
+                                    "Follow Windows Default Output",
+                                    None,
+                                    state.selected_output_id.is_none(),
+                                    ACCENT_BLUE,
+                                )
+                                .clicked()
+                                {
+                                    state.selected_output_id = None;
+                                }
+                                for dev in render_devices {
+                                    let selected =
+                                        state.selected_output_id.as_deref() == Some(dev.id.as_str());
+                                    let badge = if dev.is_default {
+                                        Some("Default")
+                                    } else {
+                                        None
+                                    };
+                                    if device_radio_row(ui, &dev.name, badge, selected, ACCENT_BLUE)
+                                        .clicked()
+                                    {
+                                        state.selected_output_id = Some(dev.id.clone());
+                                    }
+                                }
+                            }
+                        });
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(inner_w, if two_col { 38.0 } else { 22.0 }),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            let enabled = state.selected_output_id.is_some();
+                            ui.label(
+                                RichText::new("Set as Windows default output")
+                                    .size(11.6)
+                                    .color(if enabled { TEXT_SECONDARY } else { TEXT_MUTED }),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                apple_toggle(ui, &mut state.set_as_windows_default, enabled);
+                            });
+                        },
                     );
                 });
-            });
-            ui.label(
-                RichText::new("Where JIMPEE sends all your mixed game, chat, and media audio.")
-                    .size(11.2)
-                    .color(TEXT_MUTED),
-            );
-            ui.add_space(8.0);
-
-            egui::ScrollArea::vertical()
-                .id_salt("setup_output_devices_scroll")
-                .max_height(190.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 5.0;
-                    if render_devices.is_empty() {
-                        ui.label(
-                            RichText::new(
-                                "No physical output devices detected. Plug in your headset and click Refresh Devices.",
-                            )
-                            .size(11.5)
-                            .color(ACCENT_AMBER),
-                        );
-                    } else {
-                        if device_radio_row(
-                            ui,
-                            "Follow Windows Default Output",
-                            None,
-                            state.selected_output_id.is_none(),
-                            ACCENT_BLUE,
-                        )
-                        .clicked()
-                        {
-                            state.selected_output_id = None;
-                        }
-                        for dev in render_devices {
-                            let selected =
-                                state.selected_output_id.as_deref() == Some(dev.id.as_str());
-                            let badge = if dev.is_default {
-                                Some("Default")
-                            } else {
-                                None
-                            };
-                            if device_radio_row(ui, &dev.name, badge, selected, ACCENT_BLUE)
-                                .clicked()
-                            {
-                                state.selected_output_id = Some(dev.id.clone());
-                            }
-                        }
-                    }
-                });
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let enabled = state.selected_output_id.is_some();
-                ui.label(
-                    RichText::new("Set as Windows default output")
-                        .size(11.6)
-                        .color(if enabled { TEXT_SECONDARY } else { TEXT_MUTED }),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    apple_toggle(ui, &mut state.set_as_windows_default, enabled);
-                });
-            });
-        });
+            },
+        );
     };
 
     let render_mic_card = |ui: &mut Ui,
                            state: &mut SetupUiState,
                            card_w: f32,
                            events: &mut Vec<SetupEvent>| {
-        apple_card_frame().show(ui, |ui| {
-            ui.set_width((card_w - 32.0).max(200.0));
-            ui.horizontal(|ui| {
-                let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                draw_channel_icon(ui.painter(), ir.center(), ChannelId::Mic, ACCENT_AMBER);
-                ui.label(
-                    RichText::new("Microphone")
-                        .size(14.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{} found", capture_devices.len()))
-                            .size(11.0)
-                            .color(TEXT_MUTED),
-                    );
-                });
-            });
-            ui.label(
-                RichText::new("Your voice input for AI Noise Cancellation, EQ, and Clips.")
-                    .size(11.2)
-                    .color(TEXT_MUTED),
-            );
-            ui.add_space(8.0);
-
-            egui::ScrollArea::vertical()
-                .id_salt("setup_mic_devices_scroll")
-                .max_height(190.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 5.0;
-                    if capture_devices.is_empty() {
+        ui.allocate_ui_with_layout(
+            vec2(card_w, 0.0),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = orig_item_spacing_x;
+                apple_card_frame().show(ui, |ui| {
+                    let inner_w = (card_w - 32.0).max(200.0);
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.horizontal(|ui| {
+                        ui.set_width(inner_w);
+                        let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                        draw_channel_icon(ui.painter(), ir.center(), ChannelId::Mic, ACCENT_AMBER);
                         ui.label(
-                            RichText::new(
-                                "No physical microphone detected. Connect your mic and click Refresh Devices.",
-                            )
-                            .size(11.5)
-                            .color(ACCENT_AMBER),
+                            RichText::new("Microphone")
+                                .size(14.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
                         );
-                    } else {
-                        if device_radio_row(
-                            ui,
-                            "Follow Windows Default Mic",
-                            None,
-                            state.selected_mic_id.is_none(),
-                            ACCENT_AMBER,
-                        )
-                        .clicked()
-                            && state.selected_mic_id.is_some()
-                        {
-                            state.selected_mic_id = None;
-                            events.push(SetupEvent::PreviewMicDevice(None));
-                        }
-                        for dev in capture_devices {
-                            let selected =
-                                state.selected_mic_id.as_deref() == Some(dev.id.as_str());
-                            let badge = if dev.is_default {
-                                Some("Default")
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{} found", capture_devices.len()))
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+                    ui.allocate_ui_with_layout(
+                        vec2(inner_w, if two_col { 30.0 } else { 0.0 }),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Your voice input for AI Noise Cancellation, EQ, and Clips.",
+                                )
+                                .size(11.2)
+                                .color(TEXT_MUTED),
+                            );
+                        },
+                    );
+                    ui.add_space(8.0);
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("setup_mic_devices_scroll")
+                        .min_scrolled_height(if two_col { list_h } else { 80.0 })
+                        .max_height(list_h)
+                        .auto_shrink([false, !two_col])
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            if capture_devices.is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "No physical microphone detected. Connect your mic and click Refresh Devices.",
+                                    )
+                                    .size(11.5)
+                                    .color(ACCENT_AMBER),
+                                );
                             } else {
-                                None
-                            };
-                            if device_radio_row(ui, &dev.name, badge, selected, ACCENT_AMBER)
+                                if device_radio_row(
+                                    ui,
+                                    "Follow Windows Default Mic",
+                                    None,
+                                    state.selected_mic_id.is_none(),
+                                    ACCENT_AMBER,
+                                )
                                 .clicked()
-                                && !selected
-                            {
-                                state.selected_mic_id = Some(dev.id.clone());
-                                events.push(SetupEvent::PreviewMicDevice(Some(dev.id.clone())));
+                                    && state.selected_mic_id.is_some()
+                                {
+                                    state.selected_mic_id = None;
+                                    events.push(SetupEvent::PreviewMicDevice(None));
+                                }
+                                for dev in capture_devices {
+                                    let selected =
+                                        state.selected_mic_id.as_deref() == Some(dev.id.as_str());
+                                    let badge = if dev.is_default {
+                                        Some("Default")
+                                    } else {
+                                        None
+                                    };
+                                    if device_radio_row(ui, &dev.name, badge, selected, ACCENT_AMBER)
+                                        .clicked()
+                                        && !selected
+                                    {
+                                        state.selected_mic_id = Some(dev.id.clone());
+                                        events.push(SetupEvent::PreviewMicDevice(Some(
+                                            dev.id.clone(),
+                                        )));
+                                    }
+                                }
                             }
-                        }
-                    }
-                });
+                        });
 
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
 
-            // Live Microphone Input Meter
-            let mic_peak = meters
-                .peaks
-                .get(&ChannelId::Mic)
-                .copied()
-                .unwrap_or(0.0)
-                .max(meters.mic_telemetry.peak)
-                .clamp(0.0, 1.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Live mic test")
-                        .size(11.4)
-                        .color(TEXT_SECONDARY),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let active = mic_peak > 0.015;
-                    ui.label(
-                        RichText::new(if active { "Signal detected" } else { "Speak to test" })
-                            .size(10.5)
-                            .color(if active { ACCENT_GREEN } else { TEXT_MUTED }),
+                    // Live Microphone Input Meter
+                    let mic_peak = meters
+                        .peaks
+                        .get(&ChannelId::Mic)
+                        .copied()
+                        .unwrap_or(0.0)
+                        .max(meters.mic_telemetry.peak)
+                        .clamp(0.0, 1.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(inner_w, if two_col { 38.0 } else { 0.0 }),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.set_width(inner_w);
+                                ui.label(
+                                    RichText::new("Live mic test")
+                                        .size(11.4)
+                                        .color(TEXT_SECONDARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let active = mic_peak > 0.015;
+                                    ui.label(
+                                        RichText::new(if active {
+                                            "Signal detected"
+                                        } else {
+                                            "Speak to test"
+                                        })
+                                        .size(10.5)
+                                        .color(if active { ACCENT_GREEN } else { TEXT_MUTED }),
+                                    );
+                                    status_dot(
+                                        ui,
+                                        if active { ACCENT_GREEN } else { TEXT_MUTED },
+                                        active,
+                                    );
+                                });
+                            });
+                            ui.add_space(4.0);
+                            let (bar_r, _) =
+                                ui.allocate_exact_size(vec2(inner_w, 8.0), Sense::hover());
+                            if ui.is_rect_visible(bar_r) {
+                                let p = ui.painter();
+                                p.rect_filled(bar_r, CornerRadius::same(4), BG_TRACK);
+                                p.rect_stroke(
+                                    bar_r,
+                                    CornerRadius::same(4),
+                                    Stroke::new(1.0_f32, BORDER_HAIRLINE),
+                                    StrokeKind::Inside,
+                                );
+                                // Perceptual curve so quiet voice registers clearly
+                                let visual = mic_peak.powf(0.55).clamp(0.0, 1.0);
+                                if visual > 0.008 {
+                                    let fill_w = (bar_r.width() * visual).max(6.0);
+                                    let fill_col = if visual > 0.88 {
+                                        DANGER_RED
+                                    } else if visual > 0.68 {
+                                        ACCENT_AMBER
+                                    } else {
+                                        ACCENT_GREEN
+                                    };
+                                    p.rect_filled(
+                                        Rect::from_min_size(
+                                            bar_r.min,
+                                            vec2(fill_w, bar_r.height()),
+                                        ),
+                                        CornerRadius::same(4),
+                                        fill_col,
+                                    );
+                                }
+                            }
+                        },
                     );
-                    status_dot(ui, if active { ACCENT_GREEN } else { TEXT_MUTED }, active);
                 });
-            });
-            ui.add_space(4.0);
-            let bar_w = ui.available_width();
-            let (bar_r, _) = ui.allocate_exact_size(vec2(bar_w, 8.0), Sense::hover());
-            if ui.is_rect_visible(bar_r) {
-                let p = ui.painter();
-                p.rect_filled(bar_r, CornerRadius::same(4), BG_TRACK);
-                p.rect_stroke(
-                    bar_r,
-                    CornerRadius::same(4),
-                    Stroke::new(1.0_f32, BORDER_HAIRLINE),
-                    StrokeKind::Inside,
-                );
-                // Perceptual curve so quiet voice registers clearly
-                let visual = mic_peak.powf(0.55).clamp(0.0, 1.0);
-                if visual > 0.008 {
-                    let fill_w = (bar_r.width() * visual).max(6.0);
-                    let fill_col = if visual > 0.88 {
-                        DANGER_RED
-                    } else if visual > 0.68 {
-                        ACCENT_AMBER
-                    } else {
-                        ACCENT_GREEN
-                    };
-                    p.rect_filled(
-                        Rect::from_min_size(bar_r.min, vec2(fill_w, bar_r.height())),
-                        CornerRadius::same(4),
-                        fill_col,
-                    );
-                }
-            }
-        });
+            },
+        );
     };
 
     if two_col {
@@ -960,8 +1046,9 @@ fn render_step_clips(
         .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                if ffmpeg_ready {
+            let row_w = ui.available_width();
+            if ffmpeg_ready {
+                ui.horizontal_wrapped(|ui| {
                     status_dot(ui, ACCENT_GREEN, true);
                     ui.label(
                         RichText::new("FFmpeg Ready")
@@ -978,14 +1065,23 @@ fn render_step_clips(
                                 .color(TEXT_SECONDARY),
                         );
                     }
-                } else {
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.set_width(row_w);
                     status_dot(ui, ACCENT_AMBER, true);
-                    ui.label(
-                        RichText::new(
-                            "Portable FFmpeg needed for video capture (no admin required)",
-                        )
-                        .size(11.8)
-                        .color(TEXT_PRIMARY),
+                    ui.allocate_ui_with_layout(
+                        vec2((row_w - 170.0).max(160.0), 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Portable FFmpeg needed for video capture (no admin required)",
+                                )
+                                .size(11.8)
+                                .color(TEXT_PRIMARY),
+                            );
+                        },
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let btn = egui::Button::new(
@@ -1003,8 +1099,8 @@ fn render_step_clips(
                             events.push(SetupEvent::InstallFfmpeg);
                         }
                     });
-                }
-            });
+                });
+            }
             if !clips_error.is_empty() {
                 ui.add_space(4.0);
                 ui.label(RichText::new(clips_error).size(11.0).color(DANGER_RED));
@@ -1250,7 +1346,9 @@ fn render_step_preferences(
         });
         ui.add_space(6.0);
 
-        ui.horizontal_wrapped(|ui| {
+        let row_w = ui.available_width();
+        ui.horizontal(|ui| {
+            ui.set_width(row_w);
             let (dot_col, status_txt) = if apo_status.active_live {
                 (ACCENT_GREEN, "Direct Mic APO is active")
             } else if apo_status.installed {
@@ -1487,7 +1585,7 @@ fn device_radio_row(
     selected: bool,
     accent: Color32,
 ) -> egui::Response {
-    let w = ui.available_width();
+    let w = ui.available_width().max(1.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
@@ -1587,10 +1685,11 @@ fn toggle_option_row(
     enabled: bool,
 ) -> bool {
     let mut changed = false;
-    let text_w = (ui.available_width() - 54.0).max(160.0);
+    let row_w = ui.available_width();
+    let text_w = (row_w - 54.0).max(160.0);
     ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.set_max_width(text_w);
+        ui.set_width(row_w);
+        ui.allocate_ui_with_layout(vec2(text_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.label(RichText::new(title).size(12.5).strong().color(if enabled {
                 TEXT_PRIMARY
@@ -1683,5 +1782,132 @@ mod tests {
         st.clips_save_hotkey = "Alt+F10".into();
         assert!(st.validate_clips_hotkey());
         assert!(st.clips_hotkey_error.is_empty());
+    }
+
+    #[test]
+    fn setup_view_layout_stays_within_centered_column_across_steps() {
+        let ctx = egui::Context::default();
+        apply_jimpee_theme(&ctx);
+        let devs = sample_devices();
+        let cfg = JimpeeConfig::default();
+        let meters = MeterSnapshot::default();
+        let driver_status = DriverStatus {
+            virtual_drivers_detected: false,
+            detected_driver_family: String::new(),
+            mapped_endpoints: std::collections::HashMap::new(),
+            missing_channels: Vec::new(),
+            message: String::new(),
+        };
+        let apo_status = MicApoStatus::default();
+        let studio_tools = StudioToolsStatus::default();
+        let clips_runtime = ClipsRuntimeState::default();
+        let view_ctx = SetupViewContext {
+            devices: &devs,
+            meters: &meters,
+            driver_status: &driver_status,
+            apo_status: &apo_status,
+            studio_tools: &studio_tools,
+            clips_runtime: &clips_runtime,
+            clips_busy: false,
+            clips_status: "",
+            clips_error: "",
+            driver_feedback: "",
+            bg_busy: false,
+        };
+
+        for (step, clips_on) in [
+            (SetupStep::Audio, false),
+            (SetupStep::Clips, false),
+            (SetupStep::Clips, true),
+            (SetupStep::Preferences, true),
+        ] {
+            let mut st = SetupUiState::from_config(&cfg, &devs, false, false);
+            st.step = step;
+            st.clips_enabled = clips_on;
+
+            for screen_w in [1920.0_f32, 1024.0, 620.0] {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(screen_w, 1080.0))),
+                    ..Default::default()
+                };
+                // Run 2 frames so egui ScrollArea & layout sizing settle
+                let mut last_output = None;
+                for _ in 0..2 {
+                    last_output = Some(ctx.run(raw.clone(), |ctx| {
+                        let _ = render_setup_view(ctx, &mut st, &view_ctx);
+                    }));
+                }
+                let output = last_output.unwrap();
+                // Inspect painted shapes inside the CentralPanel (y between 74 and 1016):
+                // no shape (other than the panel background fill itself) should extend past the centered 820px column.
+                let expected_max_w = (screen_w - 48.0).min(820.0);
+                let expected_left = (screen_w - expected_max_w) * 0.5;
+                let expected_right = expected_left + expected_max_w + 16.0;
+                let mut card_rects = Vec::new();
+                let mut radio_widths = Vec::new();
+                for clipped in &output.shapes {
+                    let bb = clipped.shape.visual_bounding_rect();
+                    if bb.is_positive()
+                        && bb.top() >= 76.0
+                        && bb.bottom() <= 1014.0
+                        && bb.width() < screen_w - 10.0
+                    {
+                        assert!(
+                            bb.right() <= expected_right,
+                            "Overflow on step={step:?} clips_on={clips_on} screen_w={screen_w}: shape rect {bb:?} exceeds right bound {expected_right}"
+                        );
+                        if let egui::Shape::Rect(r) = &clipped.shape {
+                            if r.fill == BG_CARD && r.rect.height() > 80.0 {
+                                card_rects.push(r.rect);
+                            }
+                            if (r.rect.height() - 34.0).abs() < 1.0 && r.rect.width() > 20.0 {
+                                radio_widths.push(r.rect.width());
+                            }
+                        }
+                    }
+                }
+                if step == SetupStep::Audio && screen_w >= 1000.0 {
+                    assert_eq!(
+                        card_rects.len(),
+                        3,
+                        "Expected 3 cards (Headset, Mic, Cleanup) on Audio step at {screen_w}px, got {card_rects:?}"
+                    );
+                    let (headset, mic, cleanup) = (card_rects[0], card_rects[1], card_rects[2]);
+                    // Headset and Mic sit side-by-side without overlapping
+                    assert!(
+                        mic.left() >= headset.right() + 10.0,
+                        "Headset {headset:?} and Mic {mic:?} should be side-by-side"
+                    );
+                    assert!(
+                        (headset.width() - mic.width()).abs() <= 2.0,
+                        "Headset ({}) and Mic ({}) widths should match",
+                        headset.width(),
+                        mic.width()
+                    );
+                    assert!(
+                        (headset.height() - mic.height()).abs() <= 4.0,
+                        "Headset ({}) and Mic ({}) heights should match",
+                        headset.height(),
+                        mic.height()
+                    );
+                    // Cleanup card spans the same left..right column as the two cards above it
+                    assert!(
+                        (cleanup.left() - headset.left()).abs() <= 2.0
+                            && (cleanup.right() - mic.right()).abs() <= 2.0,
+                        "Cleanup {cleanup:?} should align with Headset {headset:?} .. Mic {mic:?}"
+                    );
+                    assert!(
+                        radio_widths.len() >= 5,
+                        "Expected device radio rows to render, got {radio_widths:?}"
+                    );
+                    for rw in &radio_widths {
+                        assert!(
+                            *rw > 300.0,
+                            "Device radio row should not be squished (width={rw})"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
