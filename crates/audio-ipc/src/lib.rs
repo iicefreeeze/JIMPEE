@@ -1124,7 +1124,7 @@ pub struct SharedSoundboardIpc {
     pub sample_rate: AtomicU32,
     pub active_flag: AtomicU32,
     pub write_pos: AtomicU64,
-    /// Position of the last listener served. Only read by `jimpee.exe` 0.2.2 and older.
+    /// Position of the last listener served. Only read by `jimpee.exe` 0.2.3 and older.
     pub read_pos: AtomicU64,
     /// Producer-owned monotonic generation incremented on `clear()`.
     pub clear_gen: AtomicU64,
@@ -1132,7 +1132,7 @@ pub struct SharedSoundboardIpc {
     pub flush_pos: AtomicU64,
     /// Monotonic counter incremented by listeners on every `pop_samples()` call.
     pub apo_sb_ready: AtomicU32,
-    /// `SOUNDBOARD_READER_REV` of the running `jimpee_apo.dll` (0 up to version 0.2.2).
+    /// `SOUNDBOARD_READER_REV` of the running `jimpee_apo.dll` (0 up to version 0.2.3).
     pub apo_reader_rev: AtomicU32,
     pub samples: [AtomicU32; SOUNDBOARD_RING_CAP],
 }
@@ -1746,7 +1746,7 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
     }
 
-    /// `jimpee_apo.dll` 0.2.2 and older beats too, but shares one position between all apps.
+    /// `jimpee_apo.dll` 0.2.3 and older beats too, but shares one position between all apps.
     #[cfg(windows)]
     #[test]
     fn soundboard_is_not_ready_with_an_outdated_dll() {
