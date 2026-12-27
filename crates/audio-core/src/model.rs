@@ -588,6 +588,10 @@ pub struct JimpeeConfig {
     pub streamer_mode: StreamerModeConfig,
     /// Persistent per-app channel assignment keyed by lowercase process name (e.g. "discord.exe")
     pub app_routes: HashMap<String, ChannelId>,
+    /// Endpoint JIMPEE itself pinned each app to (lowercase process name -> endpoint ID), so only
+    /// JIMPEE's own per-app outputs are ever undone and choices made in Windows are kept.
+    #[serde(default)]
+    pub app_output_pins: HashMap<String, String>,
     pub custom_presets: Vec<EqPreset>,
     pub hotkeys: HotkeyConfig,
     #[serde(default)]
@@ -634,6 +638,7 @@ impl Default for JimpeeConfig {
             chatmix: 0.0,
             streamer_mode: StreamerModeConfig::default(),
             app_routes: HashMap::new(),
+            app_output_pins: HashMap::new(),
             custom_presets: Vec::new(),
             hotkeys: HotkeyConfig::default(),
             soundboard: SoundboardConfig::default(),
@@ -756,6 +761,21 @@ impl JimpeeConfig {
             }
         }
         self.app_routes = normalized_routes;
+        self.app_output_pins
+            .retain(|app, endpoint| !app.is_empty() && !endpoint.trim().is_empty());
+    }
+
+    /// Dedicates a virtual cable to `channel`, or hands it back to automatic detection (`None`).
+    /// A cable serves a single channel, so any previous binding of `device_id` is removed.
+    pub fn bind_virtual_endpoint(&mut self, device_id: &str, channel: Option<ChannelId>) {
+        for state in self.channels.values_mut() {
+            if state.virtual_endpoint_id.as_deref() == Some(device_id) {
+                state.virtual_endpoint_id = None;
+            }
+        }
+        if let Some(ch) = channel.filter(|ch| *ch != ChannelId::Master) {
+            self.channels.entry(ch).or_default().virtual_endpoint_id = Some(device_id.to_string());
+        }
     }
 }
 
@@ -766,7 +786,7 @@ pub enum DeviceFlow {
     Capture,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioDeviceInfo {
     pub id: String,
     pub name: String,

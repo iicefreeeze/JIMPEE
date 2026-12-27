@@ -1,11 +1,13 @@
 use crate::com::ComGuard;
-use crate::devices::{
-    auto_map_virtual_endpoints, default_physical_capture_device, default_physical_render_device,
-    list_audio_devices,
-};
+use crate::devices::list_audio_devices;
+#[cfg(windows)]
+use crate::devices::{classify_virtual_device, get_device_friendly_name};
+use crate::driver_setup::check_mic_apo_status;
+use crate::routing::{assign_output_buses, EnginePlan};
+#[cfg(windows)]
+use audio_core::DeviceFlow;
 use audio_core::{
-    compute_chatmix_gains, effective_channel_gain, AudioDeviceInfo, ChannelId, DeviceFlow,
-    JimpeeConfig, MeterSnapshot,
+    compute_chatmix_gains, effective_channel_gain, ChannelId, JimpeeConfig, MeterSnapshot,
 };
 use audio_dsp::{
     ChannelDspChain, MicDspChain, MicTelemetry, DEFAULT_SAMPLE_RATE, RNNOISE_FRAME_SIZE,
@@ -219,6 +221,7 @@ impl Drop for ActiveStreamGuard {
 }
 
 /// Shared device-change epochs bumped by Windows `IMMNotificationClient` callbacks.
+/// They live as long as the engine object, so they never go backwards across restarts.
 struct DeviceEpochs {
     default_render: AtomicU64,
     default_capture: AtomicU64,
@@ -232,6 +235,24 @@ impl DeviceEpochs {
             default_capture: AtomicU64::new(0),
             state_changed: AtomicU64::new(0),
         }
+    }
+}
+
+/// Lock-free view of "something changed in the Windows device list" for background workers.
+#[derive(Clone)]
+pub struct DeviceChangeCounter(Arc<DeviceEpochs>);
+
+impl DeviceChangeCounter {
+    /// Increases whenever a device is added, removed, enabled, disabled or becomes the default.
+    pub fn value(&self) -> u64 {
+        [
+            &self.0.state_changed,
+            &self.0.default_render,
+            &self.0.default_capture,
+        ]
+        .into_iter()
+        .map(|e| e.load(Ordering::Acquire))
+        .sum()
     }
 }
 
@@ -283,7 +304,7 @@ impl IMMNotificationClient_Impl for AudioDeviceNotifier_Impl {
         _pwstrdeviceid: &PCWSTR,
         _key: &PROPERTYKEY,
     ) -> windows::core::Result<()> {
-        self.epochs.state_changed.fetch_add(1, Ordering::Release);
+        // Fires constantly (format, effects, peak properties) without changing the device list.
         Ok(())
     }
 }
@@ -293,6 +314,7 @@ fn run_device_notifier_thread(
     epochs: Arc<DeviceEpochs>,
     stop_flag: Arc<AtomicBool>,
     stop_event: Arc<WinEvent>,
+    ready: std::sync::mpsc::Sender<()>,
 ) {
     let _com = ComGuard::init_mta();
     unsafe {
@@ -306,6 +328,7 @@ fn run_device_notifier_thread(
             log::warn!("RegisterEndpointNotificationCallback failed: {e}");
             return;
         }
+        let _ = ready.send(());
         while !stop_flag.load(Ordering::Acquire) {
             let w = WaitForSingleObject(stop_event.raw(), INFINITE);
             if w == WAIT_OBJECT_0 {
@@ -383,29 +406,6 @@ impl SharedMeters {
     }
 }
 
-/// Validates a saved device ID against currently active endpoints; falls back cleanly to the
-/// default physical endpoint if the saved device was unplugged or removed.
-fn resolve_active_device(
-    saved: Option<&str>,
-    devices: &[AudioDeviceInfo],
-    flow: DeviceFlow,
-) -> (Option<String>, bool) {
-    if let Some(id) = saved.map(str::trim).filter(|s| !s.is_empty()) {
-        if devices.iter().any(|d| d.id == id && d.flow == flow) {
-            return (Some(id.to_string()), false);
-        }
-        log::warn!(
-            "Saved {:?} device '{id}' is currently unavailable; falling back to default physical device",
-            flow
-        );
-    }
-    let fallback = match flow {
-        DeviceFlow::Render => default_physical_render_device(devices).map(|d| d.id),
-        DeviceFlow::Capture => default_physical_capture_device(devices).map(|d| d.id),
-    };
-    (fallback, true)
-}
-
 /// Real-time JIMPEE Audio Routing & DSP Engine.
 pub struct AudioEngine {
     config: Arc<RwLock<JimpeeConfig>>,
@@ -419,7 +419,8 @@ pub struct AudioEngine {
     stream_gate_event: Arc<WinEvent>,
     has_virtual_playback: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
-    virtual_map: Arc<RwLock<HashMap<ChannelId, String>>>,
+    plan: EnginePlan,
+    epochs: Arc<DeviceEpochs>,
     mic_ipc: Option<Arc<MappedMicIpc>>,
     last_apo_heartbeat: Arc<AtomicU64>,
     last_apo_seen: Arc<Mutex<Option<Instant>>>,
@@ -453,7 +454,8 @@ impl AudioEngine {
             ),
             has_virtual_playback: Arc::new(AtomicBool::new(false)),
             threads: Vec::new(),
-            virtual_map: Arc::new(RwLock::new(HashMap::new())),
+            plan: EnginePlan::default(),
+            epochs: Arc::new(DeviceEpochs::new()),
             mic_ipc,
             last_apo_heartbeat: Arc::new(AtomicU64::new(0)),
             last_apo_seen: Arc::new(Mutex::new(None)),
@@ -487,7 +489,49 @@ impl AudioEngine {
     }
 
     pub fn virtual_endpoint_map(&self) -> HashMap<ChannelId, String> {
-        self.virtual_map.read().clone()
+        self.plan.virtual_map.clone()
+    }
+
+    /// Routing decided when the engine last started.
+    pub fn plan(&self) -> EnginePlan {
+        self.plan.clone()
+    }
+
+    pub fn device_changes(&self) -> DeviceChangeCounter {
+        DeviceChangeCounter(self.epochs.clone())
+    }
+
+    /// Spawns a WASAPI render thread and returns the ring buffer feeding it.
+    fn spawn_render(
+        &mut self,
+        name: &str,
+        device_id: String,
+        follow_default: bool,
+        gate: Arc<AtomicBool>,
+        gate_event: Arc<WinEvent>,
+    ) -> Producer<f32> {
+        let (prod, cons) = RingBuffer::<f32>::new(RING_CAPACITY_STEREO);
+        let stop = self.stop_flag.clone();
+        let stop_ev = self.stop_event.clone();
+        let epochs = self.epochs.clone();
+        let active_ctr = self.meters.active_streams.clone();
+        if let Ok(h) = thread::Builder::new().name(name.into()).spawn(move || {
+            run_wasapi_render_loop(
+                &device_id,
+                2,
+                follow_default,
+                cons,
+                stop,
+                stop_ev,
+                gate,
+                gate_event,
+                epochs,
+                active_ctr,
+            );
+        }) {
+            self.threads.push(h);
+        }
+        prod
     }
 
     fn refresh_apo_liveness(&self) -> Option<audio_ipc::ApoLiveTelemetry> {
@@ -526,70 +570,45 @@ impl AudioEngine {
         self.stop_event.reset();
         self.meters.active_streams.store(0, Ordering::Release);
 
-        let devices = list_audio_devices();
-        let auto_virtual = auto_map_virtual_endpoints(&devices);
-
-        let mut vmap = HashMap::new();
-        let mut active_vch = Vec::new();
-        for (ch, dev) in &auto_virtual {
-            vmap.insert(*ch, dev.id.clone());
-            active_vch.push(*ch);
-        }
-        *self.virtual_map.write() = vmap.clone();
-        *self.meters.active_virtual_channels.write() = active_vch;
-
-        let cfg_snapshot = self.config.read().clone();
-
-        // Validate saved device IDs against active devices (graceful fallback to default if unplugged)
-        let saved_personal = cfg_snapshot
-            .channels
-            .get(&ChannelId::Master)
-            .and_then(|c| c.device_id.as_deref());
-        let (personal_out_id, personal_follow_default) =
-            resolve_active_device(saved_personal, &devices, DeviceFlow::Render);
-
-        let stream_out_id = cfg_snapshot
-            .streamer_mode
-            .stream_device_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .filter(|id| {
-                devices
-                    .iter()
-                    .any(|d| d.id == *id && d.flow == DeviceFlow::Render)
-            })
-            .filter(|id| personal_out_id.as_deref() != Some(*id))
-            .map(String::from);
-
-        let saved_mic = cfg_snapshot
-            .channels
-            .get(&ChannelId::Mic)
-            .and_then(|c| c.device_id.as_deref());
-        let (mic_in_id, mic_follow_default) =
-            resolve_active_device(saved_mic, &devices, DeviceFlow::Capture);
-
-        let processed_mic_out_id = vmap.get(&ChannelId::Mic).cloned();
-
-        let epochs = Arc::new(DeviceEpochs::new());
-
+        // Listen for device changes before listing devices, so nothing plugged in between is missed.
         #[cfg(windows)]
         {
-            let ep = epochs.clone();
+            let ep = self.epochs.clone();
             let stop_f = self.stop_flag.clone();
             let stop_e = self.stop_event.clone();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
             if let Ok(h) = thread::Builder::new()
                 .name("jimpee-dev-notify".into())
                 .spawn(move || {
-                    run_device_notifier_thread(ep, stop_f, stop_e);
+                    run_device_notifier_thread(ep, stop_f, stop_e, ready_tx);
                 })
             {
                 self.threads.push(h);
+                let _ = ready_rx.recv_timeout(Duration::from_millis(500));
             }
         }
 
+        let devices = list_audio_devices();
+        let cfg_snapshot = self.config.read().clone();
+        self.plan = EnginePlan::resolve(
+            &cfg_snapshot,
+            &devices,
+            check_mic_apo_status(false).installed,
+        );
+        let buses = assign_output_buses(&self.plan);
+        let EnginePlan {
+            virtual_map: vmap,
+            personal,
+            stream_out: stream_out_id,
+            mic_in,
+            ..
+        } = self.plan.clone();
+        *self.meters.active_virtual_channels.write() = vmap.keys().copied().collect();
+        let personal_out_id = personal.as_ref().map(|p| p.id.clone());
+        let processed_mic_out_id = vmap.get(&ChannelId::Mic).cloned();
+
         // Ring buffers: per-virtual-playback-channel capture -> DSP mixer
-        let mut playback_consumers: Vec<(ChannelId, Consumer<f32>)> = Vec::new();
+        let mut playback_consumers: Vec<PlaybackInput> = Vec::new();
 
         for ch in ChannelId::PLAYBACK_CHANNELS {
             if let Some(virt_dev_id) = vmap.get(&ch).cloned() {
@@ -605,11 +624,15 @@ impl AudioEngine {
                     continue;
                 }
                 let (prod, cons) = RingBuffer::<f32>::new(RING_CAPACITY_STEREO);
-                playback_consumers.push((ch, cons));
+                playback_consumers.push(PlaybackInput {
+                    channel: ch,
+                    bus: buses.bus_for(ch),
+                    consumer: cons,
+                });
 
                 let stop = self.stop_flag.clone();
                 let stop_ev = self.stop_event.clone();
-                let ep = epochs.clone();
+                let ep = self.epochs.clone();
                 let active_ctr = self.meters.active_streams.clone();
                 let name = format!("jimpee-cap-{}", ch.label().to_lowercase());
                 if let Ok(h) = thread::Builder::new().name(name).spawn(move || {
@@ -644,20 +667,20 @@ impl AudioEngine {
         self.stream_gate_event.reset();
 
         // Physical Mic capture -> DSP mixer
-        let mic_consumer = if let Some(mic_id) = mic_in_id {
+        let mic_consumer = if let Some(mic) = mic_in {
             let (prod, cons) = RingBuffer::<f32>::new(RING_CAPACITY_MONO);
             let stop = self.stop_flag.clone();
             let stop_ev = self.stop_event.clone();
-            let ep = epochs.clone();
+            let ep = self.epochs.clone();
             let active_ctr = self.meters.active_streams.clone();
             if let Ok(h) = thread::Builder::new()
                 .name("jimpee-cap-mic".into())
                 .spawn(move || {
                     run_wasapi_capture_loop(
-                        &mic_id,
+                        &mic.id,
                         false,
                         1,
-                        mic_follow_default,
+                        mic.follow_default,
                         prod,
                         stop,
                         stop_ev,
@@ -673,86 +696,39 @@ impl AudioEngine {
             None
         };
 
-        // Personal render output (on-demand gated by `personal_gate`)
-        let personal_prod = if let Some(out_id) = personal_out_id {
-            let (prod, cons) = RingBuffer::<f32>::new(RING_CAPACITY_STEREO);
-            let stop = self.stop_flag.clone();
-            let stop_ev = self.stop_event.clone();
+        // Bus 0: personal render output (on-demand gated by `personal_gate`)
+        let personal_prod = personal.map(|out| {
             let gate = self.personal_gate.clone();
             let gate_ev = self.personal_gate_event.clone();
-            let ep = epochs.clone();
-            let active_ctr = self.meters.active_streams.clone();
-            if let Ok(h) = thread::Builder::new()
-                .name("jimpee-out-personal".into())
-                .spawn(move || {
-                    run_wasapi_render_loop(
-                        &out_id,
-                        2,
-                        personal_follow_default,
-                        cons,
-                        stop,
-                        stop_ev,
-                        gate,
-                        gate_ev,
-                        ep,
-                        active_ctr,
-                    );
-                })
-            {
-                self.threads.push(h);
-            }
-            Some(prod)
-        } else {
-            None
-        };
+            self.spawn_render(
+                "jimpee-out-personal",
+                out.id,
+                out.follow_default,
+                gate,
+                gate_ev,
+            )
+        });
+        let mut output_buses = vec![OutputBus::new(personal_prod)];
+
+        // Buses 1..: channels the user sends to their own output device
+        for out_id in buses.extra_devices {
+            let (gate, gate_ev) = always_open_gate();
+            let prod = self.spawn_render("jimpee-out-channel", out_id, false, gate, gate_ev);
+            output_buses.push(OutputBus::new(Some(prod)));
+        }
 
         // Stream render output (on-demand gated by `stream_gate`)
-        let stream_prod = if let Some(out_id) = stream_out_id {
-            let (prod, cons) = RingBuffer::<f32>::new(RING_CAPACITY_STEREO);
-            let stop = self.stop_flag.clone();
-            let stop_ev = self.stop_event.clone();
+        let stream_prod = stream_out_id.map(|out_id| {
             let gate = self.stream_gate.clone();
             let gate_ev = self.stream_gate_event.clone();
-            let ep = epochs.clone();
-            let active_ctr = self.meters.active_streams.clone();
-            if let Ok(h) = thread::Builder::new()
-                .name("jimpee-out-stream".into())
-                .spawn(move || {
-                    run_wasapi_render_loop(
-                        &out_id, 2, false, cons, stop, stop_ev, gate, gate_ev, ep, active_ctr,
-                    );
-                })
-            {
-                self.threads.push(h);
-            }
-            Some(prod)
-        } else {
-            None
-        };
+            self.spawn_render("jimpee-out-stream", out_id, false, gate, gate_ev)
+        });
 
         // Processed virtual mic output
-        let mic_out_prod = if let Some(out_id) = processed_mic_out_id {
-            let (prod, cons) = RingBuffer::<f32>::new(RING_CAPACITY_STEREO);
-            let stop = self.stop_flag.clone();
-            let stop_ev = self.stop_event.clone();
-            let gate = Arc::new(AtomicBool::new(true));
-            let gate_ev = Arc::new(WinEvent::new(false).expect("CreateEventW(mic_gate) failed"));
-            let ep = epochs.clone();
-            let active_ctr = self.meters.active_streams.clone();
-            if let Ok(h) = thread::Builder::new()
-                .name("jimpee-out-mic".into())
-                .spawn(move || {
-                    run_wasapi_render_loop(
-                        &out_id, 2, false, cons, stop, stop_ev, gate, gate_ev, ep, active_ctr,
-                    );
-                })
-            {
-                self.threads.push(h);
-            }
-            Some(prod)
-        } else {
-            None
-        };
+        let mic_out_prod = processed_mic_out_id.map(|out_id| {
+            let (gate, gate_ev) = always_open_gate();
+            self.spawn_render("jimpee-out-mic", out_id, false, gate, gate_ev)
+        });
 
         // Main DSP & Mixing Thread
         let cfg_arc = self.config.clone();
@@ -775,7 +751,7 @@ impl AudioEngine {
                     meters,
                     playback_consumers,
                     mic_consumer,
-                    personal_prod,
+                    output_buses,
                     stream_prod,
                     mic_out_prod,
                     stop,
@@ -815,15 +791,74 @@ impl Drop for AudioEngine {
     }
 }
 
+/// One cable-fed channel and the output bus it plays on.
+struct PlaybackInput {
+    channel: ChannelId,
+    bus: usize,
+    consumer: Consumer<f32>,
+}
+
+/// One render device and the mix it is about to receive. Bus 0 is the Master output.
+struct OutputBus {
+    mix: Vec<f32>,
+    out: Option<Producer<f32>>,
+}
+
+impl OutputBus {
+    fn new(out: Option<Producer<f32>>) -> Self {
+        Self {
+            mix: vec![0.0; STEREO_BLOCK_SAMPLES],
+            out,
+        }
+    }
+
+    fn add(&mut self, block: &[f32], gain: f32) {
+        for (dst, src) in self.mix.iter_mut().zip(block) {
+            *dst += src * gain;
+        }
+    }
+
+    /// Soft-clips the mix (smooth tanh knee above 0.9) and returns its peak.
+    fn limit(&mut self) -> f32 {
+        let mut peak = 0.0_f32;
+        for s in &mut self.mix {
+            *s = soft_clip(*s);
+            peak = peak.max(s.abs());
+        }
+        peak
+    }
+
+    /// Queues the mix for the render thread; drops the block if the device is not keeping up.
+    fn push(&mut self) {
+        let Some(out) = &mut self.out else {
+            return;
+        };
+        if let Ok(mut chunk) = out.write_chunk(STEREO_BLOCK_SAMPLES) {
+            let (d1, d2) = chunk.as_mut_slices();
+            let split = d1.len();
+            d1.copy_from_slice(&self.mix[..split]);
+            d2.copy_from_slice(&self.mix[split..]);
+            chunk.commit_all();
+        }
+    }
+}
+
+fn always_open_gate() -> (Arc<AtomicBool>, Arc<WinEvent>) {
+    (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(WinEvent::new(false).expect("CreateEventW(gate) failed")),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_dsp_mixer_loop(
     config: Arc<RwLock<JimpeeConfig>>,
     config_version: Arc<AtomicU64>,
     meters: Arc<SharedMeters>,
-    mut playback_inputs: Vec<(ChannelId, Consumer<f32>)>,
+    mut playback_inputs: Vec<PlaybackInput>,
     mut mic_input: Option<Consumer<f32>>,
-    mut personal_out: Option<Producer<f32>>,
-    mut stream_out: Option<Producer<f32>>,
+    mut output_buses: Vec<OutputBus>,
+    stream_out: Option<Producer<f32>>,
     mut mic_out: Option<Producer<f32>>,
     stop: Arc<AtomicBool>,
     stop_event: Arc<WinEvent>,
@@ -854,8 +889,7 @@ fn run_dsp_mixer_loop(
     }
     mic_chain.update_config(&cached_cfg.mic_dsp);
 
-    let mut personal_mix = vec![0.0_f32; STEREO_BLOCK_SAMPLES];
-    let mut stream_mix = vec![0.0_f32; STEREO_BLOCK_SAMPLES];
+    let mut stream_bus = OutputBus::new(stream_out);
     let mut ch_buf = vec![0.0_f32; STEREO_BLOCK_SAMPLES];
     let mut mic_buf = vec![0.0_f32; BLOCK_FRAMES];
     let mut mic_stereo_buf = vec![0.0_f32; STEREO_BLOCK_SAMPLES];
@@ -865,8 +899,9 @@ fn run_dsp_mixer_loop(
     let mut next_deadline = Instant::now() + block_dur;
 
     while !stop.load(Ordering::Acquire) {
-        personal_mix.fill(0.0);
-        stream_mix.fill(0.0);
+        for bus in output_buses.iter_mut().chain([&mut stream_bus]) {
+            bus.mix.fill(0.0);
+        }
 
         // Lock-free dirty check: only clone config & reconfigure DSP when update_config() ran
         let cur_ver = config_version.load(Ordering::Acquire);
@@ -912,7 +947,12 @@ fn run_dsp_mixer_loop(
 
         // 1. Process virtual playback channels -> Personal & Stream mixes
         let mut any_playback_audio = false;
-        for (ch, consumer) in &mut playback_inputs {
+        for PlaybackInput {
+            channel: ch,
+            bus,
+            consumer,
+        } in &mut playback_inputs
+        {
             let avail = consumer.slots();
             if avail < STEREO_BLOCK_SAMPLES {
                 meters.set_peak(*ch, 0.0);
@@ -964,9 +1004,7 @@ fn run_dsp_mixer_loop(
 
                 if personal_gain > 0.0 {
                     any_playback_audio = true;
-                    for i in 0..STEREO_BLOCK_SAMPLES {
-                        personal_mix[i] += ch_buf[i] * personal_gain;
-                    }
+                    output_buses[*bus].add(&ch_buf, personal_gain);
                 }
 
                 if cached_cfg.streamer_mode.enabled {
@@ -976,9 +1014,7 @@ fn run_dsp_mixer_loop(
                         ch_state.stream_volume * master.stream_volume
                     };
                     if stream_gain > 0.0 {
-                        for i in 0..STEREO_BLOCK_SAMPLES {
-                            stream_mix[i] += ch_buf[i] * stream_gain;
-                        }
+                        stream_bus.add(&ch_buf, stream_gain);
                     }
                 }
             }
@@ -1065,8 +1101,8 @@ fn run_dsp_mixer_loop(
                     mic_has_audio = true;
                     for i in 0..BLOCK_FRAMES {
                         let s = mic_buf[i] * st;
-                        personal_mix[i * 2] += s;
-                        personal_mix[i * 2 + 1] += s;
+                        output_buses[0].mix[i * 2] += s;
+                        output_buses[0].mix[i * 2 + 1] += s;
                     }
                 }
 
@@ -1078,44 +1114,29 @@ fn run_dsp_mixer_loop(
                     let sm_gain = mic_state.stream_volume * master.stream_volume;
                     for i in 0..BLOCK_FRAMES {
                         let s = mic_buf[i] * sm_gain;
-                        stream_mix[i * 2] += s;
-                        stream_mix[i * 2 + 1] += s;
+                        stream_bus.mix[i * 2] += s;
+                        stream_bus.mix[i * 2 + 1] += s;
                     }
                 }
             }
         }
 
-        // 3. Soft-clip Master (smooth tanh knee above 0.9) & push to Personal Output
-        let mut master_peak = 0.0_f32;
-        for s in &mut personal_mix {
-            *s = soft_clip(*s);
-            master_peak = master_peak.max(s.abs());
-        }
+        // 3. Soft-clip each output & push it to its device
+        let master_peak = output_buses
+            .iter_mut()
+            .map(OutputBus::limit)
+            .fold(0.0_f32, f32::max);
         meters.set_peak(ChannelId::Master, master_peak);
 
         if any_playback_audio || mic_has_audio || !playback_inputs.is_empty() {
-            if let Some(p_out) = &mut personal_out {
-                if let Ok(mut chunk) = p_out.write_chunk(STEREO_BLOCK_SAMPLES) {
-                    let (d1, d2) = chunk.as_mut_slices();
-                    d1.copy_from_slice(&personal_mix[..d1.len()]);
-                    d2.copy_from_slice(&personal_mix[d1.len()..STEREO_BLOCK_SAMPLES]);
-                    chunk.commit_all();
-                }
+            for bus in &mut output_buses {
+                bus.push();
             }
         }
 
         if cached_cfg.streamer_mode.enabled {
-            for s in &mut stream_mix {
-                *s = soft_clip(*s);
-            }
-            if let Some(s_out) = &mut stream_out {
-                if let Ok(mut chunk) = s_out.write_chunk(STEREO_BLOCK_SAMPLES) {
-                    let (d1, d2) = chunk.as_mut_slices();
-                    d1.copy_from_slice(&stream_mix[..d1.len()]);
-                    d2.copy_from_slice(&stream_mix[d1.len()..STEREO_BLOCK_SAMPLES]);
-                    chunk.commit_all();
-                }
-            }
+            stream_bus.limit();
+            stream_bus.push();
         }
 
         // Drift-free high-resolution 10 ms pacing (wakes immediately on stop_event)
@@ -1194,13 +1215,21 @@ unsafe fn get_device_by_id(device_id: &str) -> Option<IMMDevice> {
     enumerator.GetDevice(PCWSTR(wide.as_ptr())).ok()
 }
 
+/// A virtual cable set as Windows default must not be followed: JIMPEE would hear or feed itself.
+#[cfg(windows)]
+unsafe fn is_virtual_endpoint(device: &IMMDevice, flow: DeviceFlow) -> bool {
+    classify_virtual_device(&get_device_friendly_name(device), flow).0
+}
+
 #[cfg(windows)]
 unsafe fn resolve_capture_device(device_id: &str, follow_default: bool) -> Option<IMMDevice> {
     if follow_default {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
         if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) {
-            return Some(dev);
+            if !is_virtual_endpoint(&dev, DeviceFlow::Capture) {
+                return Some(dev);
+            }
         }
     }
     get_device_by_id(device_id)
@@ -1212,7 +1241,9 @@ unsafe fn resolve_render_device(device_id: &str, follow_default: bool) -> Option
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
         if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
-            return Some(dev);
+            if !is_virtual_endpoint(&dev, DeviceFlow::Render) {
+                return Some(dev);
+            }
         }
     }
     get_device_by_id(device_id)

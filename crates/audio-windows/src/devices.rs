@@ -148,6 +148,15 @@ pub fn auto_map_virtual_endpoints(
     devices: &[AudioDeviceInfo],
 ) -> HashMap<ChannelId, AudioDeviceInfo> {
     let mut mapped = HashMap::new();
+    auto_map_into(&mut mapped, devices);
+    mapped
+}
+
+/// Same as [`auto_map_virtual_endpoints`], keeping the channels already present in `mapped`.
+pub(crate) fn auto_map_into(
+    mapped: &mut HashMap<ChannelId, AudioDeviceInfo>,
+    devices: &[AudioDeviceInfo],
+) {
     // Priority 1: explicitly named JIMPEE / Sonar / VB-Cable A-D endpoints
     for dev in devices
         .iter()
@@ -175,7 +184,6 @@ pub fn auto_map_virtual_endpoints(
             idx += 1;
         }
     }
-    mapped
 }
 
 /// Finds the best physical (non-virtual) default output device.

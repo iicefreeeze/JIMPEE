@@ -160,16 +160,13 @@ pub fn render_mixer_view(
                             } else {
                                 &render_devices
                             };
-                            let effective_id = cur_dev_id.clone().or_else(|| {
-                                if !is_master && !is_mic {
-                                    master_dev_id.clone()
-                                } else {
-                                    None
-                                }
-                            });
-                            let active_dev_name = effective_id
-                                .as_deref()
-                                .and_then(|id| dev_list.iter().find(|d| d.id == id))
+                            // An unplugged device falls back to Master, exactly like the engine.
+                            let find_dev = |id: &Option<String>| {
+                                let id = id.as_deref()?;
+                                dev_list.iter().find(|d| d.id == id)
+                            };
+                            let active_dev_name = find_dev(&cur_dev_id)
+                                .or_else(|| find_dev(&master_dev_id).filter(|_| !is_mic))
                                 .or_else(|| dev_list.iter().find(|d| d.is_default))
                                 .or_else(|| dev_list.first())
                                 .map(|d| truncate_end(&d.name, 16))

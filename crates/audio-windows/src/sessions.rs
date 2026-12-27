@@ -20,7 +20,7 @@ use windows::{
         IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
     },
     Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW},
-    Win32::System::Com::{CoCreateInstance, CLSCTX_ALL},
+    Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL},
     Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
@@ -447,9 +447,48 @@ pub fn list_audio_sessions(
 /// Skips redundant COM writes when values already match, and restores sessions back to `1.0` /
 /// unmuted when transitioning onto a virtual DSP device or becoming unassigned.
 pub fn sync_session_volumes(cfg: &JimpeeConfig, virtual_endpoint_map: &HashMap<ChannelId, String>) {
+    apply_session_volumes(cfg, virtual_endpoint_map, None);
+}
+
+/// Audio sessions already given their channel's volume by [`sync_new_session_volumes`].
+#[derive(Debug, Default)]
+pub struct KnownSessions(HashSet<String>);
+
+impl KnownSessions {
+    /// Records the sessions seen in one pass and forgets the ones that ended.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn finish_pass(&mut self, seen: HashSet<String>) {
+        self.0 = seen;
+    }
+}
+
+/// Gives sessions opened since the last call their channel's volume. Each session is handled once,
+/// so a volume the user then changes in the Windows mixer is not fought over.
+pub fn sync_new_session_volumes(
+    cfg: &JimpeeConfig,
+    virtual_endpoint_map: &HashMap<ChannelId, String>,
+    known: &mut KnownSessions,
+) {
+    apply_session_volumes(cfg, virtual_endpoint_map, Some(known));
+}
+
+/// Stable identifier of one audio session (an app may open several, on several devices).
+#[cfg(windows)]
+unsafe fn session_instance_id(ctrl: &IAudioSessionControl2) -> Option<String> {
+    let raw = ctrl.GetSessionInstanceIdentifier().ok()?;
+    let id = raw.to_string().ok();
+    CoTaskMemFree(Some(raw.0 as _));
+    id.filter(|s| !s.is_empty())
+}
+
+fn apply_session_volumes(
+    cfg: &JimpeeConfig,
+    virtual_endpoint_map: &HashMap<ChannelId, String>,
+    mut only_new: Option<&mut KnownSessions>,
+) {
     #[cfg(not(windows))]
     {
-        let _ = (cfg, virtual_endpoint_map);
+        let _ = (cfg, virtual_endpoint_map, only_new.take());
     }
 
     #[cfg(windows)]
@@ -468,6 +507,7 @@ pub fn sync_session_volumes(cfg: &JimpeeConfig, virtual_endpoint_map: &HashMap<C
             .collect();
 
         let managed = MANAGED_DIRECT_PROCESSES.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut seen = HashSet::new();
 
         unsafe {
             let Ok(enumerator) =
@@ -507,6 +547,15 @@ pub fn sync_session_volumes(cfg: &JimpeeConfig, virtual_endpoint_map: &HashMap<C
                     let pid = ctrl2.GetProcessId().unwrap_or(0);
                     if pid == 0 || pid == std::process::id() {
                         continue;
+                    }
+                    if let Some(known) = only_new.as_deref() {
+                        let id = session_instance_id(&ctrl2)
+                            .unwrap_or_else(|| format!("{pid}|{device_id}"));
+                        let already_known = known.0.contains(&id);
+                        seen.insert(id);
+                        if already_known {
+                            continue;
+                        }
                     }
                     let details = resolve_process_details(pid);
                     let channel = cfg
@@ -572,6 +621,9 @@ pub fn sync_session_volumes(cfg: &JimpeeConfig, virtual_endpoint_map: &HashMap<C
                     }
                 }
             }
+        }
+        if let Some(known) = only_new.take() {
+            known.finish_pass(seen);
         }
     }
 }

@@ -90,6 +90,18 @@ pub(crate) fn format_render_swd_device_id(endpoint_id: &str) -> String {
 /// Attempts to persistently route a process (`pid`) to a specific Windows audio endpoint ID
 /// across Console, Multimedia, and Communications roles.
 pub fn set_process_audio_endpoint(pid: u32, endpoint_id: &str) -> Result<bool, String> {
+    if endpoint_id.is_empty() {
+        return Ok(false);
+    }
+    persist_process_endpoint(pid, Some(endpoint_id))
+}
+
+/// Removes the per-app output of a process so it follows the Windows default device again.
+pub fn clear_process_audio_endpoint(pid: u32) -> Result<bool, String> {
+    persist_process_endpoint(pid, None)
+}
+
+fn persist_process_endpoint(pid: u32, endpoint_id: Option<&str>) -> Result<bool, String> {
     #[cfg(not(windows))]
     {
         let _ = (pid, endpoint_id);
@@ -98,7 +110,7 @@ pub fn set_process_audio_endpoint(pid: u32, endpoint_id: &str) -> Result<bool, S
 
     #[cfg(windows)]
     {
-        if pid == 0 || endpoint_id.is_empty() {
+        if pid == 0 {
             return Ok(false);
         }
         let _ro = RoGuard::init_mta();
@@ -159,8 +171,10 @@ pub fn set_process_audio_endpoint(pid: u32, endpoint_id: &str) -> Result<bool, S
                 ) -> HRESULT;
 
                 let set_fn: SetPersistedFn = std::mem::transmute(set_slot);
-                let dev_str = format_render_swd_device_id(endpoint_id);
-                let hdev = HSTRING::from(dev_str);
+                // An empty HSTRING is a null handle, which Windows reads as "use the default device".
+                let hdev = endpoint_id
+                    .map(|id| HSTRING::from(format_render_swd_device_id(id)))
+                    .unwrap_or_default();
 
                 let mut any_ok = false;
                 for role in [eConsole, eMultimedia, eCommunications] {
@@ -184,7 +198,8 @@ pub fn set_process_audio_endpoint(pid: u32, endpoint_id: &str) -> Result<bool, S
 
                 if any_ok {
                     log::info!(
-                        "Routed PID {pid} to endpoint {endpoint_id} via AudioPolicyConfig (all roles)"
+                        "Routed PID {pid} to {} via AudioPolicyConfig (all roles)",
+                        endpoint_id.unwrap_or("the Windows default output")
                     );
                     return Ok(true);
                 }

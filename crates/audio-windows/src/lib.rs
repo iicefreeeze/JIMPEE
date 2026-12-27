@@ -9,6 +9,7 @@ pub mod engine;
 pub mod file_drag;
 pub mod hotkeys;
 pub mod policy;
+pub mod routing;
 pub mod sessions;
 pub mod soundboard;
 pub mod studio;
@@ -36,14 +37,22 @@ pub use diagnostics::{
     DiagnosticSnapshot,
 };
 pub use driver_setup::{
-    check_driver_status, check_mic_apo_status, install_mic_apo, install_virtual_drivers,
-    uninstall_mic_apo, windows_boot_unix_secs,
+    check_driver_status, check_mic_apo_status, driver_status_from, install_mic_apo,
+    install_virtual_drivers, uninstall_mic_apo, windows_boot_unix_secs,
 };
-pub use engine::AudioEngine;
+pub use engine::{AudioEngine, DeviceChangeCounter};
 pub use file_drag::{copy_file_to_clipboard, start_native_file_drag};
 pub use hotkeys::{parse_hotkey, GlobalHotkeyManager, HotkeyAction};
-pub use policy::{set_default_audio_endpoint, set_process_audio_endpoint};
-pub use sessions::{list_audio_sessions, sync_session_volumes};
+pub use policy::{
+    clear_process_audio_endpoint, set_default_audio_endpoint, set_process_audio_endpoint,
+};
+pub use routing::{
+    apps_on_cables, release_endpoint, resolve_virtual_endpoints, AppRouteAction, AppRouter,
+    EndpointTarget, EnginePlan, CABLE_CHANNELS,
+};
+pub use sessions::{
+    list_audio_sessions, sync_new_session_volumes, sync_session_volumes, KnownSessions,
+};
 pub use soundboard::{
     decode_audio_to_48k_mono, normalize_clip_loudness, pick_sound_files, SoundboardPlayer,
     SoundboardRuntimeState,
@@ -479,7 +488,7 @@ mod tests {
             assert!(!s.process_name.is_empty());
             assert!(!s.display_name.is_empty());
         }
-        let drv = check_driver_status();
+        let drv = check_driver_status(&audio_core::JimpeeConfig::default());
         assert!(!drv.message.is_empty());
         let apo = check_mic_apo_status(false);
         assert!(!apo.message.is_empty());

@@ -6,6 +6,7 @@ mod clips_view;
 mod eq_widget;
 mod mic_view;
 mod mixer_view;
+mod routing_worker;
 mod settings_modal;
 mod setup_view;
 mod soundboard_view;
@@ -22,22 +23,21 @@ use audio_core::{
 use audio_windows::{
     check_driver_status, check_for_updates, check_mic_apo_status, check_studio_tools,
     clips_output_dir, collect_diagnostics, copy_file_to_clipboard, default_physical_capture_device,
-    default_physical_render_device, delete_clip_file, download_and_apply_update,
-    download_youtube_media, export_clip_for_soundboard, export_clip_mp3, export_nle_clip,
-    extract_preview_frame_rgb, find_process_main_hwnd, install_mic_apo, install_studio_tools,
-    install_virtual_drivers, is_start_with_windows_enabled, list_audio_devices,
-    list_audio_sessions, list_saved_clips, load_clip_for_editor, load_clip_sidecar,
-    load_local_media, open_clip_in_player, open_url_in_browser, parse_hotkey,
-    pick_cookies_txt_file, pick_sound_files, pick_studio_media_file, post_close_window,
-    probe_clip_tracks, render_nle_preview_audio, restore_and_focus_window, reveal_clip_in_explorer,
-    save_clip_sidecar, saved_cookies_txt_path, set_process_audio_endpoint, set_start_with_windows,
-    start_native_file_drag, sync_session_volumes, uninstall_mic_apo, windows_boot_unix_secs,
-    AudioEngine, ClipEditorMedia, ClipRecorder, ClipSidecarMeta, ClipTrackInfo, ClipVideoPlayer,
-    ClipsRuntimeState, DiagnosticSnapshot, DiscordTier, GlobalHotkeyManager, HotkeyAction,
-    LoadedStudioMedia, RgbFrame, SavedClipInfo, SingleInstanceGuard, SingleInstanceStatus,
-    SoundboardPlayer, SoundboardRuntimeState, StudioEditParams, StudioLoopbackRecorder,
-    StudioPreviewPlayer, StudioPreviewState, StudioToolsStatus, UpdateCheckResult, CURRENT_VERSION,
-    GITHUB_REPO,
+    delete_clip_file, download_and_apply_update, download_youtube_media, driver_status_from,
+    export_clip_for_soundboard, export_clip_mp3, export_nle_clip, extract_preview_frame_rgb,
+    find_process_main_hwnd, install_mic_apo, install_studio_tools, install_virtual_drivers,
+    is_start_with_windows_enabled, list_audio_devices, list_audio_sessions, list_saved_clips,
+    load_clip_for_editor, load_clip_sidecar, load_local_media, open_clip_in_player,
+    open_url_in_browser, parse_hotkey, pick_cookies_txt_file, pick_sound_files,
+    pick_studio_media_file, post_close_window, probe_clip_tracks, release_endpoint,
+    render_nle_preview_audio, restore_and_focus_window, reveal_clip_in_explorer, save_clip_sidecar,
+    saved_cookies_txt_path, set_start_with_windows, start_native_file_drag, sync_session_volumes,
+    uninstall_mic_apo, windows_boot_unix_secs, AudioEngine, ClipEditorMedia, ClipRecorder,
+    ClipSidecarMeta, ClipTrackInfo, ClipVideoPlayer, ClipsRuntimeState, DiagnosticSnapshot,
+    DiscordTier, GlobalHotkeyManager, HotkeyAction, LoadedStudioMedia, RgbFrame, SavedClipInfo,
+    SingleInstanceGuard, SingleInstanceStatus, SoundboardPlayer, SoundboardRuntimeState,
+    StudioEditParams, StudioLoopbackRecorder, StudioPreviewPlayer, StudioPreviewState,
+    StudioToolsStatus, UpdateCheckResult, CURRENT_VERSION, GITHUB_REPO,
 };
 use bug_report_modal::{render_bug_report_modal, BugReportAction, BugReportUiState};
 use channel_dsp_view::{render_channel_dsp_view, ChannelViewEvent};
@@ -50,6 +50,7 @@ use eq_widget::EqUiState;
 use mic_view::{render_mic_view, MicUiState, MicViewEvent};
 use mixer_view::{render_mixer_view, MixerEvent, MixerUiState};
 use parking_lot::Mutex;
+use routing_worker::{release_app, release_apps_on_quit, DeviceRefresh, RoutingWorker};
 use settings_modal::{render_settings_modal, SettingsAction, UpdateUiStatus, UpdaterUiState};
 use setup_view::{render_setup_view, SetupEvent, SetupStep, SetupUiState, SetupViewContext};
 use soundboard_view::{render_soundboard_view, SoundboardEvent, SoundboardUiState};
@@ -217,8 +218,8 @@ fn apo_attach_job(
     match install_mic_apo(dev_id) {
         Ok(msg) => {
             let devices = list_audio_devices();
-            let driver_status = check_driver_status();
             let cfg = cfg_arc.lock().clone();
+            let driver_status = check_driver_status(&cfg);
             let mut eng = eng_arc.lock();
             eng.update_config(cfg.clone());
             eng.start();
@@ -380,6 +381,7 @@ struct JimpeeApp {
     engine_restart_pending: Arc<AtomicBool>,
     bg_busy: Arc<AtomicBool>,
     bg_result: Arc<Mutex<Option<BgTaskResult>>>,
+    device_refresh: Arc<Mutex<Option<DeviceRefresh>>>,
     diag_bg_result: Arc<Mutex<Option<DiagnosticSnapshot>>>,
     native_drag_busy: Arc<AtomicBool>,
     picked_sound_paths: Arc<Mutex<Vec<String>>>,
@@ -447,7 +449,7 @@ impl JimpeeApp {
         log::info!("[startup] 5. listing devices & sessions");
         let devices = list_audio_devices();
         let sessions = list_audio_sessions(&initial_config.app_routes, &vmap);
-        let driver_status = check_driver_status();
+        let driver_status = check_driver_status(&initial_config);
         let apo_status = check_mic_apo_status(false);
         let mut presets = built_in_presets();
         presets.extend(initial_config.custom_presets.clone());
@@ -595,44 +597,25 @@ impl JimpeeApp {
                 });
         }
 
-        // Background worker 1: polls WASAPI audio sessions every 2.5s ONLY when window is visible (true 0% CPU in tray)
-        {
-            let cfg_bg = config_arc.clone();
-            let eng_bg = engine_arc.clone();
-            let sess_bg = shared_sessions.clone();
-            let sess_gen_bg = shared_sessions_gen.clone();
-            let req_bg = session_refresh_req.clone();
-            let quit_bg = quitting.clone();
-            let hid_bg = window_hidden.clone();
-            let min_bg = window_minimized.clone();
-            let ctx_bg = cc.egui_ctx.clone();
-            let _ = std::thread::Builder::new()
-                .name("jimpee-session-poller".into())
-                .spawn(move || {
-                    let mut ticks = 0u32;
-                    while !quit_bg.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_millis(125));
-                        if hid_bg.load(Ordering::Acquire) || min_bg.load(Ordering::Acquire) {
-                            continue;
-                        }
-                        ticks = ticks.wrapping_add(1);
-                        let forced = req_bg.swap(false, Ordering::AcqRel);
-                        if forced || ticks.is_multiple_of(20) {
-                            let routes = cfg_bg.lock().app_routes.clone();
-                            let vmap = match eng_bg.try_lock() {
-                                Some(e) => e.virtual_endpoint_map(),
-                                None => continue,
-                            };
-                            let fresh = list_audio_sessions(&routes, &vmap);
-                            *sess_bg.lock() = fresh;
-                            sess_gen_bg.fetch_add(1, Ordering::Release);
-                            if forced {
-                                wake_ui_if_visible(&ctx_bg, &hid_bg, &min_bg);
-                            }
-                        }
-                    }
-                });
+        // Background worker 1: sessions, per-app outputs, new-app volumes and device hot-plug
+        // (slower while hidden in the tray, but never paused: apps launched then must obey the mixer)
+        let device_refresh = Arc::new(Mutex::new(None));
+        RoutingWorker {
+            config: config_arc.clone(),
+            engine: engine_arc.clone(),
+            sessions: shared_sessions.clone(),
+            sessions_gen: shared_sessions_gen.clone(),
+            device_refresh: device_refresh.clone(),
+            refresh_req: session_refresh_req.clone(),
+            engine_restart_pending: engine_restart_pending.clone(),
+            bg_busy: bg_busy.clone(),
+            quitting: quitting.clone(),
+            window_hidden: window_hidden.clone(),
+            window_minimized: window_minimized.clone(),
+            ctx: cc.egui_ctx.clone(),
+            manage_apps: !preview_mode,
         }
+        .spawn(devices.clone());
 
         let main_hwnd = Arc::new(AtomicIsize::new(find_process_main_hwnd("JIMPEE")));
         let pending_tray_actions: Arc<Mutex<Vec<TrayAction>>> = Arc::new(Mutex::new(Vec::new()));
@@ -847,6 +830,7 @@ impl JimpeeApp {
             engine_restart_pending,
             bg_busy,
             bg_result,
+            device_refresh,
             diag_bg_result,
             native_drag_busy,
             picked_sound_paths,
@@ -1398,6 +1382,10 @@ impl JimpeeApp {
     }
 
     fn poll_bg_result(&mut self) {
+        if let Some(fresh) = self.device_refresh.lock().take() {
+            self.devices = fresh.devices;
+            self.driver_status = fresh.driver_status;
+        }
         if let Some(res) = self.bg_result.lock().take() {
             if let Some(msg) = res.feedback {
                 self.driver_feedback = msg;
@@ -1443,8 +1431,8 @@ impl JimpeeApp {
             move |cfg_arc, eng_arc| match uninstall_mic_apo() {
                 Ok(msg) => {
                     let devices = list_audio_devices();
-                    let driver_status = check_driver_status();
                     let cfg = cfg_arc.lock().clone();
+                    let driver_status = check_driver_status(&cfg);
                     let mut eng = eng_arc.lock();
                     eng.update_config(cfg.clone());
                     eng.start();
@@ -1476,8 +1464,8 @@ impl JimpeeApp {
             move |cfg_arc, eng_arc| match install_virtual_drivers() {
                 Ok(msg) => {
                     let devices = list_audio_devices();
-                    let driver_status = check_driver_status();
                     let cfg = cfg_arc.lock().clone();
+                    let driver_status = check_driver_status(&cfg);
                     let mut eng = eng_arc.lock();
                     eng.update_config(cfg.clone());
                     eng.start();
@@ -1642,8 +1630,8 @@ impl JimpeeApp {
             "Refreshing audio devices...",
             move |cfg_arc, eng_arc| {
                 let devices = list_audio_devices();
-                let driver_status = check_driver_status();
                 let cfg = cfg_arc.lock().clone();
+                let driver_status = check_driver_status(&cfg);
                 let mut eng = eng_arc.lock();
                 eng.update_config(cfg.clone());
                 eng.start();
@@ -1665,6 +1653,7 @@ impl JimpeeApp {
     fn sync_audio(&mut self, ctx: &egui::Context, restart_engine: bool) {
         let cfg = self.config.lock().clone();
         if restart_engine {
+            self.driver_status = driver_status_from(&cfg, &self.devices, self.apo_status.installed);
             let eng_arc = self.engine.clone();
             let vol_sync = self.vol_sync_pending.clone();
             let req_sess = self.session_refresh_req.clone();
@@ -1806,18 +1795,21 @@ impl JimpeeApp {
         self.quitting.store(true, Ordering::Relaxed);
         // 1. Remove tray icon immediately so no ghost icon lingers in Windows taskbar
         self.tray.remove();
-        // 2. Persist latest config & active NLE sidecar immediately via serialized writer
+        // 2. Give apps placed on a virtual cable back to Windows before the engine goes silent
+        let plan = self.engine.try_lock().map(|e| e.plan()).unwrap_or_default();
+        release_apps_on_quit(&self.config, plan, self.devices.clone());
+        // 3. Persist latest config & active NLE sidecar immediately via serialized writer
         let cfg = self.config.lock().clone();
         save_config_serialized(&cfg);
         if let Some(ed) = &self.clips_ui.editor {
             let _ = save_clip_sidecar(&ed.media.path, &ed.build_sidecar());
         }
-        // 3. Stop active video preview & studio recorder so child ffmpeg processes never orphan
+        // 4. Stop active video preview & studio recorder so child ffmpeg processes never orphan
         if let Some(mut vp) = self.clip_video_player.take() {
             vp.stop();
         }
         drop(self.studio_recorder.take());
-        // 4. Signal background hotkey, soundboard, studio preview, clip recorder & WASAPI threads to stop
+        // 5. Signal background hotkey, soundboard, studio preview, clip recorder & WASAPI threads to stop
         self.soundboard.signal_stop();
         self.studio_preview.signal_stop();
         self.clip_recorder.signal_stop();
@@ -1827,7 +1819,7 @@ impl JimpeeApp {
         if let Some(eng) = self.engine.try_lock() {
             eng.signal_stop();
         }
-        // 5. Wait for replay ffmpeg child to terminate cleanly if active (up to 800ms; 35ms when replay is off)
+        // 6. Wait for replay ffmpeg child to terminate cleanly if active (up to 800ms; 35ms when replay is off)
         let t0 = Instant::now();
         while self.clip_recorder.runtime_state().running
             && t0.elapsed() < Duration::from_millis(800)
@@ -3626,39 +3618,17 @@ impl eframe::App for JimpeeApp {
                                 process_name,
                                 channel,
                             } => {
-                                let master_dev_id = {
-                                    let mut cfg = self.config.lock();
-                                    let key = process_name.to_lowercase();
-                                    if let Some(ch) = channel {
-                                        cfg.app_routes.insert(key, ch);
-                                    } else {
-                                        cfg.app_routes.remove(&key);
-                                    }
-                                    cfg.channels
-                                        .get(&ChannelId::Master)
-                                        .and_then(|c| c.device_id.clone())
-                                };
-                                let target_ep = if let Some(ch) = channel {
-                                    self.engine
-                                        .try_lock()
-                                        .and_then(|e| e.virtual_endpoint_map().get(&ch).cloned())
+                                let key = process_name.to_lowercase();
+                                if let Some(ch) = channel {
+                                    // The routing worker moves the app to the channel's output.
+                                    self.config.lock().app_routes.insert(key, ch);
                                 } else {
-                                    // Unassigning: explicitly route PID back to physical Master/default endpoint
-                                    // so Windows doesn't leave the app pinned to the old virtual cable.
-                                    master_dev_id.or_else(|| {
-                                        default_physical_render_device(&self.devices).map(|d| d.id)
-                                    })
-                                };
-                                if let Some(ep) = target_ep {
-                                    let req_sess = self.session_refresh_req.clone();
-                                    let vol_sync = self.vol_sync_pending.clone();
-                                    let _ = std::thread::Builder::new()
-                                        .name("jimpee-route-app".into())
-                                        .spawn(move || {
-                                            let _ = set_process_audio_endpoint(pid, &ep);
-                                            vol_sync.store(true, Ordering::Release);
-                                            req_sess.store(true, Ordering::Release);
-                                        });
+                                    self.config.lock().app_routes.remove(&key);
+                                    let release_to = self
+                                        .engine
+                                        .try_lock()
+                                        .and_then(|e| release_endpoint(&e.plan(), &self.devices));
+                                    release_app(self.config.clone(), pid, key, release_to);
                                 }
                                 self.sync_audio(ctx, false);
                                 self.session_refresh_req.store(true, Ordering::Release);
@@ -3744,6 +3714,7 @@ impl eframe::App for JimpeeApp {
                             eq_state,
                             ch,
                             dsp,
+                            &self.driver_status,
                             &self.meters,
                             &self.presets,
                             &preset_name,
@@ -3764,6 +3735,10 @@ impl eframe::App for JimpeeApp {
                             }
                             ChannelViewEvent::SavePreset(name) => {
                                 self.save_custom_preset(ctx, ch, name)
+                            }
+                            ChannelViewEvent::OpenSettings => {
+                                self.show_settings = true;
+                                self.show_bug_report = false;
                             }
                         }
                     }

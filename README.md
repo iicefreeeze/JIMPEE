@@ -5,6 +5,9 @@
 
 ## Key Features
 - **Multi-Channel Virtual Mixer:** `MASTER`, `GAME`, `CHAT`, `MEDIA`, `AUX`, and `MIC` strips with per-app drag-and-drop / click WASAPI routing, Windows default output device switching (`IPolicyConfig`), independent or linked output devices, and live VU metering.
+  - **Per-channel output:** Game, Chat, Media and Aux can each play on their own device (or follow Master), with or without a virtual cable. Apps are moved to their channel's output automatically and handed back to Windows when you unassign them; apps on a virtual cable are also handed back when JIMPEE quits, so nothing goes silent.
+  - **New apps & hot-plug:** apps opened later take their channel's volume within a few seconds, even with JIMPEE in the tray. The device list refreshes itself, and a saved headset is used again as soon as it reconnects.
+  - **Virtual cables:** volume, mute and ChatMix need no cable; EQ & effects on Game, Chat, Media and Aux do. Each cable serves one channel, chosen in **Settings → Audio Routing & Drivers**. With Direct Mic APO enabled, a single VB-Cable goes to Chat by default; otherwise it carries the processed mic.
 - **Real-Time ChatMix:** Smooth Game <-> Chat balance slider directly beneath `GAME` and `CHAT` with global hotkey bindings (`Ctrl+Alt+Left` / `Ctrl+Alt+Right`).
 - **Streamer Mode (Dual Mix):** Separate Personal Mix (headset) and Stream Mix (OBS/Discord) faders and mute states.
 - **10-Band Parametric EQ & Playback FX:** Interactive GPU-painted frequency response graph with draggable nodes, Peak / Shelf / Pass filters, built-in gaming & broadcast presets, local JSON presets, Smart Volume (RMS AGC), Bass Boost, Voice Clarity, and Spatial Audio (HRTF binaural virtual surround).

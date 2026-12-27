@@ -1277,7 +1277,7 @@ fn render_step_preferences(
                         events.push(SetupEvent::InstallMicApo(state.selected_mic_id.clone()));
                     }
                 }
-                if !driver_status.missing_channels.is_empty()
+                if !driver_status.virtual_drivers_detected
                     && ui
                         .add_enabled(
                             !bg_busy,

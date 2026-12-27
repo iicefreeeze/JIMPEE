@@ -1,7 +1,7 @@
 use crate::eq_widget::{render_parametric_eq, EqEvent, EqUiState};
 use crate::theme::*;
 use crate::widgets::*;
-use audio_core::{ChannelId, EqPreset, MeterSnapshot};
+use audio_core::{ChannelId, DriverStatus, EqPreset, MeterSnapshot};
 use audio_dsp::ChannelDspConfig;
 use egui::{pos2, vec2, Align, Color32, CornerRadius, Layout, Pos2, RichText, Sense, Stroke, Ui};
 
@@ -10,13 +10,57 @@ pub enum ChannelViewEvent {
     EqChanged,
     ApplyPreset(String),
     SavePreset(String),
+    OpenSettings,
 }
 
+/// Explains why EQ & effects do nothing on a channel no virtual cable feeds. Returns true when the
+/// user asks for the settings page that fixes it.
+fn inactive_effects_banner(ui: &mut Ui, channel: ChannelId, drivers: &DriverStatus) -> bool {
+    let name = channel_title(channel);
+    let advice = if drivers.virtual_drivers_detected {
+        format!("Your virtual cable is not assigned to {name}. Choose it for {name} in Settings to enable them.")
+    } else {
+        format!("They need a virtual cable. Install one in Settings, then choose {name} for it.")
+    };
+    let mut open_settings = false;
+    apple_card_frame()
+        .stroke(Stroke::new(1.0_f32, ACCENT_AMBER))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                status_dot(ui, ACCENT_AMBER, true);
+                ui.vertical(|ui| {
+                    ui.set_width((ui.available_width() - 130.0).max(160.0));
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(
+                        RichText::new(format!("EQ & effects are inactive on {name}"))
+                            .strong()
+                            .size(13.5)
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{advice} Volume, mute, ChatMix and output device already work."
+                        ))
+                        .size(11.4)
+                        .color(TEXT_SECONDARY),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    open_settings = ui.button("Open Settings").clicked();
+                });
+            });
+        });
+    open_settings
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn render_channel_dsp_view(
     ui: &mut Ui,
     eq_state: &mut EqUiState,
     channel: ChannelId,
     dsp: &mut ChannelDspConfig,
+    drivers: &DriverStatus,
     meters: &MeterSnapshot,
     presets: &[EqPreset],
     active_preset_name: &str,
@@ -38,6 +82,13 @@ pub fn render_channel_dsp_view(
                 ui.vertical(|ui| {
                     ui.set_width(max_w);
                     let two_col = max_w >= 720.0;
+
+                    if !drivers.mapped_endpoints.contains_key(&channel) {
+                        if inactive_effects_banner(ui, channel, drivers) {
+                            event = Some(ChannelViewEvent::OpenSettings);
+                        }
+                        ui.add_space(12.0);
+                    }
 
                     if let Some(eq_ev) = render_parametric_eq(
                         ui,
@@ -106,20 +157,6 @@ pub fn render_channel_dsp_view(
                                         .size(11.2)
                                         .color(TEXT_MUTED),
                                     );
-                                    if dsp.ai_noise_cancel.enabled
-                                        && !meters
-                                            .active_virtual_channels
-                                            .contains(&ChannelId::Chat)
-                                    {
-                                        ui.add_space(2.0);
-                                        ui.label(
-                                            RichText::new(
-                                                "To filter Discord incoming voices without affecting games: Settings -> Install Virtual Cable, then set Discord Output Device to CABLE Input.",
-                                            )
-                                            .size(10.8)
-                                            .color(ACCENT_AMBER),
-                                        );
-                                    }
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if apple_toggle(ui, &mut dsp.ai_noise_cancel.enabled, true)

@@ -3,8 +3,11 @@ use crate::widgets::*;
 use audio_core::{
     AudioDeviceInfo, ChannelId, DeviceFlow, DriverStatus, JimpeeConfig, MicApoStatus,
 };
-use audio_windows::{UpdateInfo, CURRENT_VERSION, GITHUB_REPO};
+use audio_windows::{
+    resolve_virtual_endpoints, UpdateInfo, CABLE_CHANNELS, CURRENT_VERSION, GITHUB_REPO,
+};
 use egui::{vec2, Align, Color32, CornerRadius, Layout, Rect, RichText, Sense, Stroke};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UpdateUiStatus {
@@ -60,6 +63,68 @@ pub enum SettingsAction {
     OpenReleasesPage,
     ToggleStartWithWindows(bool),
     OpenSetupWizard,
+}
+
+/// One virtual cable and the channel it serves. Returns true when the user changes it.
+fn cable_channel_row(
+    ui: &mut egui::Ui,
+    config: &mut JimpeeConfig,
+    in_use: &HashMap<ChannelId, AudioDeviceInfo>,
+    cable: &AudioDeviceInfo,
+) -> bool {
+    let current = CABLE_CHANNELS
+        .into_iter()
+        .find(|ch| in_use.get(ch).is_some_and(|d| d.id == cable.id));
+    let chosen = CABLE_CHANNELS.into_iter().find(|ch| {
+        config
+            .channels
+            .get(ch)
+            .is_some_and(|c| c.virtual_endpoint_id.as_deref() == Some(cable.id.as_str()))
+    });
+    let label = |ch: ChannelId| match ch {
+        ChannelId::Mic => "Mic (for Discord / OBS)",
+        _ => channel_title(ch),
+    };
+
+    let streaming = config.streamer_mode.enabled
+        && config.streamer_mode.stream_device_id.as_deref() == Some(cable.id.as_str());
+
+    let mut picked: Option<Option<ChannelId>> = None;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(truncate_end(&cable.name, 38))
+                .size(11.0)
+                .color(TEXT_SECONDARY),
+        )
+        .on_hover_text(&cable.name);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (text, color) = match current {
+                Some(ch) => (label(ch), channel_color(ch)),
+                None if streaming => ("Stream Mix output", ACCENT_BLUE),
+                None => ("Not used", TEXT_MUTED),
+            };
+            egui::ComboBox::from_id_salt(("cable_channel", &cable.id))
+                .selected_text(RichText::new(text).size(11.0).color(color))
+                .width(170.0)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(chosen.is_none(), "Automatic").clicked() {
+                        picked = Some(None);
+                    }
+                    for ch in CABLE_CHANNELS {
+                        if ui.selectable_label(chosen == Some(ch), label(ch)).clicked() {
+                            picked = Some(Some(ch));
+                        }
+                    }
+                });
+        });
+    });
+    match picked {
+        Some(channel) if channel != chosen => {
+            config.bind_virtual_endpoint(&cable.id, channel);
+            true
+        }
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -243,10 +308,10 @@ pub fn render_settings_modal(
                         );
                         help_tip(
                             ui,
-                            "Shows detected virtual audio channels used for per-app EQ and AI Noise Cancellation. JIMPEE automatically binds existing virtual endpoints without creating extra clutter.",
+                            "EQ & effects on Game, Chat, Media and Aux need a virtual cable. Each cable serves one channel: choose which one here. Apps you put on that channel are moved to the cable automatically.",
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let ok = driver_status.virtual_drivers_detected;
+                            let ok = driver_status.virtual_drivers_detected || apo_status.installed;
                             let col = if ok { ACCENT_GREEN } else { ACCENT_AMBER };
                             ui.label(
                                 RichText::new(if ok { "Ready" } else { "Setup Needed" })
@@ -262,7 +327,12 @@ pub fn render_settings_modal(
                             .color(TEXT_SECONDARY),
                     );
 
-                    if !driver_status.mapped_endpoints.is_empty() {
+                    let cables: Vec<&AudioDeviceInfo> = render_devs
+                        .iter()
+                        .copied()
+                        .filter(|d| d.is_virtual)
+                        .collect();
+                    if !cables.is_empty() {
                         ui.add_space(4.0);
                         egui::Frame::new()
                             .fill(BG_WELL)
@@ -271,26 +341,12 @@ pub fn render_settings_modal(
                             .inner_margin(egui::Margin::same(10))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                for ch in [
-                                    ChannelId::Game,
-                                    ChannelId::Chat,
-                                    ChannelId::Media,
-                                    ChannelId::Aux,
-                                    ChannelId::Mic,
-                                ] {
-                                    if let Some(name) = driver_status.mapped_endpoints.get(&ch) {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(format!("{:<6}", channel_title(ch)))
-                                                    .strong()
-                                                    .size(11.0)
-                                                    .color(channel_color(ch)),
-                                            );
-                                            ui.label(
-                                                RichText::new(name)
-                                                    .size(11.0)
-                                                    .color(TEXT_SECONDARY),
-                                            );
+                                let in_use =
+                                    resolve_virtual_endpoints(config, devices, apo_status.installed);
+                                for cable in cables {
+                                    if cable_channel_row(ui, config, &in_use, cable) {
+                                        actions.push(SettingsAction::ConfigChanged {
+                                            restart_engine: true,
                                         });
                                     }
                                 }
@@ -315,7 +371,7 @@ pub fn render_settings_modal(
                         {
                             actions.push(SettingsAction::InstallMicApo);
                         }
-                        if !driver_status.missing_channels.is_empty()
+                        if !driver_status.virtual_drivers_detected
                             && ui.button("Install Virtual Cable").clicked()
                         {
                             actions.push(SettingsAction::InstallDrivers);

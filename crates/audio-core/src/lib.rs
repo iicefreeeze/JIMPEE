@@ -134,7 +134,8 @@ mod tests {
             },
             "chatmix": 1e40,
             "clips": { "fps": 0, "buffer_seconds": 0 },
-            "app_routes": { "Discord.EXE": "chat" }
+            "app_routes": { "Discord.EXE": "chat" },
+            "app_output_pins": { "discord.exe": "cable", "stale.exe": " " }
         }"#;
         let mut cfg: JimpeeConfig = serde_json::from_str(legacy).unwrap();
         cfg.sanitize();
@@ -151,6 +152,8 @@ mod tests {
         assert_eq!(cfg.clips.buffer_seconds, 30);
         assert_eq!(cfg.app_routes.get("discord.exe"), Some(&ChannelId::Chat));
         assert!(!cfg.app_routes.contains_key("Discord.EXE"));
+        assert_eq!(cfg.app_output_pins.len(), 1);
+        assert_eq!(cfg.app_output_pins["discord.exe"], "cable");
     }
 
     #[test]

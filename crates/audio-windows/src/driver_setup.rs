@@ -1,7 +1,10 @@
 use crate::com::{program_data_dir, program_files_dir, system32_binary};
-use crate::devices::{auto_map_virtual_endpoints, list_audio_devices};
+use crate::devices::list_audio_devices;
 use crate::diagnostics::read_tail_lossy;
-use audio_core::{ChannelId, DriverStatus, MicApoStatus};
+use crate::routing::{resolve_virtual_endpoints, CABLE_CHANNELS};
+use audio_core::{
+    AudioDeviceInfo, ChannelId, DeviceFlow, DriverStatus, JimpeeConfig, MicApoStatus,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -221,56 +224,70 @@ pub fn windows_boot_unix_secs() -> u64 {
 }
 
 /// Checks currently installed Windows virtual audio endpoints and reports readiness.
-pub fn check_driver_status() -> DriverStatus {
-    let devices = list_audio_devices();
-    let mapped = auto_map_virtual_endpoints(&devices);
+pub fn check_driver_status(cfg: &JimpeeConfig) -> DriverStatus {
+    driver_status_from(
+        cfg,
+        &list_audio_devices(),
+        check_mic_apo_status(false).installed,
+    )
+}
+
+/// Describes which channels are fed by a virtual cable (EQ & effects available) for a known device list.
+pub fn driver_status_from(
+    cfg: &JimpeeConfig,
+    devices: &[AudioDeviceInfo],
+    apo_installed: bool,
+) -> DriverStatus {
+    let mapped = resolve_virtual_endpoints(cfg, devices, apo_installed);
 
     let mut mapped_endpoints = HashMap::new();
     let mut missing_channels = Vec::new();
-    let mut family = String::from("None");
-
-    for ch in [
-        ChannelId::Game,
-        ChannelId::Chat,
-        ChannelId::Media,
-        ChannelId::Aux,
-        ChannelId::Mic,
-    ] {
-        if let Some(dev) = mapped.get(&ch) {
-            mapped_endpoints.insert(ch, dev.name.clone());
-            if family == "None" {
-                let lower = dev.name.to_lowercase();
-                if lower.contains("jimpee") {
-                    family = "JIMPEE Virtual Audio Driver".into();
-                } else if lower.contains("sonar") {
-                    family = "Virtual Audio Device (Sonar-compatible)".into();
-                } else if lower.contains("vb-audio") || lower.contains("cable") {
-                    family = "VB-Audio Virtual Cable".into();
-                } else {
-                    family = "Windows Virtual Audio Adapter".into();
-                }
+    for ch in CABLE_CHANNELS {
+        match mapped.get(&ch) {
+            Some(dev) => {
+                mapped_endpoints.insert(ch, dev.name.clone());
             }
-        } else {
-            missing_channels.push(ch);
+            None => missing_channels.push(ch),
         }
     }
 
-    let virtual_drivers_detected = !mapped_endpoints.is_empty();
-    let message = if missing_channels.is_empty() {
-        format!("All 5 virtual audio channels ready ({family}).")
-    } else if virtual_drivers_detected {
-        format!(
-            "{} virtual channel(s) ready ({family}). {} channel(s) running in direct WASAPI session mode.",
-            mapped_endpoints.len(),
-            missing_channels.len()
-        )
+    let first_cable = devices
+        .iter()
+        .find(|d| d.flow == DeviceFlow::Render && d.is_virtual);
+    let family = match first_cable.map(|d| d.name.to_lowercase()) {
+        None => "None",
+        Some(n) if n.contains("jimpee") => "JIMPEE Virtual Audio Driver",
+        Some(n) if n.contains("sonar") => "Virtual Audio Device (Sonar-compatible)",
+        Some(n) if n.contains("vb-audio") || n.contains("cable") => "VB-Audio Virtual Cable",
+        Some(_) => "Windows Virtual Audio Adapter",
+    };
+
+    let (with_fx, volume_only): (Vec<ChannelId>, Vec<ChannelId>) = ChannelId::PLAYBACK_CHANNELS
+        .into_iter()
+        .partition(|ch| mapped.contains_key(ch));
+    let names = |chs: &[ChannelId]| {
+        chs.iter()
+            .map(|ch| ch.label())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let message = if first_cable.is_none() {
+        "No virtual cable detected. Volume, mute and ChatMix work on every channel; EQ & effects on Game, Chat, Media and Aux need a virtual cable.".into()
+    } else if with_fx.is_empty() {
+        "Virtual cable detected, but no playback channel uses it yet. Assign it to a channel to enable EQ & effects there.".into()
+    } else if volume_only.is_empty() {
+        format!("EQ & effects available on every channel ({family}).")
     } else {
-        "No virtual audio driver detected yet. Click 'Install Virtual Drivers' for automatic setup, or use direct WASAPI mixer mode.".into()
+        format!(
+            "EQ & effects available on: {} ({family}). Volume only: {}.",
+            names(&with_fx),
+            names(&volume_only)
+        )
     };
 
     DriverStatus {
-        virtual_drivers_detected,
-        detected_driver_family: family,
+        virtual_drivers_detected: first_cable.is_some(),
+        detected_driver_family: family.to_string(),
         mapped_endpoints,
         missing_channels,
         message,
@@ -287,11 +304,6 @@ pub fn install_virtual_drivers() -> Result<String, String> {
 
     #[cfg(windows)]
     {
-        let status = check_driver_status();
-        if status.missing_channels.is_empty() {
-            return Ok(status.message);
-        }
-
         if let Some(script) = resolve_bundled_asset(
             &["driver", "install_virtual_drivers.ps1"],
             &["driver", "install_virtual_drivers.ps1"],
