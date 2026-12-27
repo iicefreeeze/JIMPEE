@@ -252,7 +252,7 @@ impl SoundboardResampler {
     /// Returns the number of output samples written into `dst`.
     fn pop_resampled(
         &mut self,
-        sb: &MappedSoundboardIpc,
+        sb: &mut MappedSoundboardIpc,
         dst_sr: u32,
         raw_scratch: &mut [f32],
         dst: &mut [f32],
@@ -1416,7 +1416,7 @@ unsafe extern "system" fn rt_apo_process(
         }
 
         // Pop any active Soundboard frames (resampled to `rt.sample_rate`, zero allocations).
-        let sb_read = if let Some(sb) = &rt.sb_ipc {
+        let sb_read = if let Some(sb) = &mut rt.sb_ipc {
             rt.sb_resampler.pop_resampled(
                 sb,
                 rt.sample_rate,
@@ -1720,6 +1720,7 @@ pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use audio_ipc::SOUNDBOARD_LEAD_SAMPLES;
     use std::mem::ManuallyDrop;
     use windows::Win32::Media::Audio::Apo::{
         IAudioMediaType_Vtbl, APO_CONNECTION_BUFFER_TYPE_ALLOCATED, BUFFER_INVALID,
@@ -2468,26 +2469,141 @@ mod tests {
             std::env::temp_dir().join(format!("jimpee_apo_sb_resample_{}.bin", std::process::id()));
         let tmp_str = tmp.to_string_lossy().to_string();
         let prod = MappedSoundboardIpc::open_or_create_at(&tmp_str).expect("open prod");
-        let cons = MappedSoundboardIpc::open_or_create_at(&tmp_str).expect("open cons");
+        let mut cons = MappedSoundboardIpc::open_or_create_at(&tmp_str).expect("open cons");
 
-        // Push 1000 samples of +0.5 DC at 48 kHz
-        let dc = vec![0.5_f32; 1000];
-        assert_eq!(prod.push_samples(&dc), 1000);
+        // Push 60 ms of +0.5 DC at 48 kHz
+        let dc = vec![0.5_f32; SOUNDBOARD_LEAD_SAMPLES];
+        prod.push_samples(&dc);
 
         let mut resampler = SoundboardResampler::default();
         let mut raw = vec![0.0_f32; 1024];
         let mut out_96k = vec![0.0_f32; 960];
-        let n = resampler.pop_resampled(&cons, 96_000, &mut raw, &mut out_96k);
+        let n = resampler.pop_resampled(&mut cons, 96_000, &mut raw, &mut out_96k);
         assert_eq!(n, 960);
         assert!(out_96k[..900].iter().all(|&s| (s - 0.5).abs() < 1e-4));
 
         // 44.1 kHz
         prod.clear();
-        assert_eq!(prod.push_samples(&dc), 1000);
+        prod.push_samples(&dc);
         let mut out_44k = vec![0.0_f32; 441];
-        let n44 = resampler.pop_resampled(&cons, 44_100, &mut raw, &mut out_44k);
+        let n44 = resampler.pop_resampled(&mut cons, 44_100, &mut raw, &mut out_44k);
         assert_eq!(n44, 441);
         assert!(out_44k[..400].iter().all(|&s| (s - 0.5).abs() < 1e-4));
+
+        drop(cons);
+        drop(prod);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    fn sb_tmp_path(tag: &str) -> String {
+        std::env::temp_dir()
+            .join(format!("jimpee_apo_{tag}_{}.bin", std::process::id()))
+            .to_string_lossy()
+            .to_string()
+    }
+
+    fn sine_clip(len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin())
+            .collect()
+    }
+
+    /// Feeds one silent 10 ms mic buffer through `APOProcess` and appends what the app would record.
+    unsafe fn process_silent_mic_block(obj: *mut AggregatableJimpeeApo, heard: &mut Vec<f32>) {
+        let rt_iface =
+            AggregatableJimpeeApo::iface_ptr(obj, offset_of!(AggregatableJimpeeApo, vtbl_rt));
+        let mut buf = [0.0_f32; 480];
+        let in_prop = APO_CONNECTION_PROPERTY {
+            pBuffer: buf.as_mut_ptr() as usize,
+            u32ValidFrameCount: 480,
+            u32BufferFlags: BUFFER_SILENT,
+            u32Signature: 0,
+        };
+        let mut out_prop = in_prop;
+        let ins = [&in_prop as *const _];
+        let mut outs = [&mut out_prop as *mut _];
+        rt_apo_process(rt_iface, 1, ins.as_ptr(), 1, outs.as_mut_ptr());
+        heard.extend_from_slice(&buf);
+    }
+
+    /// Windows runs one APO instance per app recording the mic (JIMPEE's own meter, Discord, OBS...).
+    /// Each of them must receive the complete clip, not share it with the others.
+    #[test]
+    fn every_app_recording_the_mic_hears_the_whole_soundboard_clip() {
+        let _guard = TEST_DLL_LOCK.lock();
+        let tmp = sb_tmp_path("sb_fanout");
+        let prod = MappedSoundboardIpc::open_or_create_at(&tmp).expect("open prod");
+        let clip = sine_clip(48_000);
+
+        unsafe {
+            let apos: Vec<_> = (0..2)
+                .map(|_| {
+                    let cfg = Some(bypass_mic_config());
+                    let obj = make_locked_test_apo(48_000, 1, SampleFormat::Float32, 480, cfg);
+                    (*obj).rt.lock().sb_ipc = MappedSoundboardIpc::open_or_create_at(&tmp);
+                    obj
+                })
+                .collect();
+            let mut heard = vec![Vec::new(); apos.len()];
+
+            let mut blocks = clip.chunks(480);
+            for block in blocks.by_ref().take(SOUNDBOARD_LEAD_SAMPLES / 480) {
+                prod.push_samples(block);
+            }
+            for tick in 0..110 {
+                // The order in which Windows serves the two streams is not fixed.
+                for i in [tick % 2, (tick + 1) % 2] {
+                    process_silent_mic_block(apos[i], &mut heard[i]);
+                }
+                if let Some(block) = blocks.next() {
+                    prod.push_samples(block);
+                }
+            }
+
+            for (i, h) in heard.iter().enumerate() {
+                let wrong = clip
+                    .iter()
+                    .zip(h)
+                    .filter(|(a, b)| (*a - *b).abs() > 1e-4)
+                    .count();
+                assert_eq!(wrong, 0, "app {i}: {wrong}/48000 samples lost or displaced");
+            }
+            for obj in apos {
+                AggregatableJimpeeApo::non_delegating_release(obj);
+            }
+        }
+        drop(prod);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// A mic running at 44.1 kHz must get a smooth clip: no sample dropped or zeroed between buffers.
+    #[test]
+    fn soundboard_stays_smooth_on_a_44k1_mic() {
+        let tmp = sb_tmp_path("sb_44k1");
+        let prod = MappedSoundboardIpc::open_or_create_at(&tmp).expect("open prod");
+        let mut cons = MappedSoundboardIpc::open_or_create_at(&tmp).expect("open cons");
+        let clip = sine_clip(96_000);
+
+        let mut resampler = SoundboardResampler::default();
+        let mut raw = vec![0.0_f32; calc_sb_raw_capacity(441, 44_100)];
+        let mut heard = Vec::new();
+        let mut blocks = clip.chunks(480);
+        for block in blocks.by_ref().take(SOUNDBOARD_LEAD_SAMPLES / 480) {
+            prod.push_samples(block);
+        }
+        for block in blocks {
+            let mut out = [0.0_f32; 441];
+            resampler.pop_resampled(&mut cons, 44_100, &mut raw, &mut out);
+            heard.extend_from_slice(&out);
+            prod.push_samples(block);
+        }
+
+        // A 440 Hz sine at 0.5 moves by at most 0.0314 per sample at 44.1 kHz.
+        let jumps = heard
+            .windows(2)
+            .filter(|w| (w[1] - w[0]).abs() > 0.033)
+            .count();
+        assert_eq!(jumps, 0, "{jumps} clicks in {} samples", heard.len());
 
         drop(cons);
         drop(prod);

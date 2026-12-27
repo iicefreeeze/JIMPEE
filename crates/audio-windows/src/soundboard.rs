@@ -1,7 +1,7 @@
 use crate::com::ComGuard;
 use crate::studio::StaComGuard;
 use audio_core::{SoundClip, SoundboardConfig};
-use audio_ipc::MappedSoundboardIpc;
+use audio_ipc::{MappedSoundboardIpc, SOUNDBOARD_LEAD_SAMPLES};
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -20,6 +20,10 @@ use symphonia::core::probe::Hint;
 
 const TARGET_SAMPLE_RATE: u32 = 48_000;
 const BLOCK_FRAMES: usize = 480; // 10 ms @ 48 kHz
+const BLOCK_DURATION: Duration = Duration::from_millis(10);
+/// Listeners always have this much audio waiting, so a late wakeup of this thread is never heard.
+const LEAD: Duration =
+    Duration::from_millis((SOUNDBOARD_LEAD_SAMPLES * 1_000 / TARGET_SAMPLE_RATE as usize) as u64);
 const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
 
 const MIN_DECODE_SAMPLE_RATE: u32 = 8_000;
@@ -836,6 +840,30 @@ impl Drop for LocalMonitorOut {
     }
 }
 
+/// Paces 10 ms blocks on the clock while keeping `LEAD` of audio queued ahead of the listeners.
+struct BlockPacer {
+    /// When the listeners will have played everything handed out so far.
+    drained_at: Instant,
+}
+
+impl BlockPacer {
+    /// Time left before another block is needed; zero when one is due now.
+    fn wait(&mut self, now: Instant) -> Duration {
+        // They ran dry (new clip, or this thread was stalled): rebuild the whole lead from now.
+        self.drained_at = self.drained_at.max(now);
+        (self.drained_at + BLOCK_DURATION).saturating_duration_since(now + LEAD)
+    }
+
+    fn block_sent(&mut self) {
+        self.drained_at += BLOCK_DURATION;
+    }
+
+    /// The listeners were told to drop what they had queued.
+    fn restart(&mut self, now: Instant) {
+        self.drained_at = now;
+    }
+}
+
 fn run_soundboard_loop(
     state: Arc<Mutex<SharedState>>,
     sb_ipc: Option<Arc<MappedSoundboardIpc>>,
@@ -848,116 +876,61 @@ fn run_soundboard_loop(
     #[cfg(windows)]
     let mut monitor_out: Option<LocalMonitorOut> = None;
     let mut idle_ticks = 0u32;
-    let mut next_tick: Option<Instant> = None;
+    let mut pacer = BlockPacer {
+        drained_at: Instant::now(),
+    };
 
     while !stop.load(Ordering::Relaxed) {
-        let now = Instant::now();
-        let target_tick = next_tick.unwrap_or(now);
-        if now < target_tick {
-            let rem = target_tick - now;
-            thread::sleep(rem.min(Duration::from_millis(5)));
+        let wait = pacer.wait(Instant::now());
+        if !wait.is_zero() {
+            thread::sleep(wait.min(Duration::from_millis(5)));
             continue;
         }
 
-        let mut produced_any = false;
-        let mut cursor_tick = target_tick;
+        let (has_audio, mic_gain, mon_enabled, mon_gain, mon_dev_id, was_cleared) = {
+            let mut st = state.lock();
+            let cleared = st.clear_ipc_requested;
+            st.clear_ipc_requested = false;
 
-        // Drift-free accumulator: catch up to 4x10ms blocks per wakeup so Windows' 15.6ms timer tick never slows down or stutters audio
-        for _ in 0..4 {
-            if cursor_tick > now {
-                break;
-            }
-
-            let (has_audio, mic_gain, mon_enabled, mon_gain, mon_dev_id, was_cleared) = {
-                let mut st = state.lock();
-                let cleared = st.clear_ipc_requested;
-                st.clear_ipc_requested = false;
-
-                if st.voices.is_empty() {
-                    (
-                        false,
-                        st.mic_volume,
-                        st.monitor_enabled,
-                        st.monitor_volume,
-                        st.monitor_device_id.clone(),
-                        cleared,
-                    )
-                } else {
-                    raw_mix.fill(0.0);
-                    for v in &mut st.voices {
-                        let rem = v.samples.len().saturating_sub(v.cursor);
-                        let n = rem.min(BLOCK_FRAMES);
-                        for (dst, &src) in raw_mix[..n]
-                            .iter_mut()
-                            .zip(&v.samples[v.cursor..v.cursor + n])
-                        {
-                            *dst += src * v.clip_volume;
-                        }
-                        v.cursor += n;
+            let has_audio = !st.voices.is_empty();
+            if has_audio {
+                raw_mix.fill(0.0);
+                for v in &mut st.voices {
+                    let rem = v.samples.len().saturating_sub(v.cursor);
+                    let n = rem.min(BLOCK_FRAMES);
+                    for (dst, &src) in raw_mix[..n]
+                        .iter_mut()
+                        .zip(&v.samples[v.cursor..v.cursor + n])
+                    {
+                        *dst += src * v.clip_volume;
                     }
-                    st.voices.retain(|v| v.cursor < v.samples.len());
-                    (
-                        true,
-                        st.mic_volume,
-                        st.monitor_enabled,
-                        st.monitor_volume,
-                        st.monitor_device_id.clone(),
-                        cleared,
-                    )
+                    v.cursor += n;
                 }
-            };
-
-            // Sole-producer IPC clear: prevents cross-thread races between clear() and push_samples()
-            if was_cleared {
-                if let Some(ipc) = &sb_ipc {
-                    ipc.clear();
-                }
-                #[cfg(windows)]
-                {
-                    monitor_out = None;
-                }
+                st.voices.retain(|v| v.cursor < v.samples.len());
             }
+            (
+                has_audio,
+                st.mic_volume,
+                st.monitor_enabled,
+                st.monitor_volume,
+                st.monitor_device_id.clone(),
+                cleared,
+            )
+        };
 
-            if !has_audio {
-                break;
-            }
-
-            produced_any = true;
-            idle_ticks = 0;
-            cursor_tick += Duration::from_millis(10);
-
-            // 1. Push POST-AI-NC / POST-GATE audio straight into jimpee_apo.dll (Discord/OBS/Games)
+        // Sole-producer IPC clear: prevents cross-thread races between clear() and push_samples()
+        if was_cleared {
             if let Some(ipc) = &sb_ipc {
-                for (dst, &s) in mic_buf.iter_mut().zip(&raw_mix) {
-                    *dst = soft_limit_sample(s * mic_gain);
-                }
-                ipc.push_samples(&mic_buf);
+                ipc.clear();
             }
-
-            // 2. Optional local headphone monitor so user hears the soundboard clip live
             #[cfg(windows)]
-            if mon_enabled && mon_gain > 0.001 {
-                let need_reopen = match &monitor_out {
-                    Some(m) => m.device_id != mon_dev_id,
-                    None => true,
-                };
-                if need_reopen {
-                    monitor_out = LocalMonitorOut::open(mon_dev_id.as_deref());
-                }
-                if let Some(m) = &mut monitor_out {
-                    if !m.write_mono_to_stereo(&raw_mix, mon_gain) {
-                        monitor_out = None;
-                    }
-                }
-            } else {
+            {
                 monitor_out = None;
             }
-            #[cfg(not(windows))]
-            let _ = (mon_enabled, mon_gain, mon_dev_id);
+            pacer.restart(Instant::now());
         }
 
-        if !produced_any {
-            next_tick = None;
+        if !has_audio {
             #[cfg(windows)]
             if let Some(m) = &mut monitor_out {
                 if !m.flush_residual() {
@@ -973,14 +946,44 @@ fn run_soundboard_loop(
                 }
             }
             thread::sleep(Duration::from_millis(20));
-        } else {
-            next_tick = Some(if cursor_tick + Duration::from_millis(50) < now {
-                now + Duration::from_millis(10)
-            } else {
-                cursor_tick
-            });
-            thread::sleep(Duration::from_millis(4));
+            continue;
         }
+        idle_ticks = 0;
+
+        // Opening the headphones can take longer than `LEAD`: do it before the mic gets its first
+        // block, otherwise the start of the clip is cut on Discord.
+        #[cfg(windows)]
+        if mon_enabled && mon_gain > 0.001 {
+            let need_reopen = match &monitor_out {
+                Some(m) => m.device_id != mon_dev_id,
+                None => true,
+            };
+            if need_reopen {
+                monitor_out = LocalMonitorOut::open(mon_dev_id.as_deref());
+            }
+        } else {
+            monitor_out = None;
+        }
+        #[cfg(not(windows))]
+        let _ = (mon_enabled, mon_gain, mon_dev_id);
+
+        // 1. Push POST-AI-NC / POST-GATE audio straight into jimpee_apo.dll (Discord/OBS/Games)
+        if let Some(ipc) = &sb_ipc {
+            for (dst, &s) in mic_buf.iter_mut().zip(&raw_mix) {
+                *dst = soft_limit_sample(s * mic_gain);
+            }
+            ipc.push_samples(&mic_buf);
+        }
+
+        // 2. Optional local headphone monitor so user hears the soundboard clip live
+        #[cfg(windows)]
+        if let Some(m) = &mut monitor_out {
+            if !m.write_mono_to_stereo(&raw_mix, mon_gain) {
+                monitor_out = None;
+            }
+        }
+
+        pacer.block_sent();
     }
 
     if let Some(ipc) = &sb_ipc {
@@ -1119,6 +1122,50 @@ mod tests {
             assert!(y.abs() > 0.85 && y.abs() <= 0.981, "x={x} -> y={y}");
             assert_eq!(y.signum(), x.signum());
         }
+    }
+
+    /// Blocks handed out at `now`, like the soundboard loop does.
+    fn blocks_due(pacer: &mut BlockPacer, now: Instant) -> usize {
+        let mut n = 0;
+        while pacer.wait(now).is_zero() {
+            pacer.block_sent();
+            n += 1;
+        }
+        n
+    }
+
+    #[test]
+    fn pacer_gives_a_lead_then_follows_the_clock() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut pacer = BlockPacer { drained_at: t0 };
+
+        assert_eq!(blocks_due(&mut pacer, ms(0)), 6);
+        assert_eq!(blocks_due(&mut pacer, ms(9)), 0);
+        assert_eq!(blocks_due(&mut pacer, ms(10)), 1);
+        // A wakeup 35 ms late is caught up entirely: the 60 ms lead hid it.
+        assert_eq!(blocks_due(&mut pacer, ms(45)), 3);
+        assert_eq!(blocks_due(&mut pacer, ms(50)), 1);
+        // Over one minute the pace is exactly real time.
+        let total: usize = (6..=6_005)
+            .map(|i| blocks_due(&mut pacer, ms(i * 10)))
+            .sum();
+        assert_eq!(total, 6_000);
+    }
+
+    #[test]
+    fn pacer_rebuilds_only_the_lead_after_a_stall_or_a_stop() {
+        let t0 = Instant::now();
+        let mut pacer = BlockPacer { drained_at: t0 };
+        blocks_due(&mut pacer, t0);
+
+        // Stalled for 300 ms: the clip resumes where it was, without a burst of 30 blocks.
+        let later = t0 + Duration::from_millis(300);
+        assert_eq!(blocks_due(&mut pacer, later), 6);
+
+        // "Stop" flushed the queue: the next clip gets a full lead right away.
+        pacer.restart(later);
+        assert_eq!(blocks_due(&mut pacer, later), 6);
     }
 
     #[test]

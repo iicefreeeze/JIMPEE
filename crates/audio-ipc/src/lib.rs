@@ -1100,13 +1100,23 @@ pub const SOUNDBOARD_IPC_PATH: &str = r"C:\ProgramData\JIMPEE\soundboard_ipc.bin
 pub const SOUNDBOARD_RING_CAP: usize = 16_384; // ~341 ms @ 48 kHz mono (power of 2)
 const SOUNDBOARD_RING_MASK: usize = SOUNDBOARD_RING_CAP - 1;
 const SOUNDBOARD_READY_FRESHNESS: Duration = Duration::from_secs(3);
+/// How far ahead of real time the producer writes (60 ms), so a late wakeup is never heard.
+pub const SOUNDBOARD_LEAD_SAMPLES: usize = 2_880;
+/// Audio a listener waits for before it starts, or restarts after running dry (40 ms).
+const SOUNDBOARD_START_SAMPLES: usize = 1_920;
+/// A listener further behind than this (200 ms) was paused: it drops the old audio and rejoins live.
+const SOUNDBOARD_MAX_LAG_SAMPLES: usize = 9_600;
+/// `apo_reader_rev` of the first `jimpee_apo.dll` whose instances each follow the ring on their own.
+const SOUNDBOARD_READER_REV: u32 = 1;
 
-/// Fixed-layout lock-free SPSC mono 48 kHz ring buffer shared between `jimpee.exe` and `jimpee_apo.dll`.
+/// Fixed-layout lock-free mono 48 kHz broadcast ring shared between `jimpee.exe` and `jimpee_apo.dll`.
 /// Mixed POST-AI-NC & POST-GATE inside `jimpee_apo.dll` so soundboard clips stay 100% crisp.
 ///
-/// Strict single-writer ownership per atomic cursor:
+/// One producer, any number of listeners: Windows runs one APO instance per app recording the mic
+/// (JIMPEE itself, Discord, OBS...). Each listener keeps its own position in `SoundboardReader`, so
+/// they all hear the whole clip. The producer paces itself on the clock and never waits for them.
 /// - Producer (`jimpee.exe`) exclusively writes `write_pos`, `active_flag`, `clear_gen`, `flush_pos`.
-/// - Consumer (`jimpee_apo.dll`) exclusively writes `read_pos` and `apo_sb_ready`.
+/// - Listeners (`jimpee_apo.dll`) only write `read_pos`, `apo_sb_ready` and `apo_reader_rev`.
 #[repr(C)]
 pub struct SharedSoundboardIpc {
     pub magic: AtomicU32,
@@ -1114,14 +1124,16 @@ pub struct SharedSoundboardIpc {
     pub sample_rate: AtomicU32,
     pub active_flag: AtomicU32,
     pub write_pos: AtomicU64,
+    /// Position of the last listener served. Only read by `jimpee.exe` 0.2.2 and older.
     pub read_pos: AtomicU64,
     /// Producer-owned monotonic generation incremented on `clear()`.
     pub clear_gen: AtomicU64,
     /// Producer-owned target write position captured at `clear()`, consumed by `pop_samples()`.
     pub flush_pos: AtomicU64,
-    /// Consumer-owned monotonic counter incremented on every `pop_samples()` call.
+    /// Monotonic counter incremented by listeners on every `pop_samples()` call.
     pub apo_sb_ready: AtomicU32,
-    pub _reserved: AtomicU32,
+    /// `SOUNDBOARD_READER_REV` of the running `jimpee_apo.dll` (0 up to version 0.2.2).
+    pub apo_reader_rev: AtomicU32,
     pub samples: [AtomicU32; SOUNDBOARD_RING_CAP],
 }
 
@@ -1135,6 +1147,24 @@ struct ReadyTracker {
     last_advance: Option<Instant>,
 }
 
+/// One listener's private position in the soundboard ring.
+struct SoundboardReader {
+    cursor: u64,
+    clear_gen: u64,
+    /// False until enough audio is buffered to play without holes.
+    playing: bool,
+    /// Samples of silence returned while waiting for that audio.
+    waited: usize,
+}
+
+impl SoundboardReader {
+    fn jump_to(&mut self, pos: u64) {
+        self.cursor = pos;
+        self.playing = false;
+        self.waited = 0;
+    }
+}
+
 pub struct MappedSoundboardIpc {
     #[cfg(windows)]
     file_handle: windows::Win32::Foundation::HANDLE,
@@ -1144,8 +1174,8 @@ pub struct MappedSoundboardIpc {
     /// Serializes host-side `push_samples` and `clear` across UI/decode/soundboard threads.
     /// Never acquired inside `pop_samples()` (APO RT thread).
     producer_lock: Mutex<()>,
-    /// Consumer-local last observed `clear_gen`.
-    last_clear_gen: AtomicU64,
+    /// Listener state of this handle, private to it (`pop_samples` takes `&mut self`).
+    reader: SoundboardReader,
     /// Host-side freshness tracker for `is_apo_soundboard_ready()`.
     ready_tracker: Mutex<ReadyTracker>,
 }
@@ -1184,7 +1214,7 @@ impl MappedSoundboardIpc {
                     shm.clear_gen.store(0, Ordering::Relaxed);
                     shm.flush_pos.store(0, Ordering::Relaxed);
                     shm.apo_sb_ready.store(0, Ordering::Relaxed);
-                    shm._reserved.store(0, Ordering::Relaxed);
+                    shm.apo_reader_rev.store(0, Ordering::Relaxed);
                 },
             );
 
@@ -1196,7 +1226,13 @@ impl MappedSoundboardIpc {
                 mapping_handle: mapped.mapping_handle,
                 ptr,
                 producer_lock: Mutex::new(()),
-                last_clear_gen: AtomicU64::new(initial_clear_gen),
+                // Join live: whatever was written before this handle existed is old audio.
+                reader: SoundboardReader {
+                    cursor: shm.write_pos.load(Ordering::Acquire),
+                    clear_gen: initial_clear_gen,
+                    playing: false,
+                    waited: 0,
+                },
                 ready_tracker: Mutex::new(ReadyTracker {
                     last_seen: initial_ready,
                     last_advance: None,
@@ -1223,41 +1259,26 @@ impl MappedSoundboardIpc {
         }
     }
 
-    /// Producer (`jimpee.exe`): pushes mono 48 kHz f32 samples into the ring buffer.
-    /// Returns number of samples written.
-    pub fn push_samples(&self, samples: &[f32]) -> usize {
+    /// Producer (`jimpee.exe`): appends mono 48 kHz samples for every listener.
+    /// The caller paces itself, staying `SOUNDBOARD_LEAD_SAMPLES` ahead of real time.
+    pub fn push_samples(&self, samples: &[f32]) {
         if samples.is_empty() {
-            return 0;
+            return;
         }
         let _guard = self.producer_lock.lock().unwrap_or_else(|e| e.into_inner());
         let shm = self.inner();
         let w = shm.write_pos.load(Ordering::Relaxed);
-        let r = shm.read_pos.load(Ordering::Acquire);
-        let used_u64 = w.wrapping_sub(r);
-        if used_u64 > SOUNDBOARD_RING_CAP as u64 {
-            // Corrupted cursor state; wait for consumer to snap read_pos to write_pos.
-            return 0;
-        }
-        let used = used_u64 as usize;
-        // Keep latency tight: never buffer more than ~120 ms (5760 samples)
-        let max_buf = 5_760usize.min(SOUNDBOARD_RING_CAP);
-        let free = max_buf.saturating_sub(used);
-        let to_write = samples.len().min(free);
-        if to_write == 0 {
-            return 0;
-        }
-        for (i, &s) in samples[..to_write].iter().enumerate() {
+        for (i, &s) in samples.iter().enumerate() {
             let idx = (w.wrapping_add(i as u64) as usize) & SOUNDBOARD_RING_MASK;
             shm.samples[idx].store(sanitize_sample(s).to_bits(), Ordering::Relaxed);
         }
         shm.write_pos
-            .store(w.wrapping_add(to_write as u64), Ordering::Release);
+            .store(w.wrapping_add(samples.len() as u64), Ordering::Release);
         shm.active_flag.store(1, Ordering::Release);
-        to_write
     }
 
     /// Producer (`jimpee.exe`): immediately requests flush/stop of buffered soundboard audio.
-    /// Never writes `read_pos` (consumer-owned), preserving strict SPSC soundness.
+    /// Each listener skips to `flush_pos` on its next `pop_samples()`.
     pub fn clear(&self) {
         let _guard = self.producer_lock.lock().unwrap_or_else(|e| e.into_inner());
         let shm = self.inner();
@@ -1268,7 +1289,8 @@ impl MappedSoundboardIpc {
     }
 
     /// Producer (`jimpee.exe`): returns true only when `jimpee_apo.dll` has actively advanced its
-    /// soundboard heartbeat recently (immune to stale on-disk values after uninstall/reboot).
+    /// soundboard heartbeat recently (immune to stale on-disk values after uninstall/reboot) and is
+    /// recent enough to give every app the whole clip. Older DLLs must be updated.
     pub fn is_apo_soundboard_ready(&self) -> bool {
         let cur = self.inner().apo_sb_ready.load(Ordering::Acquire);
         let mut tracker = self.ready_tracker.lock().unwrap_or_else(|e| e.into_inner());
@@ -1276,62 +1298,68 @@ impl MappedSoundboardIpc {
             tracker.last_seen = cur;
             tracker.last_advance = Some(Instant::now());
         }
-        tracker
+        let fresh = tracker
             .last_advance
-            .is_some_and(|t| t.elapsed() < SOUNDBOARD_READY_FRESHNESS)
+            .is_some_and(|t| t.elapsed() < SOUNDBOARD_READY_FRESHNESS);
+        fresh && self.inner().apo_reader_rev.load(Ordering::Acquire) >= SOUNDBOARD_READER_REV
     }
 
-    /// Consumer (`jimpee_apo.dll` inside `APOProcess`): advances soundboard readiness heartbeat
-    /// and pops up to `dst.len()` sanitized samples (zero allocations, lock-free).
+    /// Listener (`jimpee_apo.dll` inside `APOProcess`): advances the readiness heartbeat and copies
+    /// the next samples of this handle's own position into `dst`, zero-filling the rest.
+    /// Returns the number of samples copied (zero allocations, lock-free).
     #[inline]
-    pub fn pop_samples(&self, dst: &mut [f32]) -> usize {
-        let shm = self.inner();
+    pub fn pop_samples(&mut self, dst: &mut [f32]) -> usize {
+        // SAFETY: same as `inner()`, spelled out so that `self.reader` can be borrowed mutably.
+        let shm = unsafe { &*self.ptr };
+        let reader = &mut self.reader;
+        shm.apo_reader_rev
+            .store(SOUNDBOARD_READER_REV, Ordering::Relaxed);
         shm.apo_sb_ready.fetch_add(1, Ordering::Release);
+        dst.fill(0.0);
 
-        let mut cur_r = shm.read_pos.load(Ordering::Relaxed);
-
-        // Apply any pending producer clear/flush by advancing consumer-owned read_pos.
-        let cur_clear_gen = shm.clear_gen.load(Ordering::Acquire);
-        if cur_clear_gen != self.last_clear_gen.load(Ordering::Relaxed) {
-            let fp = shm.flush_pos.load(Ordering::Acquire);
-            self.last_clear_gen.store(cur_clear_gen, Ordering::Relaxed);
-            // Advance cur_r to fp if fp is ahead of cur_r (mod 2^64).
-            if fp.wrapping_sub(cur_r) <= (1u64 << 62) {
-                cur_r = fp;
-                shm.read_pos.store(cur_r, Ordering::Release);
+        let clear_gen = shm.clear_gen.load(Ordering::Acquire);
+        if clear_gen != reader.clear_gen {
+            reader.clear_gen = clear_gen;
+            let flush_pos = shm.flush_pos.load(Ordering::Acquire);
+            // Skip forward only (mod 2^64).
+            if flush_pos.wrapping_sub(reader.cursor) <= (1u64 << 62) {
+                reader.jump_to(flush_pos);
             }
         }
 
-        if shm.active_flag.load(Ordering::Acquire) == 0 {
-            return 0;
-        }
-
         let w = shm.write_pos.load(Ordering::Acquire);
-        let avail_u64 = w.wrapping_sub(cur_r);
-        if avail_u64 == 0 {
+        let lag = w.wrapping_sub(reader.cursor);
+        if lag > SOUNDBOARD_MAX_LAG_SAMPLES as u64 {
+            // Paused stream or corrupted cursors: rejoin live.
+            reader.jump_to(w);
             return 0;
         }
-        if avail_u64 > SOUNDBOARD_RING_CAP as u64 {
-            // Corrupted or out-of-range cursors: snap cleanly to write_pos.
-            shm.read_pos.store(w, Ordering::Release);
+        let avail = lag as usize;
+        if avail == 0 {
+            reader.jump_to(w);
             return 0;
         }
 
-        let mut avail = avail_u64 as usize;
-        // If backlog drifted too far ahead, catch up cleanly to keep latency < 40 ms.
-        if avail > 3_840 {
-            let skip = avail - 1_920;
-            cur_r = cur_r.wrapping_add(skip as u64);
-            avail -= skip;
+        // Starting on the very first block would leave no margin, and the next late block would be
+        // heard as a crackle. The wait is bounded so that clips shorter than the margin still play.
+        if !reader.playing {
+            if avail < SOUNDBOARD_START_SAMPLES && reader.waited < SOUNDBOARD_START_SAMPLES {
+                reader.waited += dst.len();
+                return 0;
+            }
+            reader.playing = true;
         }
+
         let n = dst.len().min(avail);
         for (i, slot) in dst[..n].iter_mut().enumerate() {
-            let idx = (cur_r.wrapping_add(i as u64) as usize) & SOUNDBOARD_RING_MASK;
+            let idx = (reader.cursor.wrapping_add(i as u64) as usize) & SOUNDBOARD_RING_MASK;
             *slot = sanitize_sample(f32::from_bits(shm.samples[idx].load(Ordering::Relaxed)));
         }
-        dst[n..].fill(0.0);
-        shm.read_pos
-            .store(cur_r.wrapping_add(n as u64), Ordering::Release);
+        reader.cursor = reader.cursor.wrapping_add(n as u64);
+        if n < dst.len() {
+            reader.jump_to(reader.cursor);
+        }
+        shm.read_pos.store(reader.cursor, Ordering::Release);
         n
     }
 }
@@ -1535,11 +1563,12 @@ mod tests {
         let tmp_str = tmp.to_string_lossy().to_string();
 
         let prod = MappedSoundboardIpc::open_or_create_at(&tmp_str).expect("open producer");
-        let cons = MappedSoundboardIpc::open_or_create_at(&tmp_str).expect("open consumer");
+        let mut cons = MappedSoundboardIpc::open_or_create_at(&tmp_str).expect("open consumer");
         assert!(!prod.is_apo_soundboard_ready());
 
-        let input: Vec<f32> = (0..480).map(|i| ((i as f32) / 480.0) * 0.5).collect();
-        assert_eq!(prod.push_samples(&input), 480);
+        let len = SOUNDBOARD_LEAD_SAMPLES;
+        let input: Vec<f32> = (0..len).map(|i| i as f32 / len as f32 * 0.5).collect();
+        prod.push_samples(&input);
 
         let mut out = vec![0.0_f32; 480];
         let popped = cons.pop_samples(&mut out);
@@ -1550,16 +1579,16 @@ mod tests {
         }
 
         // Push then clear -> consumer should read 0
-        assert_eq!(prod.push_samples(&input), 480);
+        prod.push_samples(&input);
         prod.clear();
         assert_eq!(cons.pop_samples(&mut out), 0);
 
         // Push old clip, clear, immediately push new clip before consumer pops -> consumer gets ONLY new clip!
-        let old_clip = vec![0.25_f32; 480];
-        let new_clip = vec![0.75_f32; 480];
-        assert_eq!(prod.push_samples(&old_clip), 480);
+        let old_clip = vec![0.25_f32; len];
+        let new_clip = vec![0.75_f32; len];
+        prod.push_samples(&old_clip);
         prod.clear();
-        assert_eq!(prod.push_samples(&new_clip), 480);
+        prod.push_samples(&new_clip);
         assert_eq!(cons.pop_samples(&mut out), 480);
         assert!(out.iter().all(|&s| (s - 0.75).abs() < 1e-6));
 
@@ -1574,19 +1603,19 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn soundboard_spsc_multithreaded_push_clear_pop_stress() {
+    fn soundboard_multithreaded_push_clear_pop_stress() {
         let tmp = unique_tmp_path("sb_stress");
         let tmp_str = tmp.to_string_lossy().to_string();
 
         let prod = Arc::new(MappedSoundboardIpc::open_or_create_at(&tmp_str).expect("open prod"));
-        let cons = Arc::new(MappedSoundboardIpc::open_or_create_at(&tmp_str).expect("open cons"));
+        let mut cons = MappedSoundboardIpc::open_or_create_at(&tmp_str).expect("open cons");
         let stop = Arc::new(AtomicBool::new(false));
 
         let p1 = prod.clone();
         let pusher = std::thread::spawn(move || {
             let buf = [0.4_f32; 480];
             for _ in 0..1_500 {
-                let _ = p1.push_samples(&buf);
+                p1.push_samples(&buf);
                 std::thread::yield_now();
             }
         });
@@ -1600,19 +1629,18 @@ mod tests {
             }
         });
 
-        let c = cons.clone();
         let stop_r = stop.clone();
         let consumer = std::thread::spawn(move || {
             let mut out = [0.0_f32; 480];
             let mut prev_read_pos = 0u64;
             let mut pops = 0usize;
             while !stop_r.load(Ordering::Acquire) {
-                let n = c.pop_samples(&mut out);
-                let cur_r = c.inner().read_pos.load(Ordering::Acquire);
-                // read_pos must NEVER move backwards!
+                let n = cons.pop_samples(&mut out);
+                let cur_r = cons.reader.cursor;
+                // A listener must NEVER move backwards!
                 assert!(
                     cur_r.wrapping_sub(prev_read_pos) <= (1u64 << 62),
-                    "read_pos went backwards: {prev_read_pos} -> {cur_r}"
+                    "cursor went backwards: {prev_read_pos} -> {cur_r}"
                 );
                 prev_read_pos = cur_r;
                 for &s in &out[..n] {
@@ -1629,8 +1657,110 @@ mod tests {
         let pops = consumer.join().expect("consumer");
         assert!(pops > 0);
 
-        drop(cons);
         drop(prod);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// Two listeners (Discord and JIMPEE's own meter, say) polling at their own pace.
+    #[cfg(windows)]
+    #[test]
+    fn soundboard_listeners_do_not_steal_samples_from_each_other() {
+        let tmp = unique_tmp_path("sb_fanout");
+        let tmp_str = tmp.to_string_lossy().to_string();
+        let open = || MappedSoundboardIpc::open_or_create_at(&tmp_str).expect("open map");
+        let (prod, mut a, mut b) = (open(), open(), open());
+
+        let clip: Vec<f32> = (0..SOUNDBOARD_LEAD_SAMPLES)
+            .map(|i| i as f32 / SOUNDBOARD_LEAD_SAMPLES as f32)
+            .collect();
+        prod.push_samples(&clip);
+
+        let mut heard_a = vec![0.0_f32; SOUNDBOARD_LEAD_SAMPLES];
+        for chunk in heard_a.chunks_mut(480) {
+            assert_eq!(a.pop_samples(chunk), 480);
+        }
+        let mut heard_b = vec![0.0_f32; SOUNDBOARD_LEAD_SAMPLES];
+        for chunk in heard_b.chunks_mut(160) {
+            assert_eq!(b.pop_samples(chunk), 160);
+        }
+        assert_eq!(heard_a, clip);
+        assert_eq!(heard_b, clip);
+
+        drop((prod, a, b));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn soundboard_listener_buffers_before_playing_but_still_plays_short_clips() {
+        let tmp = unique_tmp_path("sb_start");
+        let tmp_str = tmp.to_string_lossy().to_string();
+        let open = || MappedSoundboardIpc::open_or_create_at(&tmp_str).expect("open map");
+        let (prod, mut cons) = (open(), open());
+        let mut out = [0.0_f32; 480];
+
+        // One 10 ms block is not enough margin to start on...
+        prod.push_samples(&[0.5; 480]);
+        for _ in 0..SOUNDBOARD_START_SAMPLES / 480 {
+            assert_eq!(cons.pop_samples(&mut out), 0);
+            assert!(out.iter().all(|&s| s == 0.0));
+        }
+        // ...but when nothing follows, it is the whole clip and must be heard.
+        assert_eq!(cons.pop_samples(&mut out), 480);
+        assert!(out.iter().all(|&s| s == 0.5));
+        assert_eq!(cons.pop_samples(&mut out), 0);
+
+        // The next clip starts at once when the producer gives its usual lead.
+        prod.push_samples(&[0.25; SOUNDBOARD_LEAD_SAMPLES]);
+        assert_eq!(cons.pop_samples(&mut out), 480);
+        assert!(out.iter().all(|&s| s == 0.25));
+
+        drop((prod, cons));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn soundboard_listener_joins_live_and_drops_audio_missed_while_paused() {
+        let tmp = unique_tmp_path("sb_live");
+        let tmp_str = tmp.to_string_lossy().to_string();
+        let open = || MappedSoundboardIpc::open_or_create_at(&tmp_str).expect("open map");
+        let prod = open();
+        let mut out = [0.0_f32; 480];
+
+        // Audio written before the app opened the mic is never replayed.
+        prod.push_samples(&[0.5; SOUNDBOARD_LEAD_SAMPLES]);
+        let mut cons = open();
+        assert_eq!(cons.pop_samples(&mut out), 0);
+
+        // Neither is what went by while its stream was paused.
+        for _ in 0..40 {
+            prod.push_samples(&[0.5; 480]);
+        }
+        assert_eq!(cons.pop_samples(&mut out), 0);
+        prod.push_samples(&[0.25; SOUNDBOARD_LEAD_SAMPLES]);
+        assert_eq!(cons.pop_samples(&mut out), 480);
+        assert!(out.iter().all(|&s| s == 0.25));
+
+        drop((prod, cons));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// `jimpee_apo.dll` 0.2.2 and older beats too, but shares one position between all apps.
+    #[cfg(windows)]
+    #[test]
+    fn soundboard_is_not_ready_with_an_outdated_dll() {
+        let tmp = unique_tmp_path("sb_rev");
+        let tmp_str = tmp.to_string_lossy().to_string();
+        let open = || MappedSoundboardIpc::open_or_create_at(&tmp_str).expect("open map");
+        let (prod, mut cons) = (open(), open());
+
+        prod.inner().apo_sb_ready.fetch_add(1, Ordering::Release);
+        assert!(!prod.is_apo_soundboard_ready());
+        cons.pop_samples(&mut [0.0; 480]);
+        assert!(prod.is_apo_soundboard_ready());
+
+        drop((prod, cons));
         let _ = std::fs::remove_file(&tmp);
     }
 
