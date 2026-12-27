@@ -99,6 +99,9 @@ jobs:
 
       - name: Build release ZIP, NSIS Setup .exe & SHA-256 checksums
         shell: pwsh
+        env:
+          JIMPEE_BUG_REPORT_ENDPOINT: ${{ vars.JIMPEE_BUG_REPORT_ENDPOINT }}
+          JIMPEE_BUG_REPORT_KEY: ${{ secrets.JIMPEE_BUG_REPORT_KEY }}
         run: |
           $ErrorActionPreference = 'Stop'
           & .\scripts\build_release.ps1 -SkipTests -RequireInstaller -Locked

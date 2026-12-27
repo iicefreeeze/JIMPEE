@@ -31,10 +31,11 @@ use audio_windows::{
     open_url_in_browser, parse_hotkey, pick_cookies_txt_file, pick_sound_files,
     pick_studio_media_file, post_close_window, probe_clip_tracks, release_endpoint,
     render_nle_preview_audio, restore_and_focus_window, reveal_clip_in_explorer, save_clip_sidecar,
-    saved_cookies_txt_path, set_start_with_windows, start_native_file_drag, sync_session_volumes,
-    uninstall_mic_apo, windows_boot_unix_secs, AudioEngine, ClipEditorMedia, ClipRecorder,
-    ClipSidecarMeta, ClipTrackInfo, ClipVideoPlayer, ClipsRuntimeState, DiagnosticSnapshot,
-    DiscordTier, GlobalHotkeyManager, HotkeyAction, LoadedStudioMedia, RgbFrame, SavedClipInfo,
+    saved_cookies_txt_path, set_start_with_windows, start_native_file_drag,
+    submit_bug_report_default, sync_session_volumes, uninstall_mic_apo, windows_boot_unix_secs,
+    AudioEngine, BugReportSubmitResult, ClipEditorMedia, ClipRecorder, ClipSidecarMeta,
+    ClipTrackInfo, ClipVideoPlayer, ClipsRuntimeState, DiagnosticSnapshot, DiscordTier,
+    GlobalHotkeyManager, HotkeyAction, LoadedStudioMedia, RgbFrame, SavedClipInfo,
     SingleInstanceGuard, SingleInstanceStatus, SoundboardPlayer, SoundboardRuntimeState,
     StudioEditParams, StudioLoopbackRecorder, StudioPreviewPlayer, StudioPreviewState,
     StudioToolsStatus, UpdateCheckResult, CURRENT_VERSION, GITHUB_REPO,
@@ -383,6 +384,7 @@ struct JimpeeApp {
     bg_result: Arc<Mutex<Option<BgTaskResult>>>,
     device_refresh: Arc<Mutex<Option<DeviceRefresh>>>,
     diag_bg_result: Arc<Mutex<Option<DiagnosticSnapshot>>>,
+    bug_submit_bg_result: Arc<Mutex<Option<BugReportSubmitResult>>>,
     native_drag_busy: Arc<AtomicBool>,
     picked_sound_paths: Arc<Mutex<Vec<String>>>,
     studio_bg_queue: Arc<Mutex<Vec<StudioBgMsg>>>,
@@ -534,6 +536,8 @@ impl JimpeeApp {
         let bg_busy = Arc::new(AtomicBool::new(false));
         let bg_result: Arc<Mutex<Option<BgTaskResult>>> = Arc::new(Mutex::new(None));
         let diag_bg_result: Arc<Mutex<Option<DiagnosticSnapshot>>> = Arc::new(Mutex::new(None));
+        let bug_submit_bg_result: Arc<Mutex<Option<BugReportSubmitResult>>> =
+            Arc::new(Mutex::new(None));
         let native_drag_busy = Arc::new(AtomicBool::new(false));
         if !preview_mode {
             spawn_auto_reattach_apo(
@@ -832,6 +836,7 @@ impl JimpeeApp {
             bg_result,
             device_refresh,
             diag_bg_result,
+            bug_submit_bg_result,
             native_drag_busy,
             picked_sound_paths,
             studio_bg_queue,
@@ -2015,7 +2020,39 @@ impl eframe::App for JimpeeApp {
 
         if let Some(diag) = self.diag_bg_result.lock().take() {
             self.bug_report_ui.set_diagnostics(diag);
-            self.bug_report_ui.feedback = "Diagnostics ready.".into();
+            if !self.bug_report_ui.submitting {
+                self.bug_report_ui.feedback = "Diagnostics ready.".into();
+            }
+        }
+
+        if let Some(submit_res) = self.bug_submit_bg_result.lock().take() {
+            self.bug_report_ui.submitting = false;
+            match submit_res {
+                BugReportSubmitResult::Submitted {
+                    issue_number,
+                    issue_url,
+                } => {
+                    self.bug_report_ui.feedback.clear();
+                    self.bug_report_ui.error_feedback.clear();
+                    self.bug_report_ui.last_submitted_issue = Some((issue_number, issue_url));
+                    self.bug_report_ui.title.clear();
+                    self.bug_report_ui.description.clear();
+                    self.bug_report_ui.steps.clear();
+                }
+                BugReportSubmitResult::NotConfigured => {
+                    self.bug_report_ui.feedback.clear();
+                    self.bug_report_ui.error_feedback =
+                        "Direct bug report relay is not configured in this build yet. Use 'Copy Report' or 'Open on GitHub' below.".into();
+                }
+                BugReportSubmitResult::RateLimited(msg) => {
+                    self.bug_report_ui.feedback.clear();
+                    self.bug_report_ui.error_feedback = msg;
+                }
+                BugReportSubmitResult::Error(msg) => {
+                    self.bug_report_ui.feedback.clear();
+                    self.bug_report_ui.error_feedback = msg;
+                }
+            }
         }
 
         if let Some(eng) = self.engine.try_lock() {
@@ -2758,11 +2795,14 @@ impl eframe::App for JimpeeApp {
                         }
                     }
                     ui.add_space(6.0);
-                    if widgets::bug_circle_button(ui, "Report a Bug (GitHub Issue)").clicked() {
+                    if widgets::bug_circle_button(ui, "Report a Bug (no login required)").clicked()
+                    {
                         self.show_bug_report = !self.show_bug_report;
                         if self.show_bug_report {
                             self.show_settings = false;
-                            self.bug_report_ui.feedback.clear();
+                            if !self.bug_report_ui.submitting {
+                                self.bug_report_ui.clear_submit_status();
+                            }
                             self.request_diagnostics_refresh(ctx);
                         }
                     }
@@ -3794,14 +3834,39 @@ impl eframe::App for JimpeeApp {
         for act in bug_actions {
             match act {
                 BugReportAction::RefreshDiagnostics => {
+                    self.bug_report_ui.error_feedback.clear();
                     self.bug_report_ui.feedback = "Collecting system & audio diagnostics...".into();
                     self.request_diagnostics_refresh(ctx);
+                }
+                BugReportAction::SubmitDirect(payload) => {
+                    if !self.bug_report_ui.submitting {
+                        self.bug_report_ui.submitting = true;
+                        self.bug_report_ui.error_feedback.clear();
+                        self.bug_report_ui.last_submitted_issue = None;
+                        self.bug_report_ui.feedback =
+                            "Sending bug report (no login required)...".into();
+                        let slot = self.bug_submit_bg_result.clone();
+                        let ctx_b = ctx.clone();
+                        let hid_b = self.window_hidden.clone();
+                        let min_b = self.window_minimized.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("jimpee-bug-report-submit".into())
+                            .spawn(move || {
+                                let res = submit_bug_report_default(&payload);
+                                *slot.lock() = Some(res);
+                                wake_ui_if_visible(&ctx_b, &hid_b, &min_b);
+                            });
+                    }
+                }
+                BugReportAction::OpenIssueUrl(url) => {
+                    open_url_in_browser(&url);
                 }
                 BugReportAction::OpenGitHubIssue {
                     url,
                     full_markdown,
                     truncated,
                 } => {
+                    self.bug_report_ui.error_feedback.clear();
                     open_url_in_browser(&url);
                     if truncated {
                         ctx.copy_text(full_markdown);
@@ -3813,6 +3878,7 @@ impl eframe::App for JimpeeApp {
                     }
                 }
                 BugReportAction::CopyMarkdown(md) => {
+                    self.bug_report_ui.error_feedback.clear();
                     ctx.copy_text(md);
                     self.bug_report_ui.feedback =
                         "Full diagnostic report copied to clipboard.".into();

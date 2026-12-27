@@ -33,8 +33,11 @@ pub use devices::{
     default_physical_render_device, list_audio_devices,
 };
 pub use diagnostics::{
-    build_github_issue_url, collect_diagnostics, format_github_issue_markdown, redact_usernames,
-    DiagnosticSnapshot,
+    build_github_issue_url, collect_diagnostics, format_bug_report_markdown,
+    format_diagnostics_section_markdown, format_github_issue_markdown,
+    is_bug_report_relay_configured, redact_usernames, resolve_bug_report_endpoint,
+    submit_bug_report, submit_bug_report_default, BugReportPayload, BugReportSubmitResult,
+    DiagnosticSnapshot, DEFAULT_BUG_REPORT_ENDPOINT,
 };
 pub use driver_setup::{
     check_driver_status, check_mic_apo_status, driver_status_from, install_mic_apo,

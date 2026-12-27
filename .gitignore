@@ -1,6 +1,10 @@
 /target/
 /dist/
 /release/
+node_modules/
+.wrangler/
+.dev.vars
+workers/bug-report/worker-configuration.d.ts
 *.exe
 *.dll
 *.pdb
