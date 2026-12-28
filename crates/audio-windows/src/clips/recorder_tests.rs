@@ -246,6 +246,8 @@ fn replay_survives_alt_tab_and_an_ffmpeg_restart() {
     rig.wait_until("restarted", |rt| {
         rt.running && rig.recorder.active_ffmpeg_pid.load(Ordering::Acquire) != killed
     });
+    // It worked until then, so this is not an error to show
+    assert_eq!(rig.recorder.runtime_state().last_error, "");
     let restarted = Instant::now();
     rig.wait_until("2 s more", |rt| rt.buffered_seconds >= 5.0);
 

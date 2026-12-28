@@ -432,6 +432,11 @@ impl ReplayBuffer {
         self.bytes
     }
 
+    /// Seconds captured since the buffer was last emptied, those already dropped included.
+    pub fn captured_seconds(&self) -> f64 {
+        self.end_sec
+    }
+
     /// What would be saved now, untouched by whatever happens to the buffer next. Usually one
     /// video, oldest part first when the picture changed on the way; empty when nothing is held.
     pub fn snapshot(&self) -> Result<Vec<ReplaySnapshot>, String> {

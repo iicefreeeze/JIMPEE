@@ -2329,6 +2329,59 @@ fn publish_pipeline_summary(enc: &GpuEncoderInfo, mode: CapturePipelineMode) {
     *ACTIVE_PIPELINE_SUMMARY.lock() = Some(summary);
 }
 
+/// Which way to capture to use next, from how the previous attempts ended.
+///
+/// A way that never worked here is replaced by the next one. A way that did work is kept: when it
+/// stops, the screen is what changed (a game switching display mode, a Windows permission prompt, a
+/// locked session), and moving a game to the slower encoder for that would cost frame rate for good.
+struct CaptureTries {
+    mode: CapturePipelineMode,
+    mode_works: bool,
+    failures: u32,
+    mode_failures: u32,
+}
+
+impl CaptureTries {
+    fn new(mode: CapturePipelineMode) -> Self {
+        Self {
+            mode,
+            mode_works: false,
+            failures: 0,
+            mode_failures: 0,
+        }
+    }
+
+    /// FFmpeg stopped by itself, after sending some video or not. Returns how long to wait before
+    /// trying again; `None` when there is no point.
+    fn ended(&mut self, captured: bool, codec: &str, needs_scale: bool) -> Option<Duration> {
+        if captured {
+            self.mode_works = true;
+            self.failures = 0;
+            self.mode_failures = 0;
+            return Some(Duration::from_millis(500));
+        }
+        self.failures += 1;
+        self.mode_failures += 1;
+        if !self.mode_works {
+            // Zero-copy ways fail at once and for good on hybrid GPUs and older drivers
+            if self.mode.is_zero_copy() || self.mode_failures >= 2 {
+                if let Some(next) = self.mode.next_fallback(codec, needs_scale) {
+                    self.mode = next;
+                    self.mode_failures = 0;
+                    if next != CapturePipelineMode::CpuFallback {
+                        return Some(Duration::from_millis(250));
+                    }
+                }
+            }
+            if self.failures >= 8 {
+                return None;
+            }
+        }
+        let doubled = 500u64 << (self.failures - 1).min(4);
+        Some(Duration::from_millis(doubled))
+    }
+}
+
 /// Forgets the last minute and everything that goes with it.
 fn free_replay(shared: &Mutex<RecorderShared>, buffer: &Mutex<ReplayBuffer>) {
     let mut sh = shared.lock();
@@ -2374,18 +2427,16 @@ fn run_replay_supervisor(
         )
     };
     let mut detected_enc = detect_gpu_encoder_for_codec_and_pref(&init_codec, &init_pref);
-    let mut pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
+    let mut tries = CaptureTries::new(CapturePipelineMode::initial_for(&detected_enc));
     {
         let mut sh = shared.lock();
         sh.gpu_adapter_name = adapter_name;
         sh.encoder = detected_enc.clone();
-        sh.pipeline_mode = pipeline_mode;
+        sh.pipeline_mode = tries.mode;
         sh.probe_gen = sh.probe_gen.saturating_add(1);
     }
-    publish_pipeline_summary(&detected_enc, pipeline_mode);
+    publish_pipeline_summary(&detected_enc, tries.mode);
 
-    let mut consecutive_fast_failures = 0u32;
-    let mut mode_fast_failures = 0u32;
     let mut follower = GameFollower::default();
     // The next capture starts from an empty buffer instead of carrying on
     let mut fresh = true;
@@ -2409,27 +2460,23 @@ fn run_replay_supervisor(
                 )
             };
             detected_enc = detect_gpu_encoder_for_codec_and_pref(&codec, &pref);
-            pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
-            consecutive_fast_failures = 0;
-            mode_fast_failures = 0;
+            tries = CaptureTries::new(CapturePipelineMode::initial_for(&detected_enc));
             {
                 let mut sh = shared.lock();
                 sh.gpu_adapter_name = fresh_adapter;
                 sh.encoder = detected_enc.clone();
-                sh.pipeline_mode = pipeline_mode;
+                sh.pipeline_mode = tries.mode;
                 sh.last_error.clear();
                 sh.probe_gen = sh.probe_gen.saturating_add(1);
             }
-            publish_pipeline_summary(&detected_enc, pipeline_mode);
+            publish_pipeline_summary(&detected_enc, tries.mode);
         }
 
         if !want_active.load(Ordering::Acquire) {
-            consecutive_fast_failures = 0;
-            mode_fast_failures = 0;
             follower.clear(&mut *probe);
             fresh = true;
             gave_up = false;
-            pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
+            tries = CaptureTries::new(CapturePipelineMode::initial_for(&detected_enc));
             free_replay(&shared, &buffer);
             {
                 let mut sh = shared.lock();
@@ -2437,7 +2484,7 @@ fn run_replay_supervisor(
                 sh.waiting_for_game = false;
                 sh.active_game = None;
                 sh.last_error.clear();
-                sh.pipeline_mode = pipeline_mode;
+                sh.pipeline_mode = tries.mode;
                 // Sleep at 0 wakeups/sec until enabled, re-detected, or stopped
                 while !stop_flag.load(Ordering::Acquire)
                     && !want_active.load(Ordering::Acquire)
@@ -2450,8 +2497,6 @@ fn run_replay_supervisor(
         }
 
         if !just_redetected && restart_req.swap(false, Ordering::AcqRel) {
-            consecutive_fast_failures = 0;
-            mode_fast_failures = 0;
             fresh = true;
             gave_up = false;
             free_replay(&shared, &buffer);
@@ -2463,15 +2508,15 @@ fn run_replay_supervisor(
                 )
             };
             detected_enc = detect_gpu_encoder_for_codec_and_pref(&codec, &pref);
-            pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
+            tries = CaptureTries::new(CapturePipelineMode::initial_for(&detected_enc));
             {
                 let mut sh = shared.lock();
                 sh.encoder = detected_enc.clone();
-                sh.pipeline_mode = pipeline_mode;
+                sh.pipeline_mode = tries.mode;
                 sh.last_error.clear();
                 sh.probe_gen = sh.probe_gen.saturating_add(1);
             }
-            publish_pipeline_summary(&detected_enc, pipeline_mode);
+            publish_pipeline_summary(&detected_enc, tries.mode);
         }
 
         let cfg = shared.lock().config.clone();
@@ -2481,9 +2526,7 @@ fn run_replay_supervisor(
             // Whatever comes next is a new game: a new buffer and a new chance for the GPU
             fresh = true;
             gave_up = false;
-            consecutive_fast_failures = 0;
-            mode_fast_failures = 0;
-            pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
+            tries = CaptureTries::new(CapturePipelineMode::initial_for(&detected_enc));
         }
         let too_late_to_save = {
             let mut sh = shared.lock();
@@ -2529,17 +2572,17 @@ fn run_replay_supervisor(
                 )
             };
             detected_enc = detect_gpu_encoder_for_codec_and_pref(&codec, &pref);
-            pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
+            tries = CaptureTries::new(CapturePipelineMode::initial_for(&detected_enc));
             {
                 let mut sh = shared.lock();
                 sh.encoder = detected_enc.clone();
-                sh.pipeline_mode = pipeline_mode;
+                sh.pipeline_mode = tries.mode;
                 sh.probe_gen = sh.probe_gen.saturating_add(1);
             }
-            publish_pipeline_summary(&detected_enc, pipeline_mode);
+            publish_pipeline_summary(&detected_enc, tries.mode);
         }
 
-        let active_enc = if pipeline_mode == CapturePipelineMode::CpuFallback {
+        let active_enc = if tries.mode == CapturePipelineMode::CpuFallback {
             cpu_fallback_encoder()
         } else {
             detected_enc.clone()
@@ -2548,11 +2591,11 @@ fn run_replay_supervisor(
         let (desktop_dev, mic_dev) = {
             let mut sh = shared.lock();
             sh.encoder = active_enc.clone();
-            sh.pipeline_mode = pipeline_mode;
+            sh.pipeline_mode = tries.mode;
             (sh.desktop_device_id.clone(), sh.mic_device_id.clone())
         };
         let separate_tracks_active = is_separate_tracks_mode(&cfg);
-        publish_pipeline_summary(&active_enc, pipeline_mode);
+        publish_pipeline_summary(&active_enc, tries.mode);
 
         let (mon_w, mon_h) = primary_monitor_physical_size();
         let needs_scale = compute_scaled_dimensions(mon_w, mon_h, cfg.max_height).is_some();
@@ -2560,14 +2603,14 @@ fn run_replay_supervisor(
             Some(source) => (Vec::new(), source.clone(), None),
             None => build_replay_capture_args(
                 &active_enc,
-                pipeline_mode,
+                tries.mode,
                 if cfg.fps <= 30 { 30 } else { 60 },
                 cfg.max_height,
                 mon_w,
                 mon_h,
             ),
         };
-        let ffmpeg_args = build_replay_ffmpeg_args(&active_enc, pipeline_mode, &cfg, capture);
+        let ffmpeg_args = build_replay_ffmpeg_args(&active_enc, tries.mode, &cfg, capture);
 
         // Open WASAPI audio capture BEFORE spawning FFmpeg so audio starts aligned with video capture
         #[cfg(windows)]
@@ -2623,6 +2666,8 @@ fn run_replay_supervisor(
             *buffer.lock() = new_replay_buffer(&cfg, &parts.buffer_dir);
             fresh = false;
         }
+        let captured_before = buffer.lock().captured_seconds();
+        let captured = || buffer.lock().captured_seconds() - captured_before >= 1.0;
         let stop_reading = Arc::new(AtomicBool::new(false));
         let reader = child
             .stdout
@@ -2640,7 +2685,7 @@ fn run_replay_supervisor(
             sh.running = true;
             sh.clip_game = game;
             sh.clip_separate_tracks = separate_tracks_active;
-            if consecutive_fast_failures == 0 {
+            if tries.failures == 0 {
                 sh.last_error.clear();
             }
         }
@@ -2714,7 +2759,12 @@ fn run_replay_supervisor(
                 if cfg.replay_mode == ReplayMode::WhileGameOpen && game.is_none() {
                     break;
                 }
+                let back = tries.mode_works && tries.failures > 0 && captured();
                 let mut sh = shared.lock();
+                if back {
+                    tries.failures = 0;
+                    sh.last_error.clear();
+                }
                 prune_expired_bookmarks(&mut sh.bookmarks, cfg.buffer_seconds, last_game_poll);
                 sh.active_game = game.clone();
                 sh.clip_game = game;
@@ -2861,80 +2911,41 @@ fn run_replay_supervisor(
                 })
                 .unwrap_or_else(|| "FFmpeg replay process exited unexpectedly".into());
 
-            if session_started.elapsed() < Duration::from_secs(5) {
-                consecutive_fast_failures += 1;
-                mode_fast_failures += 1;
-
-                // Step down cleanly: ZeroCopyPrimary -> ZeroCopyAlt -> GpuCompat -> CpuFallback
-                // Zero-copy tiers step down immediately on first failure (250ms retry) so users
-                // on hybrid GPUs or older drivers transparently stay on GPU hardware encoding!
-                let should_step_down = if pipeline_mode.is_zero_copy() {
-                    true
-                } else {
-                    mode_fast_failures >= 2
-                };
-
-                if should_step_down {
-                    if let Some(next_mode) =
-                        pipeline_mode.next_fallback(&detected_enc.codec, needs_scale)
-                    {
-                        pipeline_mode = next_mode;
-                        mode_fast_failures = 0;
-                        if next_mode == CapturePipelineMode::CpuFallback {
-                            shared.lock().last_error = format!(
-                                "GPU encoder ({}) failed ({last_line}); switching to CPU x264 fallback.",
-                                active_enc.label
-                            );
-                        } else {
-                            // Transient step-down within hardware GPU modes: stay quiet and retry fast
-                            sleep_interruptible(
-                                Duration::from_millis(250),
-                                &shared,
-                                &wake_cv,
-                                &stop_flag,
-                                &want_active,
-                                &restart_req,
-                                &redetect_req,
-                            );
-                            continue;
-                        }
-                    } else {
-                        shared.lock().last_error = format!("Replay capture error: {last_line}");
-                    }
-                } else {
-                    shared.lock().last_error = format!("Replay capture error: {last_line}");
-                }
-
-                if consecutive_fast_failures >= 8 {
-                    gave_up = true;
-                    shared.lock().last_error =
-                        format!("Instant Replay paused after repeated errors: {last_line}");
-                    continue;
-                }
-
-                let backoff_ms = (500u64 << (consecutive_fast_failures - 1).min(4)).min(8000);
-                sleep_interruptible(
-                    Duration::from_millis(backoff_ms),
-                    &shared,
-                    &wake_cv,
-                    &stop_flag,
-                    &want_active,
-                    &restart_req,
-                    &redetect_req,
-                );
+            let mode_before = tries.mode;
+            let wait = tries.ended(captured(), &detected_enc.codec, needs_scale);
+            let message = if wait.is_none() {
+                Some(format!(
+                    "Instant Replay paused after repeated errors: {last_line}"
+                ))
+            } else if tries.mode_works {
+                // Usually over in a few seconds: only worth a word when it lasts
+                (tries.failures >= 4).then(|| {
+                    format!("The screen cannot be captured right now, trying again: {last_line}")
+                })
+            } else if tries.mode == mode_before {
+                Some(format!("Replay capture error: {last_line}"))
             } else {
-                // Ran cleanly for >= 5s (e.g. fullscreen/display mode switch): keep working tier & recover fast
-                consecutive_fast_failures = 0;
-                mode_fast_failures = 0;
-                sleep_interruptible(
-                    Duration::from_millis(500),
+                (tries.mode == CapturePipelineMode::CpuFallback).then(|| {
+                    format!(
+                        "GPU encoder ({}) failed ({last_line}); switching to CPU x264 fallback.",
+                        active_enc.label
+                    )
+                })
+            };
+            if let Some(message) = message {
+                shared.lock().last_error = message;
+            }
+            match wait {
+                Some(wait) => sleep_interruptible(
+                    wait,
                     &shared,
                     &wake_cv,
                     &stop_flag,
                     &want_active,
                     &restart_req,
                     &redetect_req,
-                );
+                ),
+                None => gave_up = true,
             }
         }
     }
@@ -4672,6 +4683,49 @@ mod tests {
         assert_eq!(tc, vec!["-threads", "2", "-filter_threads", "2"]);
         assert!(inc.starts_with("ddagrab="));
         assert!(vfc.as_deref().unwrap().contains("fast_bilinear"));
+    }
+
+    #[test]
+    fn a_way_to_capture_that_never_worked_is_replaced_by_the_next() {
+        let mut tries = CaptureTries::new(CapturePipelineMode::ZeroCopyPrimary);
+        let mut seen = vec![tries.mode];
+        let mut waited = Duration::ZERO;
+        while let Some(wait) = tries.ended(false, "h264_nvenc", false) {
+            seen.push(tries.mode);
+            waited += wait;
+        }
+        seen.dedup();
+        assert_eq!(
+            seen,
+            [
+                CapturePipelineMode::ZeroCopyPrimary,
+                CapturePipelineMode::GpuCompat,
+                CapturePipelineMode::CpuFallback
+            ]
+        );
+        assert!((20..60).contains(&waited.as_secs()), "{waited:?}");
+    }
+
+    #[test]
+    fn a_way_to_capture_that_worked_is_kept_until_the_screen_is_back() {
+        // A game changing the display mode, a Windows permission prompt, a locked screen
+        for mode in [
+            CapturePipelineMode::ZeroCopyPrimary,
+            CapturePipelineMode::GpuCompat,
+        ] {
+            let mut tries = CaptureTries::new(mode);
+            assert_eq!(
+                tries.ended(true, "h264_nvenc", false),
+                Some(Duration::from_millis(500))
+            );
+            for _ in 0..200 {
+                let wait = tries
+                    .ended(false, "h264_nvenc", false)
+                    .expect("kept trying");
+                assert!(wait <= Duration::from_secs(8));
+                assert_eq!(tries.mode, mode);
+            }
+        }
     }
 
     #[test]

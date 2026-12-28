@@ -548,7 +548,10 @@ mod tests {
         };
 
         // Owned by another program: said before any game is open
-        let other = OtherProgram::take(SAVE).expect("free keys");
+        let Some(other) = OtherProgram::take(SAVE) else {
+            eprintln!("skipped: no global shortcuts in this session");
+            return;
+        };
         let mut manager = start(&gate);
         wait_until("taken is known", || gate.taken() == [SAVE]);
         wait_until("bookmark given back", || OtherProgram::can_take(MARK));
