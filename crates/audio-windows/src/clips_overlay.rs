@@ -2,7 +2,7 @@
 //!
 //! - [`detect_active_game`] inspects the foreground Win32 window, resolves its process image path
 //!   via `QueryFullProcessImageNameW` (with `PROCESS_QUERY_LIMITED_INFORMATION` and dynamic buffer
-//!   growth), checks whether it covers >= 95% of its monitor, and classifies it through a pure,
+//!   growth), checks whether it hides its whole monitor, and classifies it through a pure,
 //!   zero-false-positive game classifier ([`classify_game_candidate`]).
 //! - [`show_clip_toast`] spawns a coalesced background thread that displays a borderless,
 //!   click-through, never-focus-stealing layered Win32 pill toast (`WS_EX_LAYERED |
@@ -18,6 +18,13 @@ pub struct ActiveGameInfo {
     pub display_name: String,
     pub safe_prefix: String,
     pub is_fullscreen: bool,
+}
+
+/// A game found in front, with the process that owns its window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedGame {
+    pub pid: u32,
+    pub info: ActiveGameInfo,
 }
 
 /// Toast animation timing constants (milliseconds) and peak opacity.
@@ -825,28 +832,25 @@ pub fn classify_game_from_exe_path(
     classify_game_candidate(exe_path, window_title, is_fullscreen)
 }
 
-/// Returns `true` when `win_rect` `(left, top, right, bottom)` covers at least 95% of
-/// `monitor_rect` `(left, top, right, bottom)`.
-pub fn rect_covers_monitor_fullscreen(
-    win_rect: (i32, i32, i32, i32),
-    monitor_rect: (i32, i32, i32, i32),
+/// How far a fullscreen window's edges may sit inside its monitor, in pixels.
+const FULLSCREEN_EDGE_TOLERANCE: i32 = 8;
+
+/// Returns `true` when a window `(left, top, right, bottom)` hides its whole monitor, taskbar
+/// included. A maximised window that kept its title bar is an ordinary app, even when the taskbar
+/// hides itself.
+pub fn covers_whole_monitor(
+    win: (i32, i32, i32, i32),
+    monitor: (i32, i32, i32, i32),
+    maximized_with_frame: bool,
 ) -> bool {
-    let mon_w = (monitor_rect.2 - monitor_rect.0).max(0) as i64;
-    let mon_h = (monitor_rect.3 - monitor_rect.1).max(0) as i64;
-    let mon_area = mon_w.saturating_mul(mon_h);
-    if mon_area <= 0 {
-        return false;
-    }
-
-    let inter_l = win_rect.0.max(monitor_rect.0);
-    let inter_t = win_rect.1.max(monitor_rect.1);
-    let inter_r = win_rect.2.min(monitor_rect.2);
-    let inter_b = win_rect.3.min(monitor_rect.3);
-    let inter_w = (inter_r - inter_l).max(0) as i64;
-    let inter_h = (inter_b - inter_t).max(0) as i64;
-    let inter_area = inter_w.saturating_mul(inter_h);
-
-    inter_area.saturating_mul(100) >= mon_area.saturating_mul(95)
+    let tol = FULLSCREEN_EDGE_TOLERANCE;
+    !maximized_with_frame
+        && monitor.2 > monitor.0
+        && monitor.3 > monitor.1
+        && win.0 <= monitor.0 + tol
+        && win.1 <= monitor.1 + tol
+        && win.2 >= monitor.2 - tol
+        && win.3 >= monitor.3 - tol
 }
 
 /// Computes the toast overlay opacity (`0..=238`) at `elapsed_ms`, or `None` once the
@@ -870,7 +874,7 @@ pub fn compute_toast_alpha(elapsed_ms: u64) -> Option<u8> {
 }
 
 /// Detects the currently focused foreground game window, if any.
-pub fn detect_active_game() -> Option<ActiveGameInfo> {
+pub fn detect_active_game() -> Option<DetectedGame> {
     #[cfg(windows)]
     {
         win::detect_active_game_impl()
@@ -895,10 +899,7 @@ pub fn show_clip_toast(title: &str, subtitle: &str) {
 
 #[cfg(windows)]
 mod win {
-    use super::{
-        classify_game_candidate, compute_toast_alpha, rect_covers_monitor_fullscreen,
-        ActiveGameInfo,
-    };
+    use super::{classify_game_candidate, compute_toast_alpha, covers_whole_monitor, DetectedGame};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
@@ -926,12 +927,13 @@ mod win {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
         GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindow, PeekMessageW, PostMessageW, RegisterClassExW,
-        SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-        CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA,
-        MA_NOACTIVATE, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WM_APP,
-        WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+        GetWindowThreadProcessId, IsIconic, IsWindow, IsZoomed, PeekMessageW, PostMessageW,
+        RegisterClassExW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_STYLE, HTTRANSPARENT,
+        HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+        SW_SHOWNOACTIVATE, WM_APP, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT,
+        WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
     };
 
     const TOAST_CLASS_NAME: &str = "JIMPEE_ClipOverlayToast_v1";
@@ -1046,7 +1048,9 @@ mod win {
             if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
                 return false;
             }
-            rect_covers_monitor_fullscreen(
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            let has_title_bar = style & WS_CAPTION.0 == WS_CAPTION.0;
+            covers_whole_monitor(
                 (win_rect.left, win_rect.top, win_rect.right, win_rect.bottom),
                 (
                     mi.rcMonitor.left,
@@ -1054,11 +1058,12 @@ mod win {
                     mi.rcMonitor.right,
                     mi.rcMonitor.bottom,
                 ),
+                IsZoomed(hwnd).as_bool() && has_title_bar,
             )
         }
     }
 
-    pub fn detect_active_game_impl() -> Option<ActiveGameInfo> {
+    pub fn detect_active_game_impl() -> Option<DetectedGame> {
         unsafe {
             let hwnd = GetForegroundWindow();
             if hwnd.0.is_null() || IsIconic(hwnd).as_bool() {
@@ -1075,7 +1080,8 @@ mod win {
             let window_title = read_window_title(hwnd);
             let is_fullscreen = is_window_fullscreen(hwnd);
 
-            classify_game_candidate(&exe_path, &window_title, is_fullscreen)
+            let info = classify_game_candidate(&exe_path, &window_title, is_fullscreen)?;
+            Some(DetectedGame { pid, info })
         }
     }
 
@@ -1702,17 +1708,31 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_rect_threshold_and_toast_alpha_curve_behave_accurately() {
+    fn maximised_window_with_a_visible_taskbar_is_not_fullscreen() {
         let mon = (0, 0, 1920, 1080);
-        assert!(rect_covers_monitor_fullscreen((0, 0, 1920, 1080), mon));
-        assert!(rect_covers_monitor_fullscreen((8, 8, 1912, 1072), mon));
-        assert!(!rect_covers_monitor_fullscreen((100, 100, 1700, 950), mon));
-        assert!(!rect_covers_monitor_fullscreen((0, 0, 0, 0), mon));
-        assert!(!rect_covers_monitor_fullscreen(
-            (0, 0, 1920, 1080),
-            (0, 0, 0, 0)
-        ));
+        assert!(covers_whole_monitor((0, 0, 1920, 1080), mon, false));
+        assert!(covers_whole_monitor((8, 8, 1912, 1072), mon, false));
+        assert!(covers_whole_monitor((-1920, 0, 3840, 1080), mon, false));
+        assert!(!covers_whole_monitor((100, 100, 1700, 950), mon, false));
+        assert!(!covers_whole_monitor((0, 0, 0, 0), mon, false));
+        assert!(!covers_whole_monitor((0, 0, 0, 0), (0, 0, 0, 0), false));
 
+        // Maximised above a 40 px taskbar, 1080p and 1440p
+        assert!(!covers_whole_monitor((-8, -8, 1928, 1040), mon, false));
+        let mon_1440 = (0, 0, 2560, 1440);
+        assert!(!covers_whole_monitor((-8, -8, 2568, 1400), mon_1440, false));
+        // Hidden taskbar: only the window's frame tells it is an ordinary maximised app
+        assert!(!covers_whole_monitor((-8, -8, 1928, 1088), mon, true));
+        assert!(covers_whole_monitor((-8, -8, 1928, 1088), mon, false));
+
+        // A screen left of the main one
+        let left = (-2560, 0, 0, 1440);
+        assert!(covers_whole_monitor((-2560, 0, 0, 1440), left, false));
+        assert!(!covers_whole_monitor((-2568, -8, 8, 1392), left, false));
+    }
+
+    #[test]
+    fn toast_alpha_curve_behaves_accurately() {
         assert_eq!(compute_toast_alpha(0), Some(0));
         assert_eq!(compute_toast_alpha(90), Some(119));
         assert_eq!(compute_toast_alpha(180), Some(TOAST_PEAK_ALPHA));

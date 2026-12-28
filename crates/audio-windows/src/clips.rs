@@ -2409,7 +2409,7 @@ fn run_replay_supervisor(
             )
         };
         if auto_detect_game || only_record_in_game {
-            let detected_game = crate::clips_overlay::detect_active_game();
+            let detected_game = crate::clips_overlay::detect_active_game().map(|g| g.info);
             if detected_game.is_some() {
                 last_game_seen_at = Some(Instant::now());
             }
@@ -2638,7 +2638,7 @@ fn run_replay_supervisor(
             if last_game_poll.elapsed() >= GAME_POLL_INTERVAL {
                 last_game_poll = Instant::now();
                 let detected_game = if auto_game || only_in_game {
-                    crate::clips_overlay::detect_active_game()
+                    crate::clips_overlay::detect_active_game().map(|g| g.info)
                 } else {
                     None
                 };
