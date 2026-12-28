@@ -924,7 +924,7 @@ fn render_step_clips(
     ui.add_space(2.0);
     ui.label(
         RichText::new(
-            "JIMPEE can continuously buffer your gameplay on your GPU so you can save highlights anytime with a single hotkey.",
+            "JIMPEE can get ready when you open a game and keep the last minute, so you can save a highlight with a single hotkey.",
         )
         .size(12.5)
         .color(TEXT_SECONDARY),

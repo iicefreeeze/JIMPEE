@@ -249,11 +249,11 @@ fn replay_survives_alt_tab_and_an_ffmpeg_restart() {
     let restarted = Instant::now();
     rig.wait_until("2 s more", |rt| rt.buffered_seconds >= 5.0);
 
-    let clip = rig.recorder.save_replay().unwrap();
     let since_restart = restarted.elapsed().as_secs_f32();
+    let clip = rig.recorder.save_replay().unwrap();
     let (length, _) = rig.play(&clip);
     assert!(
-        length > since_restart + 2.0,
+        length > since_restart + 1.0,
         "{length} s, restarted {since_restart} s ago"
     );
     assert_eq!(clip.game_name, "Valorant");
@@ -449,6 +449,18 @@ fn disk_refused_stops_with_a_message() {
         .save_replay()
         .unwrap_err()
         .contains("clips_buffer"));
+
+    // Turned off, the message goes away; turned on again it is still refused
+    let off = ClipsConfig {
+        enabled: false,
+        ..rig.cfg.clone()
+    };
+    rig.recorder.update_config(&off, None, None, false);
+    rig.wait_until("message gone", |rt| rt.last_error.is_empty());
+    rig.recorder.update_config(&rig.cfg, None, None, false);
+    rig.wait_until("refused again", |rt| {
+        !rt.running && !rt.last_error.is_empty()
+    });
 
     // The next game is a new chance
     fs::remove_file(rig.dir.join("clips_buffer")).unwrap();

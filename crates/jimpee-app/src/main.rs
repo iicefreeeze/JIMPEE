@@ -2690,6 +2690,9 @@ impl eframe::App for JimpeeApp {
                         500
                     };
                     schedule(Duration::from_millis(interval_ms));
+                } else if self.clips_ui.editor.is_none() && self.config.lock().clips.enabled {
+                    // Waiting for a game, or counting down after one closed
+                    schedule(Duration::from_secs(1));
                 }
             }
         }

@@ -132,6 +132,8 @@ pub struct ClipsRuntimeState {
     pub closed_seconds_left: Option<u32>,
     /// Whether pressing the shortcut now gives a clip
     pub can_save: bool,
+    /// The clip shortcuts another program already owns
+    pub taken_hotkeys: Vec<String>,
     pub codec_label: String,
     pub bookmark_count: usize,
     pub separate_tracks_active: bool,
@@ -1661,6 +1663,7 @@ impl ClipRecorder {
                 .filter(|_| just_closed)
                 .map(|left| left.as_secs_f32().ceil() as u32),
             can_save,
+            taken_hotkeys: sh.hotkeys.taken(),
             codec_label,
             bookmark_count,
             separate_tracks_active: sh.running && sh.clip_separate_tracks,
@@ -2433,6 +2436,7 @@ fn run_replay_supervisor(
                 sh.running = false;
                 sh.waiting_for_game = false;
                 sh.active_game = None;
+                sh.last_error.clear();
                 sh.pipeline_mode = pipeline_mode;
                 // Sleep at 0 wakeups/sec until enabled, re-detected, or stopped
                 while !stop_flag.load(Ordering::Acquire)
@@ -2464,6 +2468,7 @@ fn run_replay_supervisor(
                 let mut sh = shared.lock();
                 sh.encoder = detected_enc.clone();
                 sh.pipeline_mode = pipeline_mode;
+                sh.last_error.clear();
                 sh.probe_gen = sh.probe_gen.saturating_add(1);
             }
             publish_pipeline_summary(&detected_enc, pipeline_mode);

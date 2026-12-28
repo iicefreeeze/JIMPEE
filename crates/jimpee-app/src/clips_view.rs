@@ -4,8 +4,8 @@ use audio_core::{
     ClipAspectMode, ClipBookmark, ClipNleProject, ClipsConfig, ReplayMode, ReplayStorage,
 };
 use audio_windows::{
-    compute_waveform_peaks, ClipEditorMedia, ClipSidecarMeta, ClipTrackInfo, ClipsRuntimeState,
-    DiscordTier, RgbFrame, SavedClipInfo, StudioToolsStatus,
+    compute_waveform_peaks, replay_estimate, ClipEditorMedia, ClipSidecarMeta, ClipTrackInfo,
+    ClipsRuntimeState, DiscordTier, RgbFrame, SavedClipInfo, StudioToolsStatus,
 };
 use egui::{
     pos2, vec2, Align, Align2, Color32, ColorImage, CornerRadius, FontId, Id, Layout, Pos2, Rect,
@@ -2205,7 +2205,7 @@ fn show_clips_settings_page(
                 );
                 ui.label(
                     RichText::new(
-                        "Configure rolling replay length, output resolution, frame rate, and video bitrate preset.",
+                        "Choose when Instant Replay is ready, how much it keeps, and how your clips look.",
                     )
                     .size(11.0)
                     .color(TEXT_MUTED),
@@ -2236,18 +2236,33 @@ fn show_clips_settings_page(
                                 .size(11.8)
                                 .color(TEXT_SECONDARY),
                         );
-                        if draw_pill_selector(
-                            ui,
-                            &[
-                                (ReplayStorage::Memory, "Memory"),
-                                (ReplayStorage::Disk, "Disk"),
-                            ],
-                            &mut cfg.replay_storage,
-                        ) {
-                            events.push(ClipsEvent::ConfigChanged {
-                                restart_recorder: true,
-                            });
-                        }
+                        ui.vertical(|ui| {
+                            if draw_pill_selector(
+                                ui,
+                                &[
+                                    (ReplayStorage::Memory, "Memory"),
+                                    (ReplayStorage::Disk, "Disk"),
+                                ],
+                                &mut cfg.replay_storage,
+                            ) {
+                                events.push(ClipsEvent::ConfigChanged {
+                                    restart_recorder: true,
+                                });
+                            }
+                            let need = replay_estimate(cfg);
+                            let note = match cfg.replay_storage {
+                                ReplayStorage::Memory => format!(
+                                    "Uses up to {} MB of memory. Nothing goes to the disk until you save a clip.",
+                                    need.memory_mb
+                                ),
+                                ReplayStorage::Disk => format!(
+                                    "Writes about {:.0} GB per hour to the disk while it is ready.",
+                                    need.disk_gb_per_hour
+                                ),
+                            };
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(note).size(10.5).color(TEXT_MUTED));
+                        });
                         ui.end_row();
 
                         ui.label(
@@ -2612,9 +2627,9 @@ fn show_clips_settings_page(
                                 .color(TEXT_SECONDARY),
                         );
                         if ui
-                            .checkbox(&mut cfg.auto_detect_game, "Auto-Detect Game")
+                            .checkbox(&mut cfg.auto_detect_game, "Name Clips After the Game")
                             .on_hover_text(
-                                "Automatically detects the active game to tag, name, and filter your saved clips.",
+                                "Uses the name of the open game to name, tag, and filter your saved clips.",
                             )
                             .changed()
                         {
@@ -2640,6 +2655,43 @@ fn show_clips_settings_page(
                         }
                     });
                 });
+
+                if !cfg.not_games.is_empty() {
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                        ui.label(
+                            RichText::new("Never Taken for a Game")
+                                .size(11.5)
+                                .strong()
+                                .color(TEXT_SECONDARY),
+                        );
+                        let mut allow = None;
+                        for exe in &cfg.not_games {
+                            let chip = egui::Button::new(
+                                RichText::new(format!("{exe}  ×"))
+                                    .size(10.8)
+                                    .color(TEXT_SECONDARY),
+                            )
+                            .fill(BG_WELL)
+                            .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                            .corner_radius(CornerRadius::same(7));
+                            if ui
+                                .add(chip)
+                                .on_hover_text("Let JIMPEE take this app for a game again")
+                                .clicked()
+                            {
+                                allow = Some(exe.clone());
+                            }
+                        }
+                        if let Some(exe) = allow {
+                            cfg.not_games.retain(|other| *other != exe);
+                            events.push(ClipsEvent::ConfigChanged {
+                                restart_recorder: false,
+                            });
+                        }
+                    });
+                }
             });
 
             ui.add_space(12.0);
@@ -2773,6 +2825,112 @@ fn show_clips_settings_page(
 // 4. Clips Gallery View (Clean Instant Replay Header + Game Filters + 16:9 Cards)
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayTone {
+    Ready,
+    Waiting,
+    Off,
+}
+
+/// What Instant Replay is doing, in one line.
+fn replay_status(cfg: &ClipsConfig, rt: &ClipsRuntimeState) -> (String, ReplayTone) {
+    let with_game = |state: &str| match rt.active_game.as_str() {
+        "" => state.to_string(),
+        game => format!("{state} · {game}"),
+    };
+    if !cfg.enabled {
+        ("Replay Off".into(), ReplayTone::Off)
+    } else if let Some(seconds) = rt.closed_seconds_left {
+        let game = match rt.closed_game.as_str() {
+            "" => "Game",
+            game => game,
+        };
+        (
+            format!("{game} closed · last clip can be saved for {seconds} s"),
+            ReplayTone::Waiting,
+        )
+    } else if rt.waiting_for_game {
+        ("Waiting for a game".into(), ReplayTone::Waiting)
+    } else if rt.running && rt.can_save {
+        let place = match cfg.replay_storage {
+            ReplayStorage::Memory => "in memory",
+            ReplayStorage::Disk => "on disk",
+        };
+        (
+            format!(
+                "{} · last {:.0} s {place}",
+                with_game("Ready"),
+                rt.buffered_seconds
+            ),
+            ReplayTone::Ready,
+        )
+    } else if rt.running || rt.last_error.is_empty() {
+        (with_game("Getting ready"), ReplayTone::Waiting)
+    } else {
+        ("Stopped".into(), ReplayTone::Off)
+    }
+}
+
+/// The status line under the Instant Replay title, and what to do about it.
+fn show_replay_status(
+    ui: &mut Ui,
+    st: &mut ClipsUiState,
+    cfg: &mut ClipsConfig,
+    rt: &ClipsRuntimeState,
+    events: &mut Vec<ClipsEvent>,
+) {
+    let (text, tone) = replay_status(cfg, rt);
+    let color = match tone {
+        ReplayTone::Ready => ACCENT_GREEN,
+        ReplayTone::Waiting => ACCENT_AMBER,
+        ReplayTone::Off => TEXT_MUTED,
+    };
+    ui.horizontal_wrapped(|ui| {
+        status_dot(ui, color, tone == ReplayTone::Ready);
+        ui.label(RichText::new(text).size(11.8).color(color));
+        if cfg.enabled && !rt.active_game_exe.is_empty() {
+            let button =
+                egui::Button::new(RichText::new("Not a game").size(10.8).color(TEXT_SECONDARY))
+                    .fill(BG_WELL)
+                    .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                    .corner_radius(CornerRadius::same(7));
+            if ui
+                .add(button)
+                .on_hover_text(format!(
+                    "JIMPEE will ignore {} from now on. You can undo this in Settings.",
+                    rt.active_game_exe
+                ))
+                .clicked()
+            {
+                cfg.mark_not_game(&rt.active_game_exe);
+                st.error_msg.clear();
+                st.status_msg = format!(
+                    "{} is no longer taken for a game. You can undo this in Settings.",
+                    rt.active_game_exe
+                );
+                events.push(ClipsEvent::ConfigChanged {
+                    // Forget what was kept of it, unless replay runs whatever is open
+                    restart_recorder: cfg.replay_mode == ReplayMode::WhileGameOpen,
+                });
+            }
+        }
+    });
+    if cfg.enabled && !rt.taken_hotkeys.is_empty() {
+        let (keys, is, them) = match rt.taken_hotkeys.as_slice() {
+            [one] => (one.clone(), "is", "another one"),
+            all => (all.join(" and "), "are", "others"),
+        };
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!(
+                "{keys} {is} used by another app, so JIMPEE cannot react to it. Choose {them} in Settings."
+            ))
+            .size(11.2)
+            .color(ACCENT_AMBER),
+        );
+    }
+}
+
 fn render_clips_gallery_view(
     ui: &mut Ui,
     st: &mut ClipsUiState,
@@ -2791,64 +2949,10 @@ fn render_clips_gallery_view(
             apple_card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
 
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("Instant Replay")
-                            .strong()
-                            .size(13.5)
-                            .color(TEXT_PRIMARY),
-                    );
-                    help_tip(
-                        ui,
-                        "Continuously buffers the last 15–120 seconds of gameplay directly on your GPU (DXGI Desktop Duplication + NVENC/AMF/QSV) with near-zero CPU/FPS impact and 100% anti-cheat safety.",
-                    );
-
-                    // Active Encoder + Codec + Zero-Copy status pill
-                    draw_encoder_status_badge(ui, cfg, rt, scanning);
-
-                    // Live Active Game pill OR Amber Paused (No Game) pill
-                    if rt.waiting_for_game {
-                        egui::Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(255, 159, 10, 26))
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                Color32::from_rgba_unmultiplied(255, 159, 10, 120),
-                            ))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::symmetric(8, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("Paused (No Game)")
-                                        .size(10.8)
-                                        .strong()
-                                        .color(ACCENT_AMBER),
-                                )
-                                .on_hover_text(
-                                    "Replay buffering automatically pauses when no fullscreen/active game is detected ('Record Only In-Game' is ON).",
-                                );
-                            });
-                    } else if !rt.active_game.is_empty() {
-                        egui::Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(191, 90, 242, 26))
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                Color32::from_rgba_unmultiplied(191, 90, 242, 110),
-                            ))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::symmetric(8, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!("🎮 {}", rt.active_game))
-                                        .size(10.8)
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
-                                )
-                                .on_hover_text(
-                                    "Detected active game — saved clips will automatically be tagged and grouped under this game.",
-                                );
-                            });
-                    }
-
+                // The title and the buttons share a row when there is room for both
+                let one_row = ui.available_width() >= 780.0;
+                let can_save = rt.can_save && !st.busy;
+                let mut controls = |ui: &mut Ui, st: &mut ClipsUiState, cfg: &mut ClipsConfig| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let settings_btn = egui::Button::new(
                             RichText::new("⚙ Settings")
@@ -2893,7 +2997,7 @@ fn render_clips_gallery_view(
                                     .strong()
                                     .color(Color32::WHITE),
                             )
-                            .fill(if rt.running && !st.busy {
+                            .fill(if can_save {
                                 ACCENT_BLUE
                             } else {
                                 BG_WELL
@@ -2901,7 +3005,7 @@ fn render_clips_gallery_view(
                             .corner_radius(CornerRadius::same(8))
                             .min_size(vec2(142.0, 28.0));
 
-                            if ui.add_enabled(rt.running && !st.busy, save_btn).clicked() {
+                            if ui.add_enabled(can_save, save_btn).clicked() {
                                 events.push(ClipsEvent::SaveReplayNow);
                             }
 
@@ -2915,20 +3019,20 @@ fn render_clips_gallery_view(
                                 RichText::new(bm_label)
                                     .size(11.2)
                                     .strong()
-                                    .color(if rt.running && !st.busy {
+                                    .color(if can_save {
                                         ACCENT_AMBER
                                     } else {
                                         TEXT_MUTED
                                     }),
                             )
-                            .fill(if rt.running && !st.busy {
+                            .fill(if can_save {
                                 Color32::from_rgba_unmultiplied(255, 159, 10, 24)
                             } else {
                                 BG_WELL
                             })
                             .stroke(Stroke::new(
                                 1.0_f32,
-                                if rt.running && !st.busy {
+                                if can_save {
                                     Color32::from_rgba_unmultiplied(255, 159, 10, 110)
                                 } else {
                                     BORDER_HAIRLINE
@@ -2946,7 +3050,7 @@ fn render_clips_gallery_view(
                                 )
                             };
                             if ui
-                                .add_enabled(rt.running && !st.busy, bm_btn)
+                                .add_enabled(can_save, bm_btn)
                                 .on_hover_text(bm_tip)
                                 .clicked()
                             {
@@ -2957,26 +3061,38 @@ fn render_clips_gallery_view(
                             if apple_toggle(ui, &mut cfg.enabled, true).changed() {
                                 events.push(ClipsEvent::ToggleReplay);
                             }
-
-                            ui.add_space(4.0);
-                            let (status_txt, dot_col) = if rt.waiting_for_game {
-                                ("Paused".to_string(), ACCENT_AMBER)
-                            } else if rt.running {
-                                (
-                                    format!(
-                                        "Live · {:.0}s / {}s",
-                                        rt.buffered_seconds, cfg.buffer_seconds
-                                    ),
-                                    ACCENT_GREEN,
-                                )
-                            } else {
-                                ("Replay Off".to_string(), TEXT_MUTED)
-                            };
-                            ui.label(RichText::new(status_txt).size(11.3).color(dot_col));
-                            status_dot(ui, dot_col, rt.running && !rt.waiting_for_game);
                         }
                     });
+                };
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Instant Replay")
+                            .strong()
+                            .size(13.5)
+                            .color(TEXT_PRIMARY),
+                    );
+                    help_tip(
+                        ui,
+                        match cfg.replay_mode {
+                            ReplayMode::WhileGameOpen => "Gets ready when you open a game and keeps the last moments until you quit it. A video is saved only when you ask for it.",
+                            ReplayMode::Always => "Always keeps the last moments of your screen. A video is saved only when you ask for it.",
+                        },
+                    );
+
+                    // Active Encoder + Codec + Zero-Copy status pill
+                    draw_encoder_status_badge(ui, cfg, rt, scanning);
+
+                    if one_row {
+                        controls(ui, st, cfg);
+                    }
                 });
+                if !one_row {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| controls(ui, st, cfg));
+                }
+                ui.add_space(6.0);
+                show_replay_status(ui, st, cfg, rt, &mut events);
 
                 if !rt.last_error.is_empty() || !st.error_msg.is_empty() || !st.status_msg.is_empty()
                 {
@@ -3176,7 +3292,10 @@ fn render_clips_gallery_view(
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new(
-                                "1. Toggle Instant Replay ON above (runs directly on your GPU — near-zero FPS impact)",
+                                match cfg.replay_mode {
+                                    ReplayMode::WhileGameOpen => "1. Turn on Instant Replay above, then open a game: it gets ready by itself",
+                                    ReplayMode::Always => "1. Turn on Instant Replay above: it stays ready all the time",
+                                },
                             )
                             .size(12.0)
                             .color(TEXT_SECONDARY),
@@ -3184,7 +3303,7 @@ fn render_clips_gallery_view(
                         ui.add_space(3.0);
                         ui.label(
                             RichText::new(format!(
-                                "2. Press {} anytime in-game to save the last {}s (or {} to drop a ★ Bookmark)",
+                                "2. Press {} to save the last {} s (or {} to drop a ★ Bookmark)",
                                 cfg.save_hotkey, cfg.buffer_seconds, cfg.bookmark_hotkey
                             ))
                             .size(12.0)
@@ -3513,26 +3632,28 @@ fn draw_pill_selector<T: Copy + PartialEq>(
         .corner_radius(CornerRadius::same(7))
         .inner_margin(egui::Margin::same(2))
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for &(v, lbl) in options {
-                let active = *value == v;
-                let btn = egui::Button::new(RichText::new(lbl).size(10.8).color(if active {
-                    Color32::WHITE
-                } else {
-                    TEXT_SECONDARY
-                }))
-                .fill(if active {
-                    Color32::from_rgb(48, 51, 61)
-                } else {
-                    Color32::TRANSPARENT
-                })
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(5));
-                if ui.add(btn).clicked() && !active {
-                    *value = v;
-                    changed = true;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for &(v, lbl) in options {
+                    let active = *value == v;
+                    let btn = egui::Button::new(RichText::new(lbl).size(10.8).color(if active {
+                        Color32::WHITE
+                    } else {
+                        TEXT_SECONDARY
+                    }))
+                    .fill(if active {
+                        Color32::from_rgb(48, 51, 61)
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(5));
+                    if ui.add(btn).clicked() && !active {
+                        *value = v;
+                        changed = true;
+                    }
                 }
-            }
+            });
         });
     changed
 }
@@ -3652,5 +3773,219 @@ mod tests {
         let narrow_crop = compute_9x16_crop_rect(narrow, 0.5);
         assert!((narrow_crop.width() - 300.0).abs() < 1e-3);
         assert!((narrow_crop.min.x - narrow.min.x).abs() < 1e-3);
+    }
+
+    fn ready(game: &str) -> ClipsRuntimeState {
+        ClipsRuntimeState {
+            running: true,
+            can_save: true,
+            buffered_seconds: 60.0,
+            active_game: game.into(),
+            active_game_exe: if game.is_empty() { "" } else { "game.exe" }.into(),
+            encoder_label: "NVIDIA NVENC".into(),
+            is_hardware_gpu: true,
+            is_zero_copy: true,
+            codec_label: "H.264".into(),
+            ..Default::default()
+        }
+    }
+
+    fn waiting() -> ClipsRuntimeState {
+        ClipsRuntimeState {
+            running: false,
+            can_save: false,
+            buffered_seconds: 0.0,
+            waiting_for_game: true,
+            ..ready("")
+        }
+    }
+
+    fn just_closed() -> ClipsRuntimeState {
+        ClipsRuntimeState {
+            can_save: true,
+            closed_game: "Valorant".into(),
+            closed_seconds_left: Some(42),
+            ..waiting()
+        }
+    }
+
+    #[test]
+    fn replay_status_says_what_the_spec_shows() {
+        let on = ClipsConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let on_disk = ClipsConfig {
+            replay_storage: ReplayStorage::Disk,
+            ..on.clone()
+        };
+        let filling = ClipsRuntimeState {
+            buffered_seconds: 23.4,
+            ..ready("Valorant")
+        };
+        let starting = ClipsRuntimeState {
+            can_save: false,
+            buffered_seconds: 0.0,
+            ..ready("Valorant")
+        };
+        let failed = ClipsRuntimeState {
+            running: false,
+            last_error: "The disk is full".into(),
+            ..starting.clone()
+        };
+        for (cfg, rt, text, tone) in [
+            (&on, waiting(), "Waiting for a game", ReplayTone::Waiting),
+            (
+                &on,
+                filling,
+                "Ready · Valorant · last 23 s in memory",
+                ReplayTone::Ready,
+            ),
+            (
+                &on_disk,
+                ready(""),
+                "Ready · last 60 s on disk",
+                ReplayTone::Ready,
+            ),
+            (
+                &on,
+                just_closed(),
+                "Valorant closed · last clip can be saved for 42 s",
+                ReplayTone::Waiting,
+            ),
+            (
+                &on,
+                starting,
+                "Getting ready · Valorant",
+                ReplayTone::Waiting,
+            ),
+            (&on, failed, "Stopped", ReplayTone::Off),
+            (
+                &ClipsConfig::default(),
+                ClipsRuntimeState::default(),
+                "Replay Off",
+                ReplayTone::Off,
+            ),
+        ] {
+            assert_eq!(replay_status(cfg, &rt), (text.to_string(), tone));
+        }
+    }
+
+    /// Draws the page like the app does; returns every text with its place.
+    fn draw_page(
+        width: f32,
+        settings: bool,
+        cfg: &ClipsConfig,
+        rt: &ClipsRuntimeState,
+    ) -> Vec<(String, Rect)> {
+        let ctx = egui::Context::default();
+        apply_jimpee_theme(&ctx);
+        let tools = StudioToolsStatus {
+            ffmpeg_path: Some("ffmpeg.exe".into()),
+            yt_dlp_path: Some("yt-dlp.exe".into()),
+        };
+        let mut st = ClipsUiState {
+            show_settings: settings,
+            ..Default::default()
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1400.0))),
+            ..Default::default()
+        };
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            let mut cfg = cfg.clone();
+            let output = ctx.run(input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let events = render_clips_view(ui, &mut st, &mut cfg, rt, &tools, false);
+                    assert!(events.is_empty(), "nobody clicked: {events:?}");
+                });
+            });
+            texts = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => {
+                        Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .filter(|(text, _)| !text.trim().is_empty())
+                .collect();
+        }
+        texts
+    }
+
+    #[test]
+    fn clips_page_lays_out_in_every_state() {
+        let on = ClipsConfig {
+            enabled: true,
+            not_games: vec!["player.exe".into(), "some-other-long-name.exe".into()],
+            ..Default::default()
+        };
+        let long_name = "Warhammer 40,000: Space Marine 2 - Anniversary Edition";
+        let shortcut_taken = ClipsRuntimeState {
+            taken_hotkeys: vec!["Ctrl+G".into()],
+            ..ready(long_name)
+        };
+        let states = [
+            (ClipsConfig::default(), ClipsRuntimeState::default()),
+            (on.clone(), waiting()),
+            (on.clone(), just_closed()),
+            (on.clone(), ready("Valorant")),
+            (on.clone(), shortcut_taken),
+        ];
+        for width in [1024.0_f32, 740.0] {
+            for (cfg, rt) in &states {
+                for settings in [false, true] {
+                    let texts = draw_page(width, settings, cfg, rt);
+                    assert!(texts.len() > 5);
+                    for (i, (text, place)) in texts.iter().enumerate() {
+                        assert!(
+                            place.left() >= 0.0 && place.right() <= width,
+                            "{text:?} leaves a page {width} wide: {place:?}"
+                        );
+                        for (other, there) in &texts[i + 1..] {
+                            assert!(
+                                !place.shrink(1.0).intersects(there.shrink(1.0)),
+                                "{text:?} and {other:?} overlap at {width}: {place:?} {there:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clips_page_shows_what_matters_in_each_state() {
+        let mut cfg = ClipsConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let says = |settings: bool, cfg: &ClipsConfig, rt: &ClipsRuntimeState, what: &str| {
+            draw_page(1024.0, settings, cfg, rt)
+                .iter()
+                .any(|(text, _)| text.contains(what))
+        };
+        assert!(says(false, &cfg, &ready("Valorant"), "Not a game"));
+        assert!(!says(false, &cfg, &waiting(), "Not a game"));
+
+        let mut rt = ready("Valorant");
+        assert!(!says(false, &cfg, &rt, "another app"));
+        rt.taken_hotkeys = vec!["Ctrl+G".into()];
+        assert!(says(false, &cfg, &rt, "Ctrl+G is used by another app"));
+
+        let need = audio_windows::replay_estimate(&cfg);
+        let memory = format!("{} MB", need.memory_mb);
+        assert!(says(true, &cfg, &rt, &memory), "{memory}");
+        cfg.replay_storage = ReplayStorage::Disk;
+        assert!(!says(true, &cfg, &rt, &memory));
+        let disk = format!("{:.0} GB per hour", need.disk_gb_per_hour);
+        assert!(says(true, &cfg, &rt, &disk), "{disk}");
+
+        assert!(!says(true, &cfg, &rt, "player.exe"));
+        cfg.mark_not_game("Player.exe");
+        assert!(says(true, &cfg, &rt, "player.exe"));
     }
 }
