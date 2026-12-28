@@ -22,8 +22,9 @@ pub use clips::{
     clips_output_dir, compress_clip_for_discord, delete_clip_file, detect_gpu_encoder,
     detect_gpu_encoder_for_preference, export_clip_for_discord_tier, extract_preview_frame_rgb,
     list_saved_clips, load_clip_for_editor, open_clip_in_player, play_clip_saved_chime,
-    reveal_clip_in_explorer, CapturePipelineMode, ClipEditorMedia, ClipRecorder, ClipVideoPlayer,
-    ClipsRuntimeState, DiscordTier, GpuEncoderInfo, RgbFrame, SavedClipInfo,
+    replay_estimate, reveal_clip_in_explorer, CapturePipelineMode, ClipEditorMedia, ClipRecorder,
+    ClipVideoPlayer, ClipsRuntimeState, DiscordTier, GpuEncoderInfo, ReplayEstimate, RgbFrame,
+    SavedClipInfo,
 };
 pub use clips_nle::{
     export_nle_clip, load_clip_sidecar, probe_clip_tracks, render_nle_preview_audio,
@@ -900,6 +901,7 @@ mod tests {
         let cfg = audio_core::ClipsConfig {
             enabled: true,
             buffer_seconds: 15,
+            replay_mode: audio_core::ReplayMode::Always,
             fps: 60,
             max_height: 1080,
             quality: "Balanced".into(),

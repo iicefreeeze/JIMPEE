@@ -2807,7 +2807,7 @@ fn render_clips_gallery_view(
                     draw_encoder_status_badge(ui, cfg, rt, scanning);
 
                     // Live Active Game pill OR Amber Paused (No Game) pill
-                    if rt.paused_no_game {
+                    if rt.waiting_for_game {
                         egui::Frame::new()
                             .fill(Color32::from_rgba_unmultiplied(255, 159, 10, 26))
                             .stroke(Stroke::new(
@@ -2959,7 +2959,7 @@ fn render_clips_gallery_view(
                             }
 
                             ui.add_space(4.0);
-                            let (status_txt, dot_col) = if rt.paused_no_game {
+                            let (status_txt, dot_col) = if rt.waiting_for_game {
                                 ("Paused".to_string(), ACCENT_AMBER)
                             } else if rt.running {
                                 (
@@ -2973,7 +2973,7 @@ fn render_clips_gallery_view(
                                 ("Replay Off".to_string(), TEXT_MUTED)
                             };
                             ui.label(RichText::new(status_txt).size(11.3).color(dot_col));
-                            status_dot(ui, dot_col, rt.running && !rt.paused_no_game);
+                            status_dot(ui, dot_col, rt.running && !rt.waiting_for_game);
                         }
                     });
                 });

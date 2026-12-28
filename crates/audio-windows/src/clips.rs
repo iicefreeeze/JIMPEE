@@ -1,7 +1,11 @@
+use crate::clips_buffer::{FragmentParser, ReplayBuffer, ReplaySnapshot};
+use crate::clips_game_watch::{GameFollower, GameProbe, SystemGameProbe};
+use crate::clips_overlay::ActiveGameInfo;
 use crate::com::ComGuard;
 use crate::studio::{
     assign_child_to_kill_job, check_studio_tools, clamp_trim_range, find_ffprobe_path,
-    next_unique_id, run_cmd_output_in_job, terminate_process_by_pid, TempFileGuard,
+    next_unique_id, run_cmd_output_in_job, run_cmd_output_in_job_with_input,
+    terminate_process_by_pid, TempFileGuard,
 };
 use audio_core::{ClipsConfig, ReplayMode};
 use parking_lot::{Condvar, Mutex};
@@ -117,8 +121,16 @@ pub struct ClipsRuntimeState {
     pub gpu_adapter_name: String,
     pub last_error: String,
     pub last_saved_path: String,
+    /// The game followed now, and its program
     pub active_game: String,
-    pub paused_no_game: bool,
+    pub active_game_exe: String,
+    /// On, but nothing is captured until a game opens
+    pub waiting_for_game: bool,
+    /// The game that just closed, while its last clip can still be saved
+    pub closed_game: String,
+    pub closed_seconds_left: Option<u32>,
+    /// Whether pressing the shortcut now gives a clip
+    pub can_save: bool,
     pub codec_label: String,
     pub bookmark_count: usize,
     pub separate_tracks_active: bool,
@@ -267,28 +279,6 @@ pub(crate) fn compute_scaled_dimensions(
     Some((out_w, out_h))
 }
 
-struct TempDirGuard {
-    path: Option<PathBuf>,
-}
-
-impl TempDirGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn path(&self) -> &Path {
-        self.path.as_deref().unwrap_or_else(|| Path::new(""))
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.path.take() {
-            let _ = fs::remove_dir_all(p);
-        }
-    }
-}
-
 /// Default output folder for saved game clips (`%USERPROFILE%\Videos\JIMPEE Clips`).
 pub fn clips_output_dir(custom_dir: &str) -> PathBuf {
     let p = if !custom_dir.trim().is_empty() {
@@ -302,25 +292,12 @@ pub fn clips_output_dir(custom_dir: &str) -> PathBuf {
     p
 }
 
-/// Rolling HLS replay segment folder (`%LOCALAPPDATA%\JIMPEE\clips_buffer`).
-pub fn clips_buffer_dir() -> PathBuf {
+/// Where the replay is kept in disk mode (`%LOCALAPPDATA%\JIMPEE\clips_buffer`).
+fn clips_buffer_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let p = base.join("JIMPEE").join("clips_buffer");
-    let _ = fs::create_dir_all(&p);
-    p
-}
-
-/// Isolated snapshot staging directory (`%LOCALAPPDATA%\JIMPEE\clips_snapshots`) so
-/// `cleanup_buffer_dir` on replay stop/restart can never delete an in-flight `save_replay()`.
-fn clips_snapshots_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let p = base.join("JIMPEE").join("clips_snapshots");
-    let _ = fs::create_dir_all(&p);
-    p
+    base.join("JIMPEE").join("clips_buffer")
 }
 
 /// Thumbnail cache folder (`%LOCALAPPDATA%\JIMPEE\clips_thumbs`).
@@ -641,6 +618,41 @@ fn quality_params(quality: &str) -> (u32, u32, u32) {
     }
 }
 
+/// What keeping the replay costs with these settings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReplayEstimate {
+    /// Memory needed for the chosen length, at most
+    pub memory_mb: u32,
+    /// Written per hour in disk mode, on average
+    pub disk_gb_per_hour: f32,
+}
+
+fn replay_audio_mbps(cfg: &ClipsConfig) -> f32 {
+    if is_separate_tracks_mode(cfg) {
+        0.480 // 192k + 160k + 128k
+    } else {
+        0.192
+    }
+}
+
+pub fn replay_estimate(cfg: &ClipsConfig) -> ReplayEstimate {
+    let (_, mbps, max_mbps) = quality_params(&cfg.quality);
+    let audio = replay_audio_mbps(cfg);
+    let megabytes = (max_mbps as f32 + audio) * cfg.buffer_seconds as f32 / 8.0;
+    ReplayEstimate {
+        memory_mb: megabytes.round() as u32,
+        disk_gb_per_hour: (mbps as f32 + audio) * 3600.0 / 8.0 / 1000.0,
+    }
+}
+
+/// Hard limit of the replay buffer: the chosen length, plus the 2 s a clip may begin early and the
+/// 2 s of peaks encoders are allowed.
+fn replay_max_bytes(cfg: &ClipsConfig) -> u64 {
+    let (_, _, max_mbps) = quality_params(&cfg.quality);
+    let bytes_per_sec = (f64::from(max_mbps) + f64::from(replay_audio_mbps(cfg))) * 1e6 / 8.0;
+    (bytes_per_sec * f64::from(cfg.buffer_seconds + 4)) as u64
+}
+
 pub(crate) fn build_video_encoder_args(
     enc: &GpuEncoderInfo,
     fps: u32,
@@ -649,7 +661,7 @@ pub(crate) fn build_video_encoder_args(
 ) -> Vec<String> {
     let (cq, mbps, max_mbps) = quality_params(quality);
     let cq_av1 = ((cq * 63 + 25) / 51).min(63);
-    let gop = (fps * 2).to_string(); // exact 2-second keyframe alignment for clean HLS segments
+    let gop = (fps * 2).to_string(); // a key image every 2 seconds, where a clip can begin
     let bufsize = format!("{}M", max_mbps * 2);
     let amf_quality = if quality == "Compact" {
         "speed"
@@ -963,7 +975,10 @@ pub(crate) fn build_video_encoder_args(
     }
 }
 
-/// Builds `(thread_args, lavfi_input_spec, optional_vf_filter)` for the active replay capture tier.
+/// `(thread_args, lavfi_input_spec, optional_vf_filter)`
+pub(crate) type ReplayCaptureArgs = (Vec<String>, String, Option<String>);
+
+/// Builds the screen capture arguments for the active replay capture tier.
 pub(crate) fn build_replay_capture_args(
     enc: &GpuEncoderInfo,
     mode: CapturePipelineMode,
@@ -971,7 +986,7 @@ pub(crate) fn build_replay_capture_args(
     max_height: u32,
     mon_w: u32,
     mon_h: u32,
-) -> (Vec<String>, String, Option<String>) {
+) -> ReplayCaptureArgs {
     let scaled = compute_scaled_dimensions(mon_w, mon_h, max_height);
     let ddagrab = format!("ddagrab=framerate={fps}:draw_mouse=1:output_fmt=8bit:allow_fallback=1");
     let gfxcapture = |(w, h): (u32, u32)| {
@@ -1262,20 +1277,34 @@ pub fn play_clip_saved_chime(device_id: Option<String>) {
 }
 
 // ============================================================================
-// GPU Instant Replay Manager (Zero-Bloat Rolling HLS Buffer)
+// GPU Instant Replay Manager
 // ============================================================================
 
 const AUDIO_3TRACK_FILTER_COMPLEX: &str = "[1:a]asplit=3[a_in0][a_in1][a_in2];[a_in0]pan=stereo|c0=0.85*c0+0.85*c2|c1=0.85*c1+0.85*c3[a_mix];[a_in1]pan=stereo|c0=c0|c1=c1[a_game];[a_in2]pan=stereo|c0=c2|c1=c3[a_mic]";
 const GAME_POLL_INTERVAL: Duration = Duration::from_millis(1500);
-const NO_GAME_GRACE_PERIOD: Duration = Duration::from_secs(15);
+/// How long the last clip can still be saved once capture has stopped.
+const SAVE_AFTER_CLOSE: Duration = Duration::from_secs(60);
 
 fn prune_expired_bookmarks(
     bookmarks: &mut Vec<(Instant, String)>,
     buffer_seconds: u32,
     now: Instant,
 ) {
-    let max_age = Duration::from_secs(u64::from(buffer_seconds.max(5)) + 5);
+    let max_age = bookmark_max_age(buffer_seconds);
     bookmarks.retain(|(ts, _)| now.saturating_duration_since(*ts) <= max_age);
+}
+
+fn bookmark_max_age(buffer_seconds: u32) -> Duration {
+    Duration::from_secs(u64::from(buffer_seconds.max(5)) + 5)
+}
+
+fn new_replay_buffer(cfg: &ClipsConfig, dir: &Path) -> ReplayBuffer {
+    ReplayBuffer::new(
+        cfg.replay_storage,
+        dir.to_path_buf(),
+        cfg.buffer_seconds,
+        replay_max_bytes(cfg),
+    )
 }
 
 pub(crate) fn resolve_saved_bookmarks(
@@ -1330,21 +1359,86 @@ struct RecorderShared {
     desktop_device_id: Option<String>,
     mic_device_id: Option<String>,
     running: bool,
-    started_at: Option<Instant>,
+    waiting_for_game: bool,
+    active_game: Option<ActiveGameInfo>,
+    /// What the buffer holds: its game, its audio layout, and since when nothing is added to it
+    clip_game: Option<ActiveGameInfo>,
+    clip_separate_tracks: bool,
+    capture_ended: Option<Instant>,
     encoder: GpuEncoderInfo,
     pipeline_mode: CapturePipelineMode,
     gpu_adapter_name: String,
     last_error: String,
     last_saved_path: String,
-    active_game: Option<crate::clips_overlay::ActiveGameInfo>,
-    paused_no_game: bool,
-    separate_tracks_active: bool,
     bookmarks: Vec<(Instant, String)>,
     probe_gen: u64,
 }
 
+impl RecorderShared {
+    /// Time left to save what the buffer holds: `None` when it is too late, no limit while running.
+    fn time_left_to_save(&self, now: Instant, save_after_close: Duration) -> Option<Duration> {
+        if self.running {
+            return Some(Duration::MAX);
+        }
+        save_after_close
+            .checked_sub(now.saturating_duration_since(self.capture_ended?))
+            .filter(|left| !left.is_zero())
+    }
+
+    /// The moment a clip saved now would end.
+    fn clip_end(&self, now: Instant) -> Instant {
+        if self.running {
+            now
+        } else {
+            self.capture_ended.unwrap_or(now)
+        }
+    }
+
+    fn why_nothing_to_save(&self) -> String {
+        if !self.config.enabled {
+            "Instant Replay is off. Turn it on first.".into()
+        } else if self.waiting_for_game {
+            "Waiting for a game: there is nothing to save yet.".into()
+        } else if !self.last_error.is_empty() {
+            self.last_error.clone()
+        } else {
+            "Instant Replay is just starting. Try again in a moment.".into()
+        }
+    }
+}
+
+/// What the recorder is built on.
+pub(crate) struct RecorderParts {
+    pub probe: Box<dyn GameProbe>,
+    /// Recorded instead of the screen (an FFmpeg `lavfi` input)
+    pub video_source: Option<String>,
+    /// Used instead of the installed one
+    pub ffmpeg: Option<PathBuf>,
+    pub buffer_dir: PathBuf,
+    /// How often to look for games
+    pub poll: Duration,
+    pub save_after_close: Duration,
+}
+
+impl Default for RecorderParts {
+    fn default() -> Self {
+        Self {
+            probe: Box::new(SystemGameProbe::default()),
+            video_source: None,
+            ffmpeg: None,
+            buffer_dir: clips_buffer_dir(),
+            poll: GAME_POLL_INTERVAL,
+            save_after_close: SAVE_AFTER_CLOSE,
+        }
+    }
+}
+
 pub struct ClipRecorder {
     shared: Arc<Mutex<RecorderShared>>,
+    /// Locked after `shared` whenever both are needed
+    buffer: Arc<Mutex<ReplayBuffer>>,
+    ffmpeg: Option<PathBuf>,
+    save_after_close: Duration,
     wake_cv: Arc<Condvar>,
     want_active: Arc<AtomicBool>,
     restart_req: Arc<AtomicBool>,
@@ -1359,6 +1453,20 @@ impl ClipRecorder {
         initial_cfg: &ClipsConfig,
         desktop_device_id: Option<String>,
         mic_device_id: Option<String>,
+    ) -> Self {
+        Self::with_parts(
+            initial_cfg,
+            desktop_device_id,
+            mic_device_id,
+            RecorderParts::default(),
+        )
+    }
+
+    pub(crate) fn with_parts(
+        initial_cfg: &ClipsConfig,
+        desktop_device_id: Option<String>,
+        mic_device_id: Option<String>,
+        parts: RecorderParts,
     ) -> Self {
         set_active_encoder_preference(&initial_cfg.encoder_preference);
         let initial_enc = GpuEncoderInfo {
@@ -1377,20 +1485,28 @@ impl ClipRecorder {
             desktop_device_id,
             mic_device_id,
             running: false,
-            started_at: None,
+            waiting_for_game: false,
+            active_game: None,
+            clip_game: None,
+            clip_separate_tracks: false,
+            capture_ended: None,
             encoder: initial_enc,
             pipeline_mode: CapturePipelineMode::ZeroCopyPrimary,
             gpu_adapter_name: String::new(),
             last_error: String::new(),
             last_saved_path: String::new(),
-            active_game: None,
-            paused_no_game: false,
-            separate_tracks_active: false,
             bookmarks: Vec::new(),
             probe_gen: 0,
         }));
+        let buffer = Arc::new(Mutex::new(new_replay_buffer(
+            initial_cfg,
+            &parts.buffer_dir,
+        )));
+        let ffmpeg = parts.ffmpeg.clone();
+        let save_after_close = parts.save_after_close;
 
         let sh = shared.clone();
+        let buf = buffer.clone();
         let cv = wake_cv.clone();
         let wa = want_active.clone();
         let rr = restart_req.clone();
@@ -1400,11 +1516,14 @@ impl ClipRecorder {
 
         let handle = thread::Builder::new()
             .name("jimpee-clip-replay".into())
-            .spawn(move || run_replay_supervisor(sh, cv, wa, rr, rd, sf, pid_arc))
+            .spawn(move || run_replay_supervisor(sh, buf, cv, wa, rr, rd, sf, pid_arc, parts))
             .ok();
 
         Self {
             shared,
+            buffer,
+            ffmpeg,
+            save_after_close,
             wake_cv,
             want_active,
             restart_req,
@@ -1475,17 +1594,15 @@ impl ClipRecorder {
 
     pub fn runtime_state(&self) -> ClipsRuntimeState {
         let sh = self.shared.lock();
-        let buffered_seconds = if sh.running {
-            sh.started_at
-                .map(|t| {
-                    t.elapsed()
-                        .as_secs_f32()
-                        .min(sh.config.buffer_seconds as f32)
-                })
-                .unwrap_or(0.0)
-        } else {
-            0.0
-        };
+        let now = Instant::now();
+        let time_left = sh.time_left_to_save(now, self.save_after_close);
+        let buffered_seconds = match time_left {
+            Some(_) => self.buffer.lock().buffered_seconds(),
+            None => 0.0,
+        }
+        .min(sh.config.buffer_seconds as f32);
+        let can_save = buffered_seconds > 0.0;
+        let just_closed = can_save && sh.waiting_for_game;
         let is_zero_copy = sh.encoder.is_hardware && sh.pipeline_mode.is_zero_copy();
         let pipeline_label = if sh.encoder.codec.is_empty() {
             String::new()
@@ -1494,18 +1611,24 @@ impl ClipRecorder {
         } else {
             "CPU".to_string()
         };
-        let active_game = sh
+        let (active_game, active_game_exe) = sh
             .active_game
             .as_ref()
+            .map(|g| (g.display_name.clone(), g.exe_name.clone()))
+            .unwrap_or_default();
+        let closed_game = sh
+            .clip_game
+            .as_ref()
+            .filter(|_| just_closed)
             .map(|g| g.display_name.clone())
             .unwrap_or_default();
         let codec_label = video_codec_label(&sh.encoder.codec).to_string();
-        let now = Instant::now();
-        let max_age = Duration::from_secs(u64::from(sh.config.buffer_seconds.max(5)) + 5);
-        let bookmark_count = if sh.running {
+        let bookmark_count = if can_save {
+            let clip_end = sh.clip_end(now);
+            let max_age = bookmark_max_age(sh.config.buffer_seconds);
             sh.bookmarks
                 .iter()
-                .filter(|(ts, _)| now.saturating_duration_since(*ts) <= max_age)
+                .filter(|(ts, _)| clip_end.saturating_duration_since(*ts) <= max_age)
                 .count()
         } else {
             0
@@ -1522,10 +1645,16 @@ impl ClipRecorder {
             last_error: sh.last_error.clone(),
             last_saved_path: sh.last_saved_path.clone(),
             active_game,
-            paused_no_game: sh.paused_no_game,
+            active_game_exe,
+            waiting_for_game: sh.waiting_for_game,
+            closed_game,
+            closed_seconds_left: time_left
+                .filter(|_| just_closed)
+                .map(|left| left.as_secs_f32().ceil() as u32),
+            can_save,
             codec_label,
             bookmark_count,
-            separate_tracks_active: sh.running && sh.separate_tracks_active,
+            separate_tracks_active: sh.running && sh.clip_separate_tracks,
             probe_gen: sh.probe_gen,
         }
     }
@@ -1534,27 +1663,22 @@ impl ClipRecorder {
     pub fn add_bookmark(&self, label: Option<String>) -> Result<audio_core::ClipBookmark, String> {
         let (bookmark, show_overlay, count) = {
             let mut sh = self.shared.lock();
-            if !sh.running {
-                if sh.paused_no_game {
-                    return Err("Instant Replay is paused (waiting for a game).".into());
-                }
-                return Err("Instant Replay is off. Enable Instant Replay first.".into());
-            }
             let now = Instant::now();
+            let time_sec = match sh.time_left_to_save(now, self.save_after_close) {
+                Some(_) => self.buffer.lock().buffered_seconds(),
+                None => 0.0,
+            };
+            if time_sec <= 0.0 {
+                return Err(sh.why_nothing_to_save());
+            }
+            let now = sh.clip_end(now);
             let buf_secs = sh.config.buffer_seconds;
             prune_expired_bookmarks(&mut sh.bookmarks, buf_secs, now);
             let clean_label = label
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("Highlight #{}", sh.bookmarks.len() + 1));
-            let time_sec = sh
-                .started_at
-                .map(|t| {
-                    t.elapsed()
-                        .as_secs_f32()
-                        .min(sh.config.buffer_seconds as f32)
-                })
-                .unwrap_or(0.0);
+            let time_sec = time_sec.min(buf_secs as f32);
             sh.bookmarks.push((now, clean_label.clone()));
             let count = sh.bookmarks.len();
             (
@@ -1576,184 +1700,53 @@ impl ClipRecorder {
         Ok(bookmark)
     }
 
-    /// Snapshots the rolling GPU replay buffer into a permanent MP4 in < 0.3s (stream copy, zero re-encoding).
+    /// Writes what the replay buffer holds to the clips folder, without re-encoding.
+    ///
+    /// When the screen changed size on the way (a game leaving exclusive fullscreen does that),
+    /// each size is a clip of its own; the most recent one is returned.
     pub fn save_replay(&self) -> Result<SavedClipInfo, String> {
-        let save_time = Instant::now();
-        let (cfg, desktop_dev, active_game, separate_tracks_active, raw_bookmarks) = {
+        let now = Instant::now();
+        let (held, mut parts) = {
             let mut sh = self.shared.lock();
-            if !sh.running {
-                if sh.paused_no_game {
-                    return Err("Instant Replay is paused (no active game detected).".into());
-                }
-                return Err("Instant Replay is off. Enable Instant Replay first.".into());
+            if sh.time_left_to_save(now, self.save_after_close).is_none() {
+                return Err(sh.why_nothing_to_save());
             }
+            // From here on the clip is safe: whatever the capture does next cannot change it
+            let parts = self.buffer.lock().snapshot()?;
+            if parts.is_empty() {
+                return Err(sh.why_nothing_to_save());
+            }
+            let clip_end = sh.clip_end(now);
             let buf_secs = sh.config.buffer_seconds;
-            prune_expired_bookmarks(&mut sh.bookmarks, buf_secs, save_time);
-            (
-                sh.config.clone(),
-                sh.desktop_device_id.clone(),
-                sh.active_game.clone(),
-                sh.separate_tracks_active,
-                sh.bookmarks.clone(),
-            )
+            prune_expired_bookmarks(&mut sh.bookmarks, buf_secs, clip_end);
+            let held = HeldReplay {
+                cfg: sh.config.clone(),
+                game: sh.clip_game.clone().filter(|_| sh.config.auto_detect_game),
+                separate_tracks: sh.clip_separate_tracks,
+                end: clip_end,
+                bookmarks: sh.bookmarks.clone(),
+            };
+            (held, parts)
         };
+        let newest = parts.pop().ok_or("Nothing to save yet.")?;
+        // A moment too short to be worth a file of its own
+        parts.retain(|part| part.duration_sec() >= 1.0);
 
-        let tools = check_studio_tools();
-        let ffmpeg = tools.ffmpeg_path.ok_or_else(|| {
-            "FFmpeg not installed. Open Studio -> Install Tools first.".to_string()
-        })?;
-
-        let buf_dir = clips_buffer_dir();
-        let m3u8_path = buf_dir.join("buffer.m3u8");
-        if !m3u8_path.exists() {
-            return Err(
-                "Replay buffer is still warming up (wait ~3 seconds and try again).".into(),
-            );
+        let ffmpeg = self
+            .ffmpeg
+            .clone()
+            .or_else(|| check_studio_tools().ffmpeg_path)
+            .ok_or("FFmpeg not installed. Open Studio -> Install Tools first.")?;
+        for part in parts {
+            write_replay_part(&ffmpeg, &held, part)?;
         }
+        let info = write_replay_part(&ffmpeg, &held, newest)?;
 
-        let m3u8_text = fs::read_to_string(&m3u8_path)
-            .map_err(|e| format!("Could not read replay playlist: {e}"))?;
-        let mut segs = parse_hls_playlist_segments(&m3u8_text);
-
-        if segs.is_empty() {
-            return Err("Replay buffer has no completed segments yet (wait ~2 seconds).".into());
+        if held.cfg.save_sound {
+            play_clip_saved_chime(self.shared.lock().desktop_device_id.clone());
         }
-
-        // Keep at most the requested buffer duration (each segment = 2s)
-        let max_segs = cfg.buffer_seconds.max(4).div_ceil(2) as usize;
-        if segs.len() > max_segs {
-            segs = segs[segs.len() - max_segs..].to_vec();
-        }
-        let is_fmp4 = segs.iter().any(|(name, _)| name.ends_with(".m4s"));
-
-        // Stage snapshot OUTSIDE `clips_buffer_dir()` so replay restart/cleanup can never race it,
-        // wrapped in an RAII guard so partial/error paths never leak disk space.
-        let uid = next_unique_id();
-        let snap_guard = TempDirGuard::new(clips_snapshots_dir().join(format!("snap_{uid}")));
-        fs::create_dir_all(snap_guard.path())
-            .map_err(|e| format!("Failed to create snapshot dir: {e}"))?;
-
-        if is_fmp4 {
-            let init_src = buf_dir.join("init.mp4");
-            let init_dst = snap_guard.path().join("init.mp4");
-            if !init_src.exists() || fs::copy(&init_src, &init_dst).is_err() {
-                return Err(
-                    "AV1 replay buffer is still initializing (wait ~2 seconds and try again)."
-                        .into(),
-                );
-            }
-        }
-
-        let mut copied_segs: Vec<(String, String)> = Vec::with_capacity(segs.len());
-        let mut list_content = String::new();
-        for (seg, extinf) in &segs {
-            let src = buf_dir.join(seg);
-            let dst = snap_guard.path().join(seg);
-            if src.exists() && fs::copy(&src, &dst).is_ok() {
-                if !is_fmp4 {
-                    let escaped = dst.to_string_lossy().replace('\'', "'\\''");
-                    list_content.push_str(&format!("file '{escaped}'\n"));
-                }
-                copied_segs.push((seg.clone(), extinf.clone()));
-            }
-        }
-
-        if copied_segs.is_empty() {
-            return Err("No valid replay segments were ready yet.".into());
-        }
-
-        let input_path = if is_fmp4 {
-            let snap_m3u8 = snap_guard.path().join("buffer.m3u8");
-            let playlist = build_snapshot_hls_playlist(&copied_segs, true);
-            fs::write(&snap_m3u8, playlist).map_err(|e| e.to_string())?;
-            snap_m3u8
-        } else {
-            let list_path = snap_guard.path().join("concat.txt");
-            fs::write(&list_path, &list_content).map_err(|e| e.to_string())?;
-            list_path
-        };
-
-        let out_dir = clips_output_dir(&cfg.output_dir);
-        let ts_label = format_local_timestamp();
-        let stem_prefix = if cfg.auto_detect_game {
-            active_game
-                .as_ref()
-                .map(|g| sanitize_clip_prefix(&g.safe_prefix))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "JIMPEE_Clip".to_string())
-        } else {
-            "JIMPEE_Clip".to_string()
-        };
-        let out_mp4 = unique_clip_path(&out_dir, &format!("{stem_prefix}_{ts_label}"));
-        let mut tmp_mp4 = TempFileGuard::new(out_dir.join(format!(".replay_{uid}.tmp.mp4")));
-
-        let ffmpeg_args = build_save_replay_ffmpeg_args(
-            &input_path,
-            is_fmp4,
-            separate_tracks_active,
-            tmp_mp4.path(),
-        );
-        let mut cmd = Command::new(&ffmpeg);
-        cmd.args(&ffmpeg_args);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let out = run_cmd_output_in_job(&mut cmd)
-            .map_err(|e| format!("FFmpeg replay stitch failed: {e}"))?;
-        drop(snap_guard);
-
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(if stderr.is_empty() {
-                "Failed to save replay clip.".into()
-            } else {
-                stderr
-            });
-        }
-
-        fs::rename(tmp_mp4.path(), &out_mp4)
-            .map_err(|e| format!("Failed to finalize saved clip: {e}"))?;
-        tmp_mp4.disarm();
-
-        if cfg.save_sound {
-            play_clip_saved_chime(desktop_dev);
-        }
-
-        let mut info = inspect_clip_file(&out_mp4, true);
-        let clip_dur = if info.duration_sec > 0.0 {
-            info.duration_sec
-        } else {
-            (copied_segs.len() as f32 * 2.0).max(1.0)
-        };
-        let saved_bookmarks = resolve_saved_bookmarks(&raw_bookmarks, save_time, clip_dur);
-        let game_display = if cfg.auto_detect_game {
-            active_game
-                .as_ref()
-                .map(|g| g.display_name.clone())
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let sidecar = crate::clips_nle::ClipSidecarMeta {
-            game_name: game_display.clone(),
-            has_separate_tracks: separate_tracks_active,
-            bookmarks: saved_bookmarks.clone(),
-            project: None,
-        };
-        let _ = crate::clips_nle::save_clip_sidecar(&info.path, &sidecar);
-        info.game_name = if !game_display.is_empty() {
-            game_display
-        } else {
-            info.game_name
-        };
-        info.has_separate_tracks = separate_tracks_active;
-        info.bookmarks = saved_bookmarks;
-
-        if cfg.show_save_overlay {
-            let dur_label = format!("{}s", clip_dur.round().max(1.0) as u32);
+        if held.cfg.show_save_overlay {
+            let dur_label = format!("{}s", info.duration_sec.round().max(1.0) as u32);
             let subtitle = if !info.game_name.is_empty() {
                 format!("{} · {dur_label}", info.game_name)
             } else {
@@ -1770,9 +1763,13 @@ impl ClipRecorder {
         {
             // Hold the Condvar mutex while setting stop/active flags so `wake_cv.wait`
             // in the supervisor thread can never miss the shutdown notification.
-            let _guard = self.shared.lock();
+            let sh = self.shared.lock();
             self.want_active.store(false, Ordering::Release);
             self.stop_flag.store(true, Ordering::Release);
+            if !sh.running {
+                // Quitting right after a game closed: leave no file behind
+                self.buffer.lock().clear();
+            }
         }
         self.wake_cv.notify_all();
     }
@@ -1795,6 +1792,94 @@ impl Drop for ClipRecorder {
             let _ = h.join();
         }
     }
+}
+
+/// What goes with the video when a replay is saved.
+struct HeldReplay {
+    cfg: ClipsConfig,
+    game: Option<ActiveGameInfo>,
+    separate_tracks: bool,
+    /// The moment the replay ends, which bookmarks count back from
+    end: Instant,
+    bookmarks: Vec<(Instant, String)>,
+}
+
+fn write_replay_part(
+    ffmpeg: &Path,
+    held: &HeldReplay,
+    mut part: ReplaySnapshot,
+) -> Result<SavedClipInfo, String> {
+    let held_seconds = part.duration_sec();
+    let part_end = held
+        .end
+        .checked_sub(Duration::from_secs_f32(part.age_sec().max(0.0)))
+        .unwrap_or(held.end);
+
+    let out_dir = clips_output_dir(&held.cfg.output_dir);
+    let stem_prefix = held
+        .game
+        .as_ref()
+        .map(|g| sanitize_clip_prefix(&g.safe_prefix))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "JIMPEE_Clip".to_string());
+    let stem = format!("{stem_prefix}_{}", format_local_timestamp());
+    let mut tmp_mp4 =
+        TempFileGuard::new(out_dir.join(format!(".replay_{}.tmp.mp4", next_unique_id())));
+
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(build_save_replay_ffmpeg_args(
+        held.separate_tracks,
+        tmp_mp4.path(),
+    ));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = run_cmd_output_in_job_with_input(&mut cmd, move |input| part.write_to(input))
+        .map_err(|e| format!("Failed to save replay clip: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "Failed to save replay clip.".into()
+        } else {
+            stderr
+        });
+    }
+
+    let out_mp4 = {
+        // One at a time, so two quick saves never pick the same name
+        static NAMING: Mutex<()> = Mutex::new(());
+        let _one_at_a_time = NAMING.lock();
+        let out_mp4 = unique_clip_path(&out_dir, &stem);
+        fs::rename(tmp_mp4.path(), &out_mp4)
+            .map_err(|e| format!("Failed to finalize saved clip: {e}"))?;
+        out_mp4
+    };
+    tmp_mp4.disarm();
+
+    let mut info = inspect_clip_file(&out_mp4, true);
+    if info.duration_sec <= 0.0 {
+        info.duration_sec = held_seconds;
+    }
+    info.bookmarks = resolve_saved_bookmarks(&held.bookmarks, part_end, info.duration_sec);
+    info.has_separate_tracks = held.separate_tracks;
+    let game_name = held
+        .game
+        .as_ref()
+        .map(|g| g.display_name.clone())
+        .unwrap_or_default();
+    let sidecar = crate::clips_nle::ClipSidecarMeta {
+        game_name: game_name.clone(),
+        has_separate_tracks: held.separate_tracks,
+        bookmarks: info.bookmarks.clone(),
+        project: None,
+    };
+    let _ = crate::clips_nle::save_clip_sidecar(&info.path, &sidecar);
+    if !game_name.is_empty() {
+        info.game_name = game_name;
+    }
+    Ok(info)
 }
 
 fn unique_clip_path(out_dir: &Path, base_stem: &str) -> PathBuf {
@@ -1824,89 +1909,24 @@ fn cleanup_buffer_dir(dir: &Path) {
     }
 }
 
-/// Parses `(segment_filename, extinf_line)` entries from an HLS `.m3u8` playlist
-/// supporting both MPEG-TS (`.ts`) and fMP4 (`.m4s`) segments.
-pub(crate) fn parse_hls_playlist_segments(m3u8_text: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut pending_extinf = String::from("#EXTINF:2.000000,");
-    for raw_line in m3u8_text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with("#EXTINF:") {
-            pending_extinf = line.to_string();
-            continue;
-        }
-        if line.starts_with('#') {
-            continue;
-        }
-        if line.ends_with(".ts") || line.ends_with(".m4s") {
-            if let Some(fname) = Path::new(line).file_name().and_then(|n| n.to_str()) {
-                out.push((fname.to_string(), pending_extinf.clone()));
-                pending_extinf = String::from("#EXTINF:2.000000,");
-            }
-        }
-    }
-    out
-}
-
-pub(crate) fn build_snapshot_hls_playlist(
-    copied_segments: &[(String, String)],
-    is_fmp4: bool,
-) -> String {
-    let mut out = String::new();
-    out.push_str("#EXTM3U\n");
-    out.push_str(if is_fmp4 {
-        "#EXT-X-VERSION:7\n"
-    } else {
-        "#EXT-X-VERSION:3\n"
-    });
-    out.push_str("#EXT-X-TARGETDURATION:4\n");
-    out.push_str("#EXT-X-MEDIA-SEQUENCE:0\n");
-    if is_fmp4 {
-        out.push_str("#EXT-X-MAP:URI=\"init.mp4\"\n");
-    }
-    for (seg, extinf) in copied_segments {
-        out.push_str(extinf);
-        out.push('\n');
-        out.push_str(seg);
-        out.push('\n');
-    }
-    out.push_str("#EXT-X-ENDLIST\n");
-    out
-}
-
-pub(crate) fn build_save_replay_ffmpeg_args(
-    input_path: &Path,
-    is_fmp4: bool,
-    separate_tracks: bool,
-    out_path: &Path,
-) -> Vec<String> {
-    let mut args = vec![
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "error".into(),
-        "-y".into(),
-    ];
-    if is_fmp4 {
-        args.extend([
-            "-allowed_extensions".into(),
-            "ALL".into(),
-            "-i".into(),
-            input_path.to_string_lossy().into_owned(),
-        ]);
-    } else {
-        args.extend([
-            "-f".into(),
-            "concat".into(),
-            "-safe".into(),
-            "0".into(),
-            "-i".into(),
-            input_path.to_string_lossy().into_owned(),
-        ]);
-    }
-    args.extend(["-map".into(), "0".into(), "-c".into(), "copy".into()]);
+/// Reads the held stream from `pipe:0` and writes it as an ordinary MP4.
+pub(crate) fn build_save_replay_ffmpeg_args(separate_tracks: bool, out_path: &Path) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "mp4",
+        "-i",
+        "pipe:0",
+        "-map",
+        "0",
+        "-c",
+        "copy",
+    ]
+    .map(String::from)
+    .into();
     if separate_tracks {
         args.extend([
             "-metadata:s:a:0".into(),
@@ -1931,27 +1951,21 @@ pub(crate) fn build_save_replay_ffmpeg_args(
     args
 }
 
-/// Builds the complete FFmpeg CLI argument list for rolling Instant Replay capture.
-/// Handles HEVC/AV1 codecs, AV1 fMP4 HLS segments, and 3-track audio `-filter_complex`
-/// (combining any video filter into ONE `-filter_complex` so `-vf` and `-filter_complex` are never both passed).
+/// Builds the complete FFmpeg CLI argument list for Instant Replay capture: one fragmented MP4 on
+/// `pipe:1` for every codec, cut five times a second so a clip ends when the shortcut is pressed.
+/// The 3-track audio and any video filter share ONE `-filter_complex` (never together with `-vf`).
 pub(crate) fn build_replay_ffmpeg_args(
     enc: &GpuEncoderInfo,
     mode: CapturePipelineMode,
     cfg: &ClipsConfig,
-    buf_dir: &Path,
-    mon_w: u32,
-    mon_h: u32,
+    capture: ReplayCaptureArgs,
 ) -> Vec<String> {
     let fps = if cfg.fps <= 30 { 30 } else { 60 };
-    let seg_count = cfg.buffer_seconds.max(10).div_ceil(2) + 2; // +2 segments safety margin
-    let (thread_args, lavfi_input, vf_opt) =
-        build_replay_capture_args(enc, mode, fps, cfg.max_height, mon_w, mon_h);
+    let (thread_args, lavfi_input, vf_opt) = capture;
     let include_sw_pix_fmt = !mode.is_zero_copy();
     let separate_tracks = is_separate_tracks_mode(cfg);
-    let is_av1 = enc.codec.starts_with("av1_");
     let audio_ch = if separate_tracks { 4 } else { AUDIO_CH };
 
-    let m3u8 = buf_dir.join("buffer.m3u8");
     let mut args = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -2043,53 +2057,28 @@ pub(crate) fn build_replay_ffmpeg_args(
         args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
     }
 
-    args.extend([
-        "-f".into(),
-        "hls".into(),
-        "-hls_time".into(),
-        "2".into(),
-        "-hls_list_size".into(),
-        seg_count.to_string(),
-        "-hls_flags".into(),
-        "delete_segments+temp_file".into(),
-    ]);
-    if is_av1 {
-        let seg_pattern = buf_dir.join("seg_%05d.m4s");
-        args.extend([
-            "-hls_segment_type".into(),
-            "fmp4".into(),
-            "-hls_fmp4_init_filename".into(),
-            "init.mp4".into(),
-            "-hls_segment_filename".into(),
-            seg_pattern.to_string_lossy().into_owned(),
-        ]);
-    } else {
-        let seg_pattern = buf_dir.join("seg_%05d.ts");
-        args.extend([
-            "-hls_segment_filename".into(),
-            seg_pattern.to_string_lossy().into_owned(),
-        ]);
-    }
-    args.push(m3u8.to_string_lossy().into_owned());
+    args.extend(
+        [
+            "-f",
+            "mp4",
+            "-movflags",
+            "+frag_keyframe+empty_moov+default_base_moof",
+            "-frag_duration",
+            "200000",
+            "-flush_packets",
+            "1",
+            "pipe:1",
+        ]
+        .map(String::from),
+    );
     args
 }
 
-fn spawn_ffmpeg_replay(
-    ffmpeg: &Path,
-    enc: &GpuEncoderInfo,
-    mode: CapturePipelineMode,
-    cfg: &ClipsConfig,
-    buf_dir: &Path,
-    mon_w: u32,
-    mon_h: u32,
-) -> Result<Child, String> {
-    cleanup_buffer_dir(buf_dir);
-    let args = build_replay_ffmpeg_args(enc, mode, cfg, buf_dir, mon_w, mon_h);
-
+fn spawn_ffmpeg_replay(ffmpeg: &Path, args: &[String]) -> Result<Child, String> {
     let mut cmd = Command::new(ffmpeg);
-    cmd.args(&args);
+    cmd.args(args);
     cmd.stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     #[cfg(windows)]
@@ -2103,6 +2092,43 @@ fn spawn_ffmpeg_replay(
         .map_err(|e| format!("Failed to start GPU clip recorder: {e}"))?;
     assign_child_to_kill_job(&child);
     Ok(child)
+}
+
+/// Why the replay stream ended before FFmpeg did.
+enum StreamProblem {
+    /// FFmpeg sent something unusable
+    Unreadable(String),
+    /// The buffer could not keep it (disk full, folder refused)
+    NotKept(String),
+}
+
+/// Moves FFmpeg's output into the buffer until it ends or `stop` is set. Returning closes the pipe,
+/// so FFmpeg never waits for a reader that is gone.
+fn spawn_stream_reader(
+    stdout: std::process::ChildStdout,
+    buffer: Arc<Mutex<ReplayBuffer>>,
+    stop: Arc<AtomicBool>,
+) -> Option<JoinHandle<Result<(), StreamProblem>>> {
+    thread::Builder::new()
+        .name("jimpee-clip-stream".into())
+        .spawn(move || {
+            let mut pipe = stdout;
+            let mut parser = FragmentParser::default();
+            let mut chunk = vec![0u8; 256 * 1024];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 || stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let items = parser.push(&chunk[..n]).map_err(|e| {
+                    StreamProblem::Unreadable(format!("The video could not be read: {e}"))
+                })?;
+                for item in items {
+                    buffer.lock().push(item).map_err(StreamProblem::NotKept)?;
+                }
+            }
+            Ok(())
+        })
+        .ok()
 }
 
 /// Continuously drains FFmpeg's stderr pipe into a bounded 4 KB tail ring buffer so Windows'
@@ -2290,17 +2316,39 @@ fn publish_pipeline_summary(enc: &GpuEncoderInfo, mode: CapturePipelineMode) {
     *ACTIVE_PIPELINE_SUMMARY.lock() = Some(summary);
 }
 
+/// Forgets the last minute and everything that goes with it.
+fn free_replay(shared: &Mutex<RecorderShared>, buffer: &Mutex<ReplayBuffer>) {
+    let mut sh = shared.lock();
+    sh.clip_game = None;
+    sh.capture_ended = None;
+    sh.bookmarks.clear();
+    buffer.lock().clear();
+}
+
+/// Captures while it should, from its own thread, until the recorder stops.
+///
+/// The replay buffer outlives FFmpeg: when FFmpeg dies (a game leaving exclusive fullscreen does
+/// that) the next one carries on in the same buffer. It starts empty again for a new game, a
+/// settings change, or when nobody saved it in time.
 #[allow(clippy::too_many_arguments)]
 fn run_replay_supervisor(
     shared: Arc<Mutex<RecorderShared>>,
+    buffer: Arc<Mutex<ReplayBuffer>>,
     wake_cv: Arc<Condvar>,
     want_active: Arc<AtomicBool>,
     restart_req: Arc<AtomicBool>,
     redetect_req: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     active_ffmpeg_pid: Arc<AtomicU32>,
+    parts: RecorderParts,
 ) {
     let _com = ComGuard::init_mta();
+    let mut probe = parts.probe;
+
+    // Files left by a crash, or by the versions that always used the disk
+    cleanup_buffer_dir(&parts.buffer_dir);
+    let _ = fs::remove_dir(&parts.buffer_dir);
+    let _ = fs::remove_dir_all(parts.buffer_dir.with_file_name("clips_snapshots"));
 
     // Non-blocking startup probe: populate GPU adapter & hardware encoder off the UI thread.
     let adapter_name = detected_gpu_adapter_name();
@@ -2324,13 +2372,20 @@ fn run_replay_supervisor(
 
     let mut consecutive_fast_failures = 0u32;
     let mut mode_fast_failures = 0u32;
-    let mut last_game_seen_at: Option<Instant> = None;
+    let mut follower = GameFollower::default();
+    // The next capture starts from an empty buffer instead of carrying on
+    let mut fresh = true;
+    // Capture cannot work for now: leave it alone until the next game or a settings change
+    let mut gave_up = false;
 
     while !stop_flag.load(Ordering::Acquire) {
         let mut just_redetected = false;
         if redetect_req.swap(false, Ordering::AcqRel) {
             restart_req.store(false, Ordering::Release);
             just_redetected = true;
+            fresh = true;
+            gave_up = false;
+            free_replay(&shared, &buffer);
             let fresh_adapter = detected_gpu_adapter_name();
             let (codec, pref) = {
                 let sh = shared.lock();
@@ -2357,16 +2412,16 @@ fn run_replay_supervisor(
         if !want_active.load(Ordering::Acquire) {
             consecutive_fast_failures = 0;
             mode_fast_failures = 0;
-            last_game_seen_at = None;
+            follower.clear(&mut *probe);
+            fresh = true;
+            gave_up = false;
             pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
+            free_replay(&shared, &buffer);
             {
                 let mut sh = shared.lock();
                 sh.running = false;
-                sh.started_at = None;
-                sh.paused_no_game = false;
-                sh.separate_tracks_active = false;
+                sh.waiting_for_game = false;
                 sh.active_game = None;
-                sh.bookmarks.clear();
                 sh.pipeline_mode = pipeline_mode;
                 // Sleep at 0 wakeups/sec until enabled, re-detected, or stopped
                 while !stop_flag.load(Ordering::Acquire)
@@ -2382,6 +2437,9 @@ fn run_replay_supervisor(
         if !just_redetected && restart_req.swap(false, Ordering::AcqRel) {
             consecutive_fast_failures = 0;
             mode_fast_failures = 0;
+            fresh = true;
+            gave_up = false;
+            free_replay(&shared, &buffer);
             let (codec, pref) = {
                 let sh = shared.lock();
                 (
@@ -2400,67 +2458,48 @@ fn run_replay_supervisor(
             publish_pipeline_summary(&detected_enc, pipeline_mode);
         }
 
-        // Check active foreground game before starting capture when auto-detect / in-game-only is enabled
-        let (auto_detect_game, only_record_in_game) = {
-            let sh = shared.lock();
-            (
-                sh.config.auto_detect_game,
-                sh.config.replay_mode == ReplayMode::WhileGameOpen,
-            )
+        let cfg = shared.lock().config.clone();
+        let game = follow_game(&mut follower, &mut *probe, &cfg);
+        let waiting = cfg.replay_mode == ReplayMode::WhileGameOpen && game.is_none();
+        if waiting {
+            // Whatever comes next is a new game: a new buffer and a new chance for the GPU
+            fresh = true;
+            gave_up = false;
+            consecutive_fast_failures = 0;
+            mode_fast_failures = 0;
+            pipeline_mode = CapturePipelineMode::initial_for(&detected_enc);
+        }
+        let too_late_to_save = {
+            let mut sh = shared.lock();
+            sh.waiting_for_game = waiting;
+            sh.active_game = game.clone();
+            sh.capture_ended.is_some()
+                && sh
+                    .time_left_to_save(Instant::now(), parts.save_after_close)
+                    .is_none()
         };
-        if auto_detect_game || only_record_in_game {
-            let detected_game = crate::clips_overlay::detect_active_game().map(|g| g.info);
-            if detected_game.is_some() {
-                last_game_seen_at = Some(Instant::now());
-            }
-            let in_grace = last_game_seen_at.is_some_and(|t| t.elapsed() < NO_GAME_GRACE_PERIOD);
-            if only_record_in_game && detected_game.is_none() && !in_grace {
-                if !shared.lock().paused_no_game {
-                    cleanup_buffer_dir(&clips_buffer_dir());
-                }
-                {
-                    let mut sh = shared.lock();
-                    sh.running = false;
-                    sh.started_at = None;
-                    sh.paused_no_game = true;
-                    sh.separate_tracks_active = false;
-                    sh.active_game = None;
-                    sh.bookmarks.clear();
-                    let deadline = Instant::now() + GAME_POLL_INTERVAL;
-                    while !stop_flag.load(Ordering::Acquire)
-                        && want_active.load(Ordering::Acquire)
-                        && !redetect_req.load(Ordering::Acquire)
-                        && sh.config.replay_mode == ReplayMode::WhileGameOpen
-                    {
-                        let now = Instant::now();
-                        if now >= deadline {
-                            break;
-                        }
-                        wake_cv.wait_for(&mut sh, deadline - now);
-                    }
-                }
-                continue;
-            }
-            let mut sh = shared.lock();
-            sh.active_game = detected_game;
-            sh.paused_no_game = false;
-        } else {
-            let mut sh = shared.lock();
-            sh.active_game = None;
-            sh.paused_no_game = false;
+        if too_late_to_save {
+            fresh = true;
+            free_replay(&shared, &buffer);
+        }
+        if waiting || gave_up {
+            sleep_interruptible(
+                parts.poll,
+                &shared,
+                &wake_cv,
+                &stop_flag,
+                &want_active,
+                &restart_req,
+                &redetect_req,
+            );
+            continue;
         }
 
-        let tools = check_studio_tools();
-        let Some(ffmpeg) = tools.ffmpeg_path else {
-            {
-                let mut sh = shared.lock();
-                sh.running = false;
-                sh.paused_no_game = false;
-                sh.separate_tracks_active = false;
-                sh.last_error =
-                    "FFmpeg is required for Instant Replay (install in Studio tab).".into();
-            }
-            want_active.store(false, Ordering::Relaxed);
+        let installed = || check_studio_tools().ffmpeg_path;
+        let Some(ffmpeg) = parts.ffmpeg.clone().or_else(installed) else {
+            shared.lock().last_error =
+                "FFmpeg is required for Instant Replay (install in Studio tab).".into();
+            gave_up = true;
             continue;
         };
 
@@ -2490,22 +2529,29 @@ fn run_replay_supervisor(
             detected_enc.clone()
         };
 
-        let (cfg, desktop_dev, mic_dev) = {
+        let (desktop_dev, mic_dev) = {
             let mut sh = shared.lock();
             sh.encoder = active_enc.clone();
             sh.pipeline_mode = pipeline_mode;
-            (
-                sh.config.clone(),
-                sh.desktop_device_id.clone(),
-                sh.mic_device_id.clone(),
-            )
+            (sh.desktop_device_id.clone(), sh.mic_device_id.clone())
         };
         let separate_tracks_active = is_separate_tracks_mode(&cfg);
         publish_pipeline_summary(&active_enc, pipeline_mode);
 
         let (mon_w, mon_h) = primary_monitor_physical_size();
         let needs_scale = compute_scaled_dimensions(mon_w, mon_h, cfg.max_height).is_some();
-        let buf_dir = clips_buffer_dir();
+        let capture = match &parts.video_source {
+            Some(source) => (Vec::new(), source.clone(), None),
+            None => build_replay_capture_args(
+                &active_enc,
+                pipeline_mode,
+                if cfg.fps <= 30 { 30 } else { 60 },
+                cfg.max_height,
+                mon_w,
+                mon_h,
+            ),
+        };
+        let ffmpeg_args = build_replay_ffmpeg_args(&active_enc, pipeline_mode, &cfg, capture);
 
         // Open WASAPI audio capture BEFORE spawning FFmpeg so audio starts aligned with video capture
         #[cfg(windows)]
@@ -2521,15 +2567,7 @@ fn run_replay_supervisor(
             None
         };
 
-        let mut child = match spawn_ffmpeg_replay(
-            &ffmpeg,
-            &active_enc,
-            pipeline_mode,
-            &cfg,
-            &buf_dir,
-            mon_w,
-            mon_h,
-        ) {
+        let mut child = match spawn_ffmpeg_replay(&ffmpeg, &ffmpeg_args) {
             Ok(c) => c,
             Err(e) => {
                 shared.lock().last_error = e;
@@ -2564,13 +2602,28 @@ fn run_replay_supervisor(
         };
 
         let session_started = Instant::now();
+        if fresh {
+            free_replay(&shared, &buffer);
+            *buffer.lock() = new_replay_buffer(&cfg, &parts.buffer_dir);
+            fresh = false;
+        }
+        let stop_reading = Arc::new(AtomicBool::new(false));
+        let reader = child
+            .stdout
+            .take()
+            .and_then(|out| spawn_stream_reader(out, buffer.clone(), stop_reading.clone()));
         {
             let mut sh = shared.lock();
+            if let Some(ended) = sh.capture_ended.take() {
+                // Bookmarks count back from the end of the clip, which has no trace of the pause
+                let pause = session_started.saturating_duration_since(ended);
+                for (at, _) in &mut sh.bookmarks {
+                    *at += pause;
+                }
+            }
             sh.running = true;
-            sh.started_at = Some(session_started);
-            sh.paused_no_game = false;
-            sh.separate_tracks_active = separate_tracks_active;
-            sh.bookmarks.clear();
+            sh.clip_game = game;
+            sh.clip_separate_tracks = separate_tracks_active;
             if consecutive_fast_failures == 0 {
                 sh.last_error.clear();
             }
@@ -2605,14 +2658,12 @@ fn run_replay_supervisor(
         let mut last_reopen_try = Instant::now();
         let mut last_game_poll = Instant::now();
         let mut pipe_ok = true;
-        let mut paused_due_to_no_game = false;
 
         while !stop_flag.load(Ordering::Acquire)
             && want_active.load(Ordering::Acquire)
             && !restart_req.load(Ordering::Acquire)
             && !redetect_req.load(Ordering::Acquire)
             && pipe_ok
-            && !paused_due_to_no_game
         {
             let now = Instant::now();
             if now < next_tick {
@@ -2621,48 +2672,33 @@ fn run_replay_supervisor(
                 continue;
             }
 
+            if reader.as_ref().is_none_or(|r| r.is_finished()) {
+                pipe_ok = false;
+                break;
+            }
+
             // Read Copy config scalars only — zero String heap clones on the hot audio tick!
-            let (desk_vol, mic_vol, use_desk, use_mic, auto_game, only_in_game) = {
+            let (desk_vol, mic_vol, use_desk, use_mic) = {
                 let sh = shared.lock();
                 (
                     sh.config.desktop_volume.clamp(0.0, 1.5),
                     sh.config.mic_volume.clamp(0.0, 1.5),
                     sh.config.capture_desktop_audio,
                     sh.config.capture_mic_audio,
-                    sh.config.auto_detect_game,
-                    sh.config.replay_mode == ReplayMode::WhileGameOpen,
                 )
             };
 
-            // Poll foreground game & prune expired bookmarks every ~1.5s
-            if last_game_poll.elapsed() >= GAME_POLL_INTERVAL {
+            if last_game_poll.elapsed() >= parts.poll {
                 last_game_poll = Instant::now();
-                let detected_game = if auto_game || only_in_game {
-                    crate::clips_overlay::detect_active_game().map(|g| g.info)
-                } else {
-                    None
-                };
-                if detected_game.is_some() {
-                    last_game_seen_at = Some(Instant::now());
+                let cfg = shared.lock().config.clone();
+                let game = follow_game(&mut follower, &mut *probe, &cfg);
+                if cfg.replay_mode == ReplayMode::WhileGameOpen && game.is_none() {
+                    break;
                 }
-                {
-                    let mut sh = shared.lock();
-                    let buf_secs = sh.config.buffer_seconds;
-                    prune_expired_bookmarks(&mut sh.bookmarks, buf_secs, last_game_poll);
-                    sh.active_game = if auto_game || only_in_game {
-                        detected_game.clone()
-                    } else {
-                        None
-                    };
-                }
-                if only_in_game && detected_game.is_none() {
-                    let in_grace =
-                        last_game_seen_at.is_some_and(|t| t.elapsed() < NO_GAME_GRACE_PERIOD);
-                    if !in_grace {
-                        paused_due_to_no_game = true;
-                        break;
-                    }
-                }
+                let mut sh = shared.lock();
+                prune_expired_bookmarks(&mut sh.bookmarks, cfg.buffer_seconds, last_game_poll);
+                sh.active_game = game.clone();
+                sh.clip_game = game;
             }
 
             // Auto-recover if a headset/mic was unplugged or newly enabled (only clones device IDs once/sec when needed)
@@ -2746,7 +2782,9 @@ fn run_replay_supervisor(
             }
         }
 
-        // Clean shutdown of FFmpeg process (closing stdin signals EOF cleanly)
+        // Nothing after this moment belongs in a clip. With both its pipes closed FFmpeg stops.
+        let ended = Instant::now();
+        stop_reading.store(true, Ordering::Release);
         drop(stdin);
         let wait_start = Instant::now();
         let mut exited = false;
@@ -2767,19 +2805,23 @@ fn run_replay_supervisor(
             .and_then(|h| h.join().ok())
             .unwrap_or_default();
 
+        let problem = match reader.map(|r| r.join()) {
+            Some(Ok(result)) => result.err(),
+            _ => Some(StreamProblem::Unreadable("The video reader stopped".into())),
+        };
+        if stop_flag.load(Ordering::Acquire) {
+            // Before saying it stopped: quitting waits for that, and no file may stay behind
+            buffer.lock().clear();
+        }
         {
             let mut sh = shared.lock();
             sh.running = false;
-            sh.started_at = None;
-            sh.separate_tracks_active = false;
-            if paused_due_to_no_game {
-                sh.paused_no_game = true;
-                sh.bookmarks.clear();
-            }
+            sh.capture_ended = Some(ended);
         }
 
-        if paused_due_to_no_game {
-            cleanup_buffer_dir(&clips_buffer_dir());
+        if let Some(StreamProblem::NotKept(error)) = &problem {
+            shared.lock().last_error = error.clone();
+            gave_up = true;
             continue;
         }
 
@@ -2793,9 +2835,12 @@ fn run_replay_supervisor(
                 .lines()
                 .rev()
                 .find(|l| !l.trim().is_empty())
-                .unwrap_or("FFmpeg replay process exited unexpectedly")
-                .trim()
-                .to_string();
+                .map(|l| l.trim().to_string())
+                .or(match problem {
+                    Some(StreamProblem::Unreadable(error)) => Some(error),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "FFmpeg replay process exited unexpectedly".into());
 
             if session_started.elapsed() < Duration::from_secs(5) {
                 consecutive_fast_failures += 1;
@@ -2842,7 +2887,7 @@ fn run_replay_supervisor(
                 }
 
                 if consecutive_fast_failures >= 8 {
-                    want_active.store(false, Ordering::Relaxed);
+                    gave_up = true;
                     shared.lock().last_error =
                         format!("Instant Replay paused after repeated errors: {last_line}");
                     continue;
@@ -2875,7 +2920,22 @@ fn run_replay_supervisor(
         }
     }
 
-    cleanup_buffer_dir(&clips_buffer_dir());
+    follower.clear(&mut *probe);
+    buffer.lock().clear();
+}
+
+/// The open game, when these settings have any use for it.
+fn follow_game(
+    follower: &mut GameFollower,
+    probe: &mut dyn GameProbe,
+    cfg: &ClipsConfig,
+) -> Option<ActiveGameInfo> {
+    if cfg.replay_mode == ReplayMode::WhileGameOpen || cfg.auto_detect_game {
+        follower.poll(Instant::now(), probe, cfg)
+    } else {
+        follower.clear(probe);
+        None
+    }
 }
 
 // ============================================================================
@@ -4369,6 +4429,9 @@ pub fn export_clip_for_discord_tier(
 }
 
 #[cfg(test)]
+mod recorder_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4797,8 +4860,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_ffmpeg_args_combine_3track_filter_complex_and_av1_fmp4_cleanly() {
-        let buf_dir = Path::new("C:/tmp/buf");
+    fn replay_ffmpeg_args_combine_3track_filter_complex_and_send_one_format() {
         let mut cfg = ClipsConfig {
             separate_audio_tracks: true,
             capture_desktop_audio: true,
@@ -4808,20 +4870,33 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. AV1 AMF ZeroCopyPrimary (HAS video filter + 3-track audio + fMP4 HLS)
+        let screen_args = |enc: &GpuEncoderInfo, cfg: &ClipsConfig| {
+            let mode = CapturePipelineMode::ZeroCopyPrimary;
+            let capture = build_replay_capture_args(enc, mode, cfg.fps, cfg.max_height, 2560, 1440);
+            build_replay_ffmpeg_args(enc, mode, cfg, capture)
+        };
+        let one_stream = |args: &[String]| {
+            let end = [
+                "-f",
+                "mp4",
+                "-movflags",
+                "+frag_keyframe+empty_moov+default_base_moof",
+                "-frag_duration",
+                "200000",
+                "-flush_packets",
+                "1",
+                "pipe:1",
+            ];
+            args.ends_with(&end.map(String::from)) && !args.iter().any(|a| a.contains("hls"))
+        };
+
+        // 1. AV1 AMF ZeroCopyPrimary (HAS video filter + 3-track audio)
         let av1_amf = GpuEncoderInfo {
             codec: "av1_amf".into(),
             label: "AMD AMF AV1".into(),
             is_hardware: true,
         };
-        let args = build_replay_ffmpeg_args(
-            &av1_amf,
-            CapturePipelineMode::ZeroCopyPrimary,
-            &cfg,
-            buf_dir,
-            2560,
-            1440,
-        );
+        let args = screen_args(&av1_amf, &cfg);
         assert!(
             !args.iter().any(|a| a == "-vf"),
             "MUST NEVER emit -vf alongside -filter_complex"
@@ -4853,96 +4928,67 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-b:a:0", "192k"]));
         assert!(args.windows(2).any(|w| w == ["-b:a:1", "160k"]));
         assert!(args.windows(2).any(|w| w == ["-b:a:2", "128k"]));
-        // AV1 fMP4 HLS assertions
-        assert!(args.windows(2).any(|w| w == ["-hls_segment_type", "fmp4"]));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["-hls_fmp4_init_filename", "init.mp4"]));
-        assert!(args.iter().any(|a| a.ends_with("seg_%05d.m4s")));
+        assert!(one_stream(&args));
 
-        // 2. AV1 NVENC ZeroCopyPrimary (NO video filter + 3-track audio + fMP4 HLS)
+        // 2. AV1 NVENC ZeroCopyPrimary (NO video filter + 3-track audio)
         let av1_nv = GpuEncoderInfo {
             codec: "av1_nvenc".into(),
             label: "NVIDIA NVENC AV1".into(),
             is_hardware: true,
         };
-        let args_nv = build_replay_ffmpeg_args(
-            &av1_nv,
-            CapturePipelineMode::ZeroCopyPrimary,
-            &cfg,
-            buf_dir,
-            2560,
-            1440,
-        );
+        let args_nv = screen_args(&av1_nv, &cfg);
         assert!(!args_nv.iter().any(|a| a == "-vf"));
         assert!(args_nv.windows(2).any(|w| w == ["-map", "0:v"]));
         assert!(args_nv.windows(2).any(|w| w == ["-map", "[a_mix]"]));
         assert!(args_nv.windows(2).any(|w| w == ["-map", "[a_game]"]));
         assert!(args_nv.windows(2).any(|w| w == ["-map", "[a_mic]"]));
-        assert!(args_nv
-            .windows(2)
-            .any(|w| w == ["-hls_segment_type", "fmp4"]));
+        assert!(one_stream(&args_nv));
 
-        // 3. HEVC NVENC with separate_audio_tracks = false -> 2-ch stereo + .ts HLS
+        // 3. HEVC NVENC with separate_audio_tracks = false -> 2-ch stereo
         cfg.separate_audio_tracks = false;
         let hevc_nv = GpuEncoderInfo {
             codec: "hevc_nvenc".into(),
             label: "NVIDIA NVENC HEVC".into(),
             is_hardware: true,
         };
-        let args_2ch = build_replay_ffmpeg_args(
-            &hevc_nv,
-            CapturePipelineMode::ZeroCopyPrimary,
-            &cfg,
-            buf_dir,
-            2560,
-            1440,
-        );
+        let args_2ch = screen_args(&hevc_nv, &cfg);
         assert!(args_2ch.windows(2).any(|w| w == ["-ac", "2"]));
         assert!(!args_2ch.iter().any(|a| a == "-filter_complex"));
         assert!(args_2ch.windows(2).any(|w| w == ["-map", "0:v"]));
         assert!(args_2ch.windows(2).any(|w| w == ["-map", "1:a"]));
-        assert!(!args_2ch.iter().any(|a| a == "-hls_segment_type"));
-        assert!(args_2ch.iter().any(|a| a.ends_with("seg_%05d.ts")));
+        assert!(one_stream(&args_2ch));
 
-        // 4. save_replay args always include -map 0 and support fMP4 + 3-track metadata
-        let save_fmp4 = build_save_replay_ffmpeg_args(
-            Path::new("snap/buffer.m3u8"),
-            true,
-            true,
-            Path::new("out.mp4"),
-        );
-        assert!(save_fmp4
-            .windows(2)
-            .any(|w| w == ["-allowed_extensions", "ALL"]));
-        assert!(save_fmp4.windows(2).any(|w| w == ["-map", "0"]));
-        assert!(save_fmp4.windows(2).any(|w| w == ["-c", "copy"]));
-        assert!(save_fmp4
+        // 4. Saving reads the held stream and copies every track
+        let save = build_save_replay_ffmpeg_args(true, Path::new("out.mp4"));
+        assert!(save.windows(4).any(|w| w == ["-f", "mp4", "-i", "pipe:0"]));
+        assert!(save.windows(2).any(|w| w == ["-map", "0"]));
+        assert!(save.windows(2).any(|w| w == ["-c", "copy"]));
+        assert!(save
             .windows(2)
             .any(|w| w == ["-metadata:s:a:1", "title=Game"]));
-
-        let save_ts = build_save_replay_ffmpeg_args(
-            Path::new("snap/concat.txt"),
-            false,
-            true,
-            Path::new("out.mp4"),
-        );
-        assert!(save_ts.windows(2).any(|w| w == ["-f", "concat"]));
-        assert!(save_ts.windows(2).any(|w| w == ["-map", "0"]));
+        assert_eq!(save.last().map(String::as_str), Some("out.mp4"));
+        let save_single = build_save_replay_ffmpeg_args(false, Path::new("out.mp4"));
+        assert!(!save_single.iter().any(|a| a.starts_with("-metadata")));
     }
 
     #[test]
-    fn hls_playlist_parsing_and_snapshot_generation_handle_ts_and_fmp4() {
-        let m3u8 = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.000000,\nseg_00001.m4s\n#EXTINF:2.016667,\nseg_00002.m4s\n";
-        let parsed = parse_hls_playlist_segments(m3u8);
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].0, "seg_00001.m4s");
-        assert_eq!(parsed[1].1, "#EXTINF:2.016667,");
+    fn replay_estimate_matches_what_the_design_promises() {
+        let estimate = |quality: &str, buffer_seconds| {
+            let e = replay_estimate(&ClipsConfig {
+                quality: quality.into(),
+                buffer_seconds,
+                ..Default::default()
+            });
+            (e.memory_mb, (e.disk_gb_per_hour * 10.0).round() / 10.0)
+        };
+        assert_eq!(estimate("Balanced", 60), (109, 4.7));
+        assert_eq!(estimate("Compact", 60), (71, 2.9));
+        assert_eq!(estimate("High", 120), (337, 7.4));
 
-        let snap = build_snapshot_hls_playlist(&parsed, true);
-        assert!(snap.contains("#EXT-X-MAP:URI=\"init.mp4\""));
-        assert!(snap.contains("seg_00001.m4s"));
-        assert!(snap.contains("#EXT-X-ENDLIST"));
+        // The cap leaves room for a clip that begins up to 2 s early, not much more
+        let cfg = ClipsConfig::default();
+        let cap_mb = replay_max_bytes(&cfg) as f32 / 1e6;
+        assert!((112.0..=125.0).contains(&cap_mb), "{cap_mb} MB");
     }
 
     #[test]

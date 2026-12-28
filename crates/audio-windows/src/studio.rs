@@ -234,6 +234,31 @@ pub(crate) fn run_cmd_output_in_job(cmd: &mut Command) -> std::io::Result<Output
     child.wait_with_output()
 }
 
+/// Like [`run_cmd_output_in_job`], while `feed` writes the program's input.
+pub(crate) fn run_cmd_output_in_job_with_input(
+    cmd: &mut Command,
+    feed: impl FnOnce(&mut dyn Write) -> std::io::Result<()> + Send,
+) -> std::io::Result<Output> {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    assign_child_to_kill_job(&child);
+    let input = child.stdin.take();
+    std::thread::scope(|scope| {
+        let feeder = scope.spawn(move || match input {
+            Some(mut input) => feed(&mut input),
+            None => Ok(()),
+        });
+        let output = child.wait_with_output()?;
+        match feeder.join() {
+            // It stopped reading: its own output says why
+            Ok(Err(e)) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e),
+            _ => Ok(output),
+        }
+    })
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StudioToolsStatus {
     pub yt_dlp_path: Option<PathBuf>,

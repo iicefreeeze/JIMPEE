@@ -12,7 +12,6 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 
 /// Far above any real fragment: a bigger one means the stream is not what we think it is.
 const MAX_BOX_BYTES: u64 = 64 * 1024 * 1024;
@@ -297,6 +296,8 @@ fn read_fragment(moof: &[u8], tracks: &[Track]) -> Result<(bool, Vec<TrackClock>
 
 /// Everything from one key image to just before the next.
 struct Group {
+    /// The header its fragments need
+    init: Arc<Vec<u8>>,
     start_sec: f64,
     bytes: u64,
     pieces: Pieces,
@@ -338,13 +339,12 @@ pub struct ReplayBuffer {
     dir: PathBuf,
     keep_seconds: f64,
     max_bytes: u64,
-    init: Vec<u8>,
+    init: Arc<Vec<u8>>,
     groups: VecDeque<Group>,
     bytes: u64,
     /// Added to the times of the running FFmpeg, whose clock starts at zero
     offset_sec: f64,
     end_sec: f64,
-    last_push: Option<Instant>,
 }
 
 impl ReplayBuffer {
@@ -355,22 +355,23 @@ impl ReplayBuffer {
             dir,
             keep_seconds: f64::from(keep_seconds),
             max_bytes,
-            init: Vec::new(),
+            init: Arc::default(),
             groups: VecDeque::new(),
             bytes: 0,
             offset_sec: 0.0,
             end_sec: 0.0,
-            last_push: None,
         }
     }
 
     pub fn push(&mut self, item: StreamItem) -> Result<(), String> {
         match item {
-            // Same settings as before: FFmpeg was restarted, carry on after what is held
-            StreamItem::Init(init) if init == self.init => self.offset_sec = self.end_sec,
             StreamItem::Init(init) => {
-                self.clear();
-                self.init = init;
+                // FFmpeg was restarted: carry on after what is held. With another header (the
+                // screen changed size, say) it cannot be the same video, so a new part begins.
+                self.offset_sec = self.end_sec;
+                if init != *self.init {
+                    self.init = Arc::new(init);
+                }
             }
             StreamItem::Fragment(fragment) => self
                 .push_fragment(fragment)
@@ -387,6 +388,7 @@ impl ReplayBuffer {
                 ReplayStorage::Disk => Pieces::Disk(DiskPart::create(&self.dir)?),
             };
             self.groups.push_back(Group {
+                init: self.init.clone(),
                 start_sec: fragment.start_sec,
                 bytes: 0,
                 pieces,
@@ -407,7 +409,6 @@ impl ReplayBuffer {
         group.bytes += len;
         self.bytes += len;
         self.end_sec = self.end_sec.max(fragment.end_sec);
-        self.last_push = Some(Instant::now());
 
         let keep_from = self.end_sec - self.keep_seconds;
         while self.groups.get(1).is_some_and(|g| g.start_sec <= keep_from)
@@ -431,33 +432,41 @@ impl ReplayBuffer {
         self.bytes
     }
 
-    pub fn last_push(&self) -> Option<Instant> {
-        self.last_push
-    }
-
-    /// What a clip saved now would contain, untouched by whatever happens to the buffer next.
-    pub fn snapshot(&self) -> Result<Option<ReplaySnapshot>, String> {
-        if self.groups.is_empty() {
-            return Ok(None);
-        }
-        let mut pieces = Vec::new();
+    /// What would be saved now, untouched by whatever happens to the buffer next. Usually one
+    /// video, oldest part first when the picture changed on the way; empty when nothing is held.
+    pub fn snapshot(&self) -> Result<Vec<ReplaySnapshot>, String> {
+        let mut parts: Vec<ReplaySnapshot> = Vec::new();
         for group in &self.groups {
-            match &group.pieces {
-                Pieces::Memory(held) => {
-                    pieces.extend(held.iter().cloned().map(SnapshotPiece::Memory));
+            let same_video = parts
+                .last()
+                .is_some_and(|part| Arc::ptr_eq(&part.init, &group.init));
+            if !same_video {
+                if let Some(previous) = parts.last_mut() {
+                    previous.end_sec = group.start_sec;
                 }
-                Pieces::Disk(part) => {
-                    let file = File::open(&part.path)
-                        .map_err(|e| format!("Cannot read {}: {e}", part.path.display()))?;
-                    pieces.push(SnapshotPiece::Disk(file, group.bytes));
+                parts.push(ReplaySnapshot {
+                    init: group.init.clone(),
+                    pieces: Vec::new(),
+                    start_sec: group.start_sec,
+                    end_sec: self.end_sec,
+                    buffer_end_sec: self.end_sec,
+                });
+            }
+            let Some(part) = parts.last_mut() else {
+                continue;
+            };
+            match &group.pieces {
+                Pieces::Memory(held) => part
+                    .pieces
+                    .extend(held.iter().cloned().map(SnapshotPiece::Memory)),
+                Pieces::Disk(on_disk) => {
+                    let file = File::open(&on_disk.path)
+                        .map_err(|e| format!("Cannot read {}: {e}", on_disk.path.display()))?;
+                    part.pieces.push(SnapshotPiece::Disk(file, group.bytes));
                 }
             }
         }
-        Ok(Some(ReplaySnapshot {
-            init: self.init.clone(),
-            pieces,
-            duration_sec: self.buffered_seconds(),
-        }))
+        Ok(parts)
     }
 
     pub fn clear(&mut self) {
@@ -466,11 +475,10 @@ impl ReplayBuffer {
         if had_files {
             let _ = fs::remove_dir(&self.dir);
         }
-        self.init.clear();
+        self.init = Arc::default();
         self.bytes = 0;
         self.offset_sec = 0.0;
         self.end_sec = 0.0;
-        self.last_push = None;
     }
 }
 
@@ -488,14 +496,21 @@ enum SnapshotPiece {
 
 /// A complete fragmented MP4, ready to be written out.
 pub struct ReplaySnapshot {
-    init: Vec<u8>,
+    init: Arc<Vec<u8>>,
     pieces: Vec<SnapshotPiece>,
-    duration_sec: f32,
+    start_sec: f64,
+    end_sec: f64,
+    buffer_end_sec: f64,
 }
 
 impl ReplaySnapshot {
     pub fn duration_sec(&self) -> f32 {
-        self.duration_sec
+        (self.end_sec - self.start_sec) as f32
+    }
+
+    /// How long before the end of the buffer this part ends.
+    pub fn age_sec(&self) -> f32 {
+        (self.buffer_end_sec - self.end_sec) as f32
     }
 
     pub fn write_to(&mut self, out: &mut dyn Write) -> io::Result<()> {
@@ -540,12 +555,9 @@ mod tests {
 
     fn saved_bytes(buffer: &ReplayBuffer) -> Vec<u8> {
         let mut out = Vec::new();
-        buffer
-            .snapshot()
-            .expect("snapshot")
-            .expect("something to save")
-            .write_to(&mut out)
-            .expect("snapshot is readable");
+        let mut parts = buffer.snapshot().expect("snapshot");
+        assert_eq!(parts.len(), 1);
+        parts[0].write_to(&mut out).expect("snapshot is readable");
         out
     }
 
@@ -620,14 +632,12 @@ mod tests {
         for storage in BOTH {
             let dir = scratch_dir("keeps");
             let mut buffer = ReplayBuffer::new(storage, dir.clone(), 4, NO_CAP);
-            assert!(buffer.snapshot().unwrap().is_none());
-            assert!(buffer.last_push().is_none());
+            assert!(buffer.snapshot().unwrap().is_empty());
             feed(&mut buffer, parse(STREAM, 65_536));
             let held = buffer.buffered_seconds();
             assert!((4.0..=6.1).contains(&held), "{storage:?} holds {held} s");
-            assert!(buffer.last_push().is_some());
 
-            let duration = buffer.snapshot().unwrap().unwrap().duration_sec();
+            let duration = buffer.snapshot().unwrap()[0].duration_sec();
             assert_eq!(duration, held);
             let saved = parse(&saved_bytes(&buffer), 65_536);
             let frags = fragments(&saved);
@@ -669,7 +679,7 @@ mod tests {
         buffer.clear();
         assert_eq!(files_in(&dir), 0);
         assert_eq!(buffer.buffered_seconds(), 0.0);
-        assert!(buffer.snapshot().unwrap().is_none());
+        assert!(buffer.snapshot().unwrap().is_empty());
     }
 
     #[test]
@@ -682,7 +692,7 @@ mod tests {
             .find_map(|item| buffer.push(item).err())
             .expect("the folder is refused");
         assert!(error.contains(&*not_a_folder.to_string_lossy()), "{error}");
-        assert!(buffer.snapshot().unwrap().is_none());
+        assert!(buffer.snapshot().unwrap().is_empty());
         let _ = fs::remove_file(not_a_folder);
     }
 
@@ -701,7 +711,7 @@ mod tests {
             assert!(buffer.bytes() <= cap, "{} bytes held", buffer.bytes());
         }
         // Nothing usable is left, and that is said rather than saved as a broken file
-        assert!(buffer.snapshot().unwrap().is_none());
+        assert!(buffer.snapshot().unwrap().is_empty());
 
         // The next key image starts it again
         feed(&mut buffer, parse(STREAM, 65_536));
@@ -730,17 +740,34 @@ mod tests {
     }
 
     #[test]
-    fn different_stream_starts_empty() {
-        let mut buffer =
-            ReplayBuffer::new(ReplayStorage::Memory, PathBuf::from("unused"), 20, NO_CAP);
-        feed(&mut buffer, parse(STREAM, 65_536));
-        let mut other = parse(STREAM, 65_536);
-        if let StreamItem::Init(init) = &mut other[0] {
-            *init.last_mut().unwrap() ^= 1;
+    fn a_different_stream_becomes_a_part_of_its_own() {
+        for storage in BOTH {
+            let dir = scratch_dir("parts");
+            let mut buffer = ReplayBuffer::new(storage, dir, 15, NO_CAP);
+            feed(&mut buffer, parse(STREAM, 65_536));
+            let mut other = parse(STREAM, 65_536);
+            if let StreamItem::Init(init) = &mut other[0] {
+                *init.last_mut().unwrap() ^= 1;
+            }
+            let other_init = other[0].clone();
+            feed(&mut buffer, other.clone());
+            feed(&mut buffer, other[..12].to_vec());
+
+            // 12 s, then 12 s and 2 s of the other: 11 s ago is in the second part
+            let mut parts = buffer.snapshot().unwrap();
+            assert_eq!(parts.len(), 2, "{storage:?}");
+            let ages: Vec<f32> = parts.iter().map(|p| p.age_sec().round()).collect();
+            assert_eq!(ages, [14.0, 0.0]);
+            let held: f32 = parts.iter().map(|p| p.duration_sec()).sum();
+            assert!((held - buffer.buffered_seconds()).abs() < 0.2);
+            assert!((15.0..=17.2).contains(&held), "{storage:?} holds {held} s");
+
+            let mut newest = Vec::new();
+            parts[1].write_to(&mut newest).unwrap();
+            let newest = parse(&newest, 65_536);
+            assert!(newest[0] == other_init);
+            assert_eq!(fragments(&newest).len(), 61 + 11);
         }
-        other.truncate(6);
-        feed(&mut buffer, other);
-        assert!(buffer.buffered_seconds() < 1.5);
     }
 
     #[test]
@@ -753,7 +780,7 @@ mod tests {
             let half = items.len() / 2 + 4;
             feed(&mut buffer, items[..half].to_vec());
             let expected = saved_bytes(&buffer);
-            let mut snapshot = buffer.snapshot().unwrap().unwrap();
+            let mut snapshot = buffer.snapshot().unwrap().remove(0);
             feed(&mut buffer, items[half..].to_vec());
             buffer.clear();
             let mut out = Vec::new();
