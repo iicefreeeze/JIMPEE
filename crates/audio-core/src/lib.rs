@@ -12,8 +12,8 @@ pub use config::{
 pub use model::{
     AudioDeviceInfo, AudioSessionInfo, ChannelId, ChannelMixState, ClipAspectMode, ClipAudioMix,
     ClipBookmark, ClipNleProject, ClipSegment, ClipsConfig, DeviceFlow, DriverStatus, EqPreset,
-    HotkeyConfig, JimpeeConfig, MeterSnapshot, MicApoStatus, SoundClip, SoundboardConfig,
-    StreamerModeConfig,
+    HotkeyConfig, JimpeeConfig, MeterSnapshot, MicApoStatus, ReplayMode, ReplayStorage, SoundClip,
+    SoundboardConfig, StreamerModeConfig,
 };
 pub use presets::built_in_presets;
 
@@ -149,7 +149,7 @@ mod tests {
         // 1e40 deserializes to f32::INFINITY -> sanitized back to neutral 0.0
         assert_eq!(cfg.chatmix, 0.0);
         assert_eq!(cfg.clips.fps, 60);
-        assert_eq!(cfg.clips.buffer_seconds, 30);
+        assert_eq!(cfg.clips.buffer_seconds, 60);
         assert_eq!(cfg.app_routes.get("discord.exe"), Some(&ChannelId::Chat));
         assert!(!cfg.app_routes.contains_key("Discord.EXE"));
         assert_eq!(cfg.app_output_pins.len(), 1);
@@ -290,6 +290,58 @@ mod tests {
     }
 
     #[test]
+    fn old_clip_settings_move_to_one_minute_and_keep_the_shortcut() {
+        let load = |clips: &str| {
+            let mut cfg: JimpeeConfig =
+                serde_json::from_str(&format!(r#"{{"clips": {clips}}}"#)).unwrap();
+            cfg.sanitize();
+            cfg
+        };
+        let old = load(
+            r#"{"enabled": true, "buffer_seconds": 30, "save_hotkey": "Alt+F10", "only_record_in_game": false}"#,
+        );
+        assert!(old.clips.enabled);
+        assert_eq!(old.clips.buffer_seconds, 60);
+        assert_eq!(old.clips.save_hotkey, "Alt+F10");
+        assert_eq!(old.clips.replay_mode, ReplayMode::WhileGameOpen);
+        assert_eq!(old.clips.replay_storage, ReplayStorage::Memory);
+
+        // Any other length was a choice
+        for secs in [15, 120] {
+            let kept = load(&format!(r#"{{"buffer_seconds": {secs}}}"#));
+            assert_eq!(kept.clips.buffer_seconds, secs);
+        }
+
+        // 30 s picked after the move is a choice too
+        let mut chosen = old;
+        chosen.clips.buffer_seconds = 30;
+        let mut again: JimpeeConfig =
+            serde_json::from_str(&serde_json::to_string(&chosen).unwrap()).unwrap();
+        again.sanitize();
+        assert_eq!(again.clips.buffer_seconds, 30);
+
+        let fresh = ClipsConfig::default();
+        assert_eq!(fresh.buffer_seconds, 60);
+        assert_eq!(fresh.save_hotkey, "Ctrl+G");
+    }
+
+    #[test]
+    fn apps_marked_as_not_a_game_are_remembered_once_whatever_the_case() {
+        let mut cfg = JimpeeConfig::default();
+        cfg.clips.mark_not_game(" Foo.EXE ");
+        cfg.clips.mark_not_game("foo.exe");
+        cfg.clips.mark_not_game("  ");
+        assert_eq!(cfg.clips.not_games, vec!["foo.exe".to_string()]);
+        assert!(cfg.clips.is_not_game("FOO.exe"));
+        assert!(!cfg.clips.is_not_game("bar.exe"));
+
+        // Hand-edited settings file
+        cfg.clips.not_games = vec![" Player.EXE".into(), "player.exe".into(), "".into()];
+        cfg.sanitize();
+        assert_eq!(cfg.clips.not_games, vec!["player.exe".to_string()]);
+    }
+
+    #[test]
     fn clips_config_new_fields_defaults_backwards_compat_and_codec_sanitize() {
         // Legacy ClipsConfig JSON missing all new fields must deserialize with proper defaults
         let legacy: ClipsConfig = serde_json::from_str(r#"{"fps": 30}"#).unwrap();
@@ -297,7 +349,8 @@ mod tests {
         assert_eq!(legacy.video_codec, "h264");
         assert!(legacy.separate_audio_tracks);
         assert!(legacy.auto_detect_game);
-        assert!(!legacy.only_record_in_game);
+        assert_eq!(legacy.replay_mode, ReplayMode::WhileGameOpen);
+        assert_eq!(legacy.replay_storage, ReplayStorage::Memory);
         assert!(legacy.show_save_overlay);
         assert_eq!(legacy.bookmark_hotkey, "Ctrl+Alt+F9");
 

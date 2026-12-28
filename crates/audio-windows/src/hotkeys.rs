@@ -320,7 +320,7 @@ mod tests {
             "mixer hotkeys must stay disabled when cfg.enabled is false"
         );
         assert!(bindings.iter().any(|(id, spec, a)| *id == 7
-            && spec == "Alt+F10"
+            && spec == "Ctrl+G"
             && *a == HotkeyAction::SaveReplayClip));
         assert!(bindings.iter().any(|(id, spec, a)| {
             *id == 8 && spec == "Ctrl+Alt+F9" && *a == HotkeyAction::ClipBookmark

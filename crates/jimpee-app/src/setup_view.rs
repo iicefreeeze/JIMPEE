@@ -1,7 +1,8 @@
 use crate::theme::*;
 use crate::widgets::*;
 use audio_core::{
-    AudioDeviceInfo, ChannelId, DeviceFlow, DriverStatus, JimpeeConfig, MeterSnapshot, MicApoStatus,
+    AudioDeviceInfo, ChannelId, DeviceFlow, DriverStatus, JimpeeConfig, MeterSnapshot,
+    MicApoStatus, ReplayMode,
 };
 use audio_windows::{
     default_physical_capture_device, default_physical_render_device, parse_hotkey,
@@ -74,7 +75,7 @@ pub struct SetupUiState {
     pub clips_quality: String,
     pub clips_capture_mic: bool,
     pub clips_separate_tracks: bool,
-    pub clips_only_in_game: bool,
+    pub clips_replay_mode: ReplayMode,
     pub clips_save_hotkey: String,
     pub clips_hotkey_error: String,
     pub start_with_windows: bool,
@@ -96,14 +97,14 @@ impl Default for SetupUiState {
             mic_ai_nc_enabled: true,
             mic_noise_gate_enabled: true,
             clips_enabled: false,
-            clips_buffer_seconds: 30,
+            clips_buffer_seconds: 60,
             clips_max_height: 1080,
             clips_fps: 60,
             clips_quality: "Balanced".to_string(),
             clips_capture_mic: true,
             clips_separate_tracks: true,
-            clips_only_in_game: false,
-            clips_save_hotkey: "Alt+F10".to_string(),
+            clips_replay_mode: ReplayMode::default(),
+            clips_save_hotkey: "Ctrl+G".to_string(),
             clips_hotkey_error: String::new(),
             start_with_windows: false,
             start_with_windows_touched: false,
@@ -166,9 +167,9 @@ impl SetupUiState {
             },
             clips_capture_mic: cfg.clips.capture_mic_audio,
             clips_separate_tracks: cfg.clips.separate_audio_tracks,
-            clips_only_in_game: cfg.clips.only_record_in_game,
+            clips_replay_mode: cfg.clips.replay_mode,
             clips_save_hotkey: if cfg.clips.save_hotkey.trim().is_empty() {
-                "Alt+F10".to_string()
+                "Ctrl+G".to_string()
             } else {
                 cfg.clips.save_hotkey.clone()
             },
@@ -192,7 +193,7 @@ impl SetupUiState {
             true
         } else {
             self.clips_hotkey_error = format!(
-                "Invalid hotkey '{}' — use '+' between modifier and key (e.g. Alt+F10).",
+                "Invalid hotkey '{}' — use '+' between modifier and key (e.g. Ctrl+G).",
                 trimmed
             );
             false
@@ -1127,6 +1128,19 @@ fn render_step_clips(
             .num_columns(2)
             .spacing([18.0, 10.0])
             .show(ui, |ui| {
+                ui.label(RichText::new("Get Ready").size(12.0).color(TEXT_SECONDARY));
+                ui.horizontal(|ui| {
+                    for (mode, label) in [
+                        (ReplayMode::WhileGameOpen, "While a game is open"),
+                        (ReplayMode::Always, "Always"),
+                    ] {
+                        if choice_pill(ui, label, state.clips_replay_mode == mode) {
+                            state.clips_replay_mode = mode;
+                        }
+                    }
+                });
+                ui.end_row();
+
                 // Replay length
                 ui.label(
                     RichText::new("Replay Length")
@@ -1185,7 +1199,7 @@ fn render_step_clips(
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut state.clips_save_hotkey)
                             .desired_width(145.0)
-                            .hint_text("Alt+F10"),
+                            .hint_text("Ctrl+G"),
                     );
                     if resp.changed() {
                         state.validate_clips_hotkey();
@@ -1230,16 +1244,6 @@ fn render_step_clips(
             "Lets you mute or rebalance your voice separately inside the built-in Clip Editor.",
             &mut state.clips_separate_tracks,
             state.clips_capture_mic,
-        );
-        ui.add_space(4.0);
-        ui.separator();
-        ui.add_space(4.0);
-        toggle_option_row(
-            ui,
-            "Only Record When In-Game",
-            "Automatically pauses replay capture while you are on your desktop.",
-            &mut state.clips_only_in_game,
-            true,
         );
     });
 }
@@ -1762,7 +1766,9 @@ mod tests {
         assert_eq!(st.selected_output_id.as_deref(), Some("headset-1"));
         assert_eq!(st.selected_mic_id.as_deref(), Some("mic-1"));
         assert!(!st.clips_enabled);
-        assert_eq!(st.clips_buffer_seconds, 30);
+        assert_eq!(st.clips_buffer_seconds, 60);
+        assert_eq!(st.clips_replay_mode, ReplayMode::WhileGameOpen);
+        assert_eq!(st.clips_save_hotkey, "Ctrl+G");
     }
 
     #[test]

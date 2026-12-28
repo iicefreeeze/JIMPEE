@@ -1,6 +1,8 @@
 use crate::theme::*;
 use crate::widgets::*;
-use audio_core::{ClipAspectMode, ClipBookmark, ClipNleProject, ClipsConfig};
+use audio_core::{
+    ClipAspectMode, ClipBookmark, ClipNleProject, ClipsConfig, ReplayMode, ReplayStorage,
+};
 use audio_windows::{
     compute_waveform_peaks, ClipEditorMedia, ClipSidecarMeta, ClipTrackInfo, ClipsRuntimeState,
     DiscordTier, RgbFrame, SavedClipInfo, StudioToolsStatus,
@@ -2214,6 +2216,40 @@ fn show_clips_settings_page(
                     .num_columns(2)
                     .spacing([24.0, 10.0])
                     .show(ui, |ui| {
+                        ui.label(RichText::new("Get Ready").size(11.8).color(TEXT_SECONDARY));
+                        if draw_pill_selector(
+                            ui,
+                            &[
+                                (ReplayMode::WhileGameOpen, "While a game is open"),
+                                (ReplayMode::Always, "Always"),
+                            ],
+                            &mut cfg.replay_mode,
+                        ) {
+                            events.push(ClipsEvent::ConfigChanged {
+                                restart_recorder: true,
+                            });
+                        }
+                        ui.end_row();
+
+                        ui.label(
+                            RichText::new("Keep the Last Minute In")
+                                .size(11.8)
+                                .color(TEXT_SECONDARY),
+                        );
+                        if draw_pill_selector(
+                            ui,
+                            &[
+                                (ReplayStorage::Memory, "Memory"),
+                                (ReplayStorage::Disk, "Disk"),
+                            ],
+                            &mut cfg.replay_storage,
+                        ) {
+                            events.push(ClipsEvent::ConfigChanged {
+                                restart_recorder: true,
+                            });
+                        }
+                        ui.end_row();
+
                         ui.label(
                             RichText::new("Buffer Duration")
                                 .size(11.8)
@@ -2587,17 +2623,6 @@ fn show_clips_settings_page(
                             });
                         }
                         if ui
-                            .checkbox(&mut cfg.only_record_in_game, "Record Only In-Game")
-                            .on_hover_text(
-                                "Automatically pauses GPU replay capture on the desktop and resumes as soon as you enter a game.",
-                            )
-                            .changed()
-                        {
-                            events.push(ClipsEvent::ConfigChanged {
-                                restart_recorder: false,
-                            });
-                        }
-                        if ui
                             .checkbox(&mut cfg.show_save_overlay, "Save Overlay Toast")
                             .on_hover_text(
                                 "Shows a sleek non-intrusive corner toast notification when you save a clip or drop a bookmark.",
@@ -2630,7 +2655,7 @@ fn show_clips_settings_page(
                 );
                 ui.label(
                     RichText::new(
-                        "Use '+' between modifiers and key (e.g. Alt+F10, Ctrl+Alt+F9, F13). Leave empty to disable.",
+                        "Use '+' between modifiers and key (e.g. Ctrl+G, Ctrl+Alt+F9, F13). Leave empty to disable.",
                     )
                     .size(11.0)
                     .color(TEXT_MUTED),
@@ -2650,7 +2675,7 @@ fn show_clips_settings_page(
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut cfg.save_hotkey)
-                                    .hint_text("e.g. Alt+F10")
+                                    .hint_text("e.g. Ctrl+G")
                                     .desired_width(148.0),
                             );
                             let enter =
@@ -3476,7 +3501,11 @@ fn render_clips_gallery_view(
     events
 }
 
-fn draw_pill_selector(ui: &mut Ui, options: &[(u32, &str)], value: &mut u32) -> bool {
+fn draw_pill_selector<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    options: &[(T, &str)],
+    value: &mut T,
+) -> bool {
     let mut changed = false;
     egui::Frame::new()
         .fill(BG_WELL)

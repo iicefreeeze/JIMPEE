@@ -142,7 +142,7 @@ pub fn collect_diagnostics(
 fn format_config_summary(cfg: &JimpeeConfig) -> String {
     let mic_ai = &cfg.mic_dsp.ai_noise_cancel;
     format!(
-        "streamer_mode={}, hotkeys={}, minimize_to_tray={}, mic_ai=(enabled={}, model={:?}, strength={:.2}), mic_gate=(enabled={}, thr={:.1}dB), soundboard=(clips={}, normalize={}, overlap={}, monitor={}), clips=(enabled={}, {}s, {}fps, {}p, quality={}, video_codec={}, enc_pref={}, separate_audio_tracks={}, auto_detect_game={}, only_record_in_game={})",
+        "streamer_mode={}, hotkeys={}, minimize_to_tray={}, mic_ai=(enabled={}, model={:?}, strength={:.2}), mic_gate=(enabled={}, thr={:.1}dB), soundboard=(clips={}, normalize={}, overlap={}, monitor={}), clips=(enabled={}, {}s, {}fps, {}p, quality={}, video_codec={}, enc_pref={}, separate_audio_tracks={}, auto_detect_game={}, replay_mode={:?}, replay_storage={:?})",
         cfg.streamer_mode.enabled,
         cfg.hotkeys.enabled,
         cfg.minimize_to_tray,
@@ -164,7 +164,8 @@ fn format_config_summary(cfg: &JimpeeConfig) -> String {
         cfg.clips.encoder_preference,
         cfg.clips.separate_audio_tracks,
         cfg.clips.auto_detect_game,
-        cfg.clips.only_record_in_game,
+        cfg.clips.replay_mode,
+        cfg.clips.replay_storage,
     )
 }
 
@@ -862,13 +863,13 @@ mod tests {
         cfg.clips.video_codec = "hevc".into();
         cfg.clips.separate_audio_tracks = true;
         cfg.clips.auto_detect_game = true;
-        cfg.clips.only_record_in_game = true;
+        cfg.clips.replay_mode = audio_core::ReplayMode::Always;
 
         let summary = format_config_summary(&cfg);
         assert!(summary.contains("video_codec=hevc"));
         assert!(summary.contains("separate_audio_tracks=true"));
         assert!(summary.contains("auto_detect_game=true"));
-        assert!(summary.contains("only_record_in_game=true"));
+        assert!(summary.contains("replay_mode=Always, replay_storage=Memory"));
     }
 
     #[test]

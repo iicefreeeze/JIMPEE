@@ -3,7 +3,7 @@ use audio_dsp::{
     EQ_BAND_COUNT,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[inline]
 fn clamp_finite(val: f32, min: f32, max: f32, default: f32) -> f32 {
@@ -218,11 +218,41 @@ fn default_bookmark_hotkey() -> String {
     "Ctrl+Alt+F9".to_string()
 }
 
+/// When Instant Replay keeps the last moments ready to save
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ReplayMode {
+    /// From the moment a game opens until it has really quit
+    #[default]
+    WhileGameOpen,
+    /// All the time, desktop included
+    Always,
+}
+
+/// Where the last moments are kept until a clip is saved
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ReplayStorage {
+    #[default]
+    Memory,
+    Disk,
+}
+
+/// Bumped when saved clip settings need a one-time change, see `ClipsConfig::upgrade`
+const CLIPS_SETTINGS_REV: u32 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClipsConfig {
-    /// Whether the Instant Replay buffer auto-starts with JIMPEE
+    /// Which one-time changes these settings already went through (0 = saved before they existed)
+    #[serde(default)]
+    pub settings_rev: u32,
+    /// Whether Instant Replay is turned on
     pub enabled: bool,
+    /// Ready only while a game is open, or always
+    pub replay_mode: ReplayMode,
+    /// Keep the last moments in memory or on disk
+    pub replay_storage: ReplayStorage,
+    /// Programs the user marked as "Not a game" (lowercase file names)
+    pub not_games: Vec<String>,
     /// Replay buffer duration in seconds (15, 30, 60, 120)
     pub buffer_seconds: u32,
     /// Capture frame rate (30 or 60)
@@ -243,9 +273,6 @@ pub struct ClipsConfig {
     /// Automatically detect the active game for clip naming and metadata
     #[serde(default = "default_true_bool")]
     pub auto_detect_game: bool,
-    /// Pause replay capture automatically when no game is detected
-    #[serde(default)]
-    pub only_record_in_game: bool,
     /// Show a non-intrusive toast overlay when saving a clip or bookmark
     #[serde(default = "default_true_bool")]
     pub show_save_overlay: bool,
@@ -262,7 +289,7 @@ pub struct ClipsConfig {
     pub mic_volume: f32,
     /// Play a subtle confirmation chime in headphones when a clip is saved
     pub save_sound: bool,
-    /// Global hotkey to save the instant replay buffer (default: "Alt+F10")
+    /// Global hotkey to save the instant replay buffer (default: "Ctrl+G")
     pub save_hotkey: String,
     /// Output directory (empty = %USERPROFILE%\Videos\JIMPEE Clips)
     pub output_dir: String,
@@ -271,8 +298,12 @@ pub struct ClipsConfig {
 impl Default for ClipsConfig {
     fn default() -> Self {
         Self {
+            settings_rev: CLIPS_SETTINGS_REV,
             enabled: false,
-            buffer_seconds: 30,
+            replay_mode: ReplayMode::default(),
+            replay_storage: ReplayStorage::default(),
+            not_games: Vec::new(),
+            buffer_seconds: 60,
             fps: 60,
             max_height: 1080,
             quality: "Balanced".to_string(),
@@ -280,7 +311,6 @@ impl Default for ClipsConfig {
             video_codec: default_video_codec(),
             separate_audio_tracks: true,
             auto_detect_game: true,
-            only_record_in_game: false,
             show_save_overlay: true,
             bookmark_hotkey: default_bookmark_hotkey(),
             capture_desktop_audio: true,
@@ -288,9 +318,38 @@ impl Default for ClipsConfig {
             desktop_volume: 1.0,
             mic_volume: 1.0,
             save_sound: true,
-            save_hotkey: "Alt+F10".to_string(),
+            save_hotkey: "Ctrl+G".to_string(),
             output_dir: String::new(),
         }
+    }
+}
+
+impl ClipsConfig {
+    pub fn is_not_game(&self, exe: &str) -> bool {
+        let exe = exe.trim().to_ascii_lowercase();
+        self.not_games.contains(&exe)
+    }
+
+    pub fn mark_not_game(&mut self, exe: &str) {
+        self.not_games.push(exe.to_string());
+        self.clean_not_games();
+    }
+
+    fn clean_not_games(&mut self) {
+        let mut seen = HashSet::new();
+        self.not_games = std::mem::take(&mut self.not_games)
+            .into_iter()
+            .map(|exe| exe.trim().to_ascii_lowercase())
+            .filter(|exe| !exe.is_empty() && seen.insert(exe.clone()))
+            .collect();
+    }
+
+    fn upgrade(&mut self) {
+        // 30 s was the old default length, so it was rarely a choice: move it to the new one
+        if self.settings_rev == 0 && self.buffer_seconds == 30 {
+            self.buffer_seconds = 60;
+        }
+        self.settings_rev = CLIPS_SETTINGS_REV;
     }
 }
 
@@ -730,8 +789,10 @@ impl JimpeeConfig {
             clip.volume = clamp_finite(clip.volume, 0.0, 2.0, 1.0);
         }
 
+        self.clips.upgrade();
+        self.clips.clean_not_games();
         if self.clips.buffer_seconds == 0 {
-            self.clips.buffer_seconds = 30;
+            self.clips.buffer_seconds = 60;
         } else {
             self.clips.buffer_seconds = self.clips.buffer_seconds.clamp(5, 600);
         }

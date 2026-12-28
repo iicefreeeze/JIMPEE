@@ -3,7 +3,7 @@ use crate::studio::{
     assign_child_to_kill_job, check_studio_tools, clamp_trim_range, find_ffprobe_path,
     next_unique_id, run_cmd_output_in_job, terminate_process_by_pid, TempFileGuard,
 };
-use audio_core::ClipsConfig;
+use audio_core::{ClipsConfig, ReplayMode};
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -2403,7 +2403,10 @@ fn run_replay_supervisor(
         // Check active foreground game before starting capture when auto-detect / in-game-only is enabled
         let (auto_detect_game, only_record_in_game) = {
             let sh = shared.lock();
-            (sh.config.auto_detect_game, sh.config.only_record_in_game)
+            (
+                sh.config.auto_detect_game,
+                sh.config.replay_mode == ReplayMode::WhileGameOpen,
+            )
         };
         if auto_detect_game || only_record_in_game {
             let detected_game = crate::clips_overlay::detect_active_game();
@@ -2427,7 +2430,7 @@ fn run_replay_supervisor(
                     while !stop_flag.load(Ordering::Acquire)
                         && want_active.load(Ordering::Acquire)
                         && !redetect_req.load(Ordering::Acquire)
-                        && sh.config.only_record_in_game
+                        && sh.config.replay_mode == ReplayMode::WhileGameOpen
                     {
                         let now = Instant::now();
                         if now >= deadline {
@@ -2627,7 +2630,7 @@ fn run_replay_supervisor(
                     sh.config.capture_desktop_audio,
                     sh.config.capture_mic_audio,
                     sh.config.auto_detect_game,
-                    sh.config.only_record_in_game,
+                    sh.config.replay_mode == ReplayMode::WhileGameOpen,
                 )
             };
 

@@ -1561,7 +1561,7 @@ impl JimpeeApp {
             cfg.clips.quality = self.setup_ui.clips_quality.clone();
             cfg.clips.capture_mic_audio = self.setup_ui.clips_capture_mic;
             cfg.clips.separate_audio_tracks = self.setup_ui.clips_separate_tracks;
-            cfg.clips.only_record_in_game = self.setup_ui.clips_only_in_game;
+            cfg.clips.replay_mode = self.setup_ui.clips_replay_mode;
             let trimmed_hk = self.setup_ui.clips_save_hotkey.trim();
             if !trimmed_hk.is_empty() && parse_hotkey(trimmed_hk).is_some() {
                 cfg.clips.save_hotkey = trimmed_hk.to_string();
@@ -3087,7 +3087,7 @@ impl eframe::App for JimpeeApp {
                                 if let Some((field, bad)) = invalid_spec {
                                     self.clips_ui.status_msg.clear();
                                     self.clips_ui.error_msg = format!(
-                                        "Invalid {field} hotkey '{bad}' — use '+' between modifiers and key (e.g. Alt+F10 or Ctrl+Alt+F9)."
+                                        "Invalid {field} hotkey '{bad}' — use '+' between modifiers and key (e.g. Ctrl+G or Ctrl+Alt+F9)."
                                     );
                                 } else {
                                     self.clips_ui.error_msg.clear();
