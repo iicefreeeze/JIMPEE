@@ -48,7 +48,7 @@ pub use driver_setup::{
 };
 pub use engine::{AudioEngine, DeviceChangeCounter};
 pub use file_drag::{copy_file_to_clipboard, start_native_file_drag};
-pub use hotkeys::{parse_hotkey, GlobalHotkeyManager, HotkeyAction};
+pub use hotkeys::{parse_hotkey, ClipHotkeyGate, GlobalHotkeyManager, HotkeyAction};
 pub use policy::{
     clear_process_audio_endpoint, set_default_audio_endpoint, set_process_audio_endpoint,
 };
@@ -860,7 +860,8 @@ mod tests {
             ..Default::default()
         };
         let clips_hk_cfg = audio_core::ClipsConfig::default();
-        let hk_mgr = GlobalHotkeyManager::start(hk_cfg, sb_hk_cfg, clips_hk_cfg, |_| {});
+        let hk_mgr =
+            GlobalHotkeyManager::start(hk_cfg, sb_hk_cfg, clips_hk_cfg, Default::default(), |_| {});
         hk_mgr.signal_stop();
         drop(hk_mgr);
 

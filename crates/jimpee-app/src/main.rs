@@ -892,7 +892,8 @@ impl JimpeeApp {
             let c = config.lock();
             (c.hotkeys.clone(), c.soundboard.clone(), c.clips.clone())
         };
-        GlobalHotkeyManager::start(hk_cfg, sb_cfg, clips_cfg, move |action| {
+        let gate = clip_recorder.hotkey_gate();
+        GlobalHotkeyManager::start(hk_cfg, sb_cfg, clips_cfg, gate, move |action| {
             match action {
                 HotkeyAction::StopSoundboard => {
                     soundboard.stop_all();

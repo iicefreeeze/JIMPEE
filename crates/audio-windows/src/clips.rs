@@ -2,6 +2,7 @@ use crate::clips_buffer::{FragmentParser, ReplayBuffer, ReplaySnapshot};
 use crate::clips_game_watch::{GameFollower, GameProbe, SystemGameProbe};
 use crate::clips_overlay::ActiveGameInfo;
 use crate::com::ComGuard;
+use crate::hotkeys::ClipHotkeyGate;
 use crate::studio::{
     assign_child_to_kill_job, check_studio_tools, clamp_trim_range, find_ffprobe_path,
     next_unique_id, run_cmd_output_in_job, run_cmd_output_in_job_with_input,
@@ -1372,6 +1373,8 @@ struct RecorderShared {
     last_saved_path: String,
     bookmarks: Vec<(Instant, String)>,
     probe_gen: u64,
+    /// Open while the buffer holds something
+    hotkeys: Arc<ClipHotkeyGate>,
 }
 
 impl RecorderShared {
@@ -1497,6 +1500,7 @@ impl ClipRecorder {
             last_saved_path: String::new(),
             bookmarks: Vec::new(),
             probe_gen: 0,
+            hotkeys: Arc::default(),
         }));
         let buffer = Arc::new(Mutex::new(new_replay_buffer(
             initial_cfg,
@@ -1590,6 +1594,11 @@ impl ClipRecorder {
             self.restart_req.store(true, Ordering::Release);
         }
         self.wake_cv.notify_all();
+    }
+
+    /// Open while a clip can be saved, whether or not JIMPEE's window is.
+    pub fn hotkey_gate(&self) -> Arc<ClipHotkeyGate> {
+        self.shared.lock().hotkeys.clone()
     }
 
     pub fn runtime_state(&self) -> ClipsRuntimeState {
@@ -1760,16 +1769,17 @@ impl ClipRecorder {
     }
 
     pub fn signal_stop(&self) {
-        {
+        let running = {
             // Hold the Condvar mutex while setting stop/active flags so `wake_cv.wait`
             // in the supervisor thread can never miss the shutdown notification.
             let sh = self.shared.lock();
             self.want_active.store(false, Ordering::Release);
             self.stop_flag.store(true, Ordering::Release);
-            if !sh.running {
-                // Quitting right after a game closed: leave no file behind
-                self.buffer.lock().clear();
-            }
+            sh.running
+        };
+        if !running {
+            // Quitting right after a game closed: leave no file behind
+            free_replay(&self.shared, &self.buffer);
         }
         self.wake_cv.notify_all();
     }
@@ -2322,6 +2332,7 @@ fn free_replay(shared: &Mutex<RecorderShared>, buffer: &Mutex<ReplayBuffer>) {
     sh.clip_game = None;
     sh.capture_ended = None;
     sh.bookmarks.clear();
+    sh.hotkeys.set_active(false);
     buffer.lock().clear();
 }
 
@@ -2680,6 +2691,9 @@ fn run_replay_supervisor(
             // Read Copy config scalars only — zero String heap clones on the hot audio tick!
             let (desk_vol, mic_vol, use_desk, use_mic) = {
                 let sh = shared.lock();
+                if !sh.hotkeys.is_active() && buffer.lock().buffered_seconds() > 0.0 {
+                    sh.hotkeys.set_active(true);
+                }
                 (
                     sh.config.desktop_volume.clamp(0.0, 1.5),
                     sh.config.mic_volume.clamp(0.0, 1.5),
@@ -2811,7 +2825,7 @@ fn run_replay_supervisor(
         };
         if stop_flag.load(Ordering::Acquire) {
             // Before saying it stopped: quitting waits for that, and no file may stay behind
-            buffer.lock().clear();
+            free_replay(&shared, &buffer);
         }
         {
             let mut sh = shared.lock();
@@ -2921,7 +2935,7 @@ fn run_replay_supervisor(
     }
 
     follower.clear(&mut *probe);
-    buffer.lock().clear();
+    free_replay(&shared, &buffer);
 }
 
 /// The open game, when these settings have any use for it.

@@ -267,8 +267,11 @@ fn last_clip_can_be_saved_after_the_game_closes_then_memory_is_freed() {
     let Some(rig) = Rig::new("closed", |_, _| {}) else {
         return;
     };
+    let shortcuts = rig.recorder.hotkey_gate();
+    assert!(!shortcuts.is_active(), "taken with no game open");
     rig.open_game(7, "Valorant");
     rig.wait_until("2 s held", |rt| rt.buffered_seconds >= 2.0);
+    assert!(shortcuts.is_active());
     rig.recorder.add_bookmark(Some("Ace".into())).unwrap();
     thread::sleep(Duration::from_secs(1));
     rig.close_game(7);
@@ -280,6 +283,7 @@ fn last_clip_can_be_saved_after_the_game_closes_then_memory_is_freed() {
     assert_eq!(rt.bookmark_count, 1);
 
     thread::sleep(Duration::from_secs(1));
+    assert!(shortcuts.is_active(), "the last clip can still be saved");
     let clip = rig.recorder.save_replay().unwrap();
     let (length, _) = rig.play(&clip);
     assert_eq!(clip.game_name, "Valorant");
@@ -293,6 +297,7 @@ fn last_clip_can_be_saved_after_the_game_closes_then_memory_is_freed() {
     assert_eq!(rt.closed_seconds_left, None);
     assert_eq!(rt.closed_game, "");
     rig.wait_until("memory freed", |_| rig.recorder.buffer.lock().bytes() == 0);
+    assert!(!shortcuts.is_active(), "kept for nothing");
     let answer = rig.recorder.save_replay().unwrap_err();
     assert!(answer.starts_with("Waiting for a game"), "{answer}");
 }
@@ -317,6 +322,7 @@ fn a_new_game_starts_empty_and_not_a_game_stops_at_once() {
     assert!(!rt.running && !rt.can_save, "{rt:?}");
     assert_eq!(rt.closed_game, "");
     assert_eq!(rig.recorder.buffer.lock().bytes(), 0);
+    assert!(!rig.recorder.hotkey_gate().is_active());
 }
 
 #[test]
