@@ -15,14 +15,15 @@ Today it does neither:
 1. With Instant Replay on, nothing is captured until a game is open.
 2. It gets ready by itself when the game appears, and stays ready through Alt+Tab, minimising and
    menus, until the game has really quit.
-3. The last minute is held in memory only. The only video written to disk is a clip the user asked for.
+3. The last minute is held in memory by default: the only video written to disk is a clip the user
+   asked for. People who prefer it can choose to keep it on disk instead.
 4. This is the normal behaviour, on existing installs too.
 5. The Clips page always says which state it is in, and which game it follows.
 
 **Non-goals:** recording a whole session to a file, gallery / sharing / editor improvements, choosing
 the captured monitor, UI translation.
-**Must not happen:** any replay video on disk before the shortcut is pressed, including as a fallback
-when something fails; staying active after the game is closed; an ordinary app taken for a game
+**Must not happen:** in memory mode, any replay video on disk before the shortcut is pressed; JIMPEE
+switching to the disk by itself, even when something fails; staying active after the game is closed; an ordinary app taken for a game
 because its window is maximised; the buffer wiped by Alt+Tab.
 
 ## Approaches
@@ -39,7 +40,10 @@ because its window is maximised; the buffer wiped by Alt+Tab.
   the last minute and drops the rest. Checked with a throwaway test in H.264, HEVC and AV1 with three
   audio tracks: the last minute cut from memory alone becomes a clean MP4 with no re-encoding.
 - **B. A RAM disk.** Keeps the current code, but needs a driver and administrator rights.
-- **C. Fewer or smaller files on disk.** Still writes all the time, which is the complaint.
+- **C. Disk only, with fewer or smaller files.** Still writes all the time, which is the complaint.
+
+The disk stays available as a choice (asked for by the user). Both use the same capture and the same
+save; only the place where the pieces are kept differs.
 
 ## Behaviour (decided with the user)
 - **Ready:** within about 2 s of the game's window coming to the front, until the game has quit.
@@ -48,6 +52,8 @@ because its window is maximised; the buffer wiped by Alt+Tab.
 - **Shortcut:** `Ctrl+G`, or whatever the person has chosen. Pressing it writes the last minute to the
   clips folder. Nothing is written otherwise.
 - **Length:** one minute by default. The other lengths (15, 30, 120 s) stay available.
+- **Where it is kept:** "Memory" (default) or "Disk", chosen in Clips Settings. JIMPEE never switches
+  from one to the other without being asked.
 
 ## Behaviour (our calls)
 - **"Really quit"** means the game's process has ended. If the process stays alive with no window at
@@ -72,7 +78,11 @@ because its window is maximised; the buffer wiped by Alt+Tab.
 - **Shortcut only taken when useful:** a global shortcut is taken away from every other program, and
   `Ctrl+G` is common. The save and bookmark shortcuts are active only while a clip can be saved. If
   another program already owns the shortcut, the Clips page says so.
-- **Always mode** stays available, in memory too.
+- **Always mode** stays available, in memory or on disk.
+- **Disk mode:** same behaviour in every other way. The files are deleted when the game closes (after
+  the 60 s), when JIMPEE quits, and at the next start if it crashed. If the disk is full or refuses
+  the files, the Clips page says so and capture stops, it does not move to memory.
+- **Changing the place** restarts the buffer from empty.
 - **Existing installs:**
   - A new setting (while a game is open / always) replaces the old option and starts on "while a game
     is open". The old one was off by default, so "off" does not mean someone chose it.
@@ -90,6 +100,8 @@ Always mode      ● Ready · last 60 s in memory
 ```
 - The choice sits at the top of Clips Settings and in the setup wizard: "While a game is open"
   (default) / "Always".
+- Just below, in Clips Settings only: "Keep the last minute in": "Memory" (default, with the amount
+  it needs) / "Disk" ("writes about N GB per hour"). In disk mode the status says "on disk".
 - Saving with no game open answers "Waiting for a game" rather than an error about replay being off.
 
 ## Left to the builder
