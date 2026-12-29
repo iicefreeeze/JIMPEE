@@ -675,11 +675,12 @@ mod tests {
         }
         assert_eq!(files_in(&dir), 2);
         assert!(most <= 4, "{most} files at once");
-        let on_disk: u64 = fs::read_dir(&dir)
+        // Read back: Windows lists a file as empty until the program writing it closes it
+        let on_disk: usize = fs::read_dir(&dir)
             .unwrap()
-            .map(|f| f.unwrap().metadata().unwrap().len())
+            .map(|f| fs::read(f.unwrap().path()).unwrap().len())
             .sum();
-        assert_eq!(on_disk, buffer.bytes());
+        assert_eq!(on_disk as u64, buffer.bytes());
 
         buffer.clear();
         assert_eq!(files_in(&dir), 0);
