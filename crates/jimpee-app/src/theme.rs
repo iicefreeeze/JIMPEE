@@ -111,6 +111,9 @@ pub fn apply_jimpee_theme(ctx: &egui::Context) {
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.combo_width = 140.0;
+    // JIMPEE is dark-only: pin the theme so egui never switches to its untouched light style
+    // when Windows is in light mode. Must come first, as `set_style` only edits the active theme.
+    ctx.set_theme(egui::Theme::Dark);
     ctx.set_style(style);
 }
 
@@ -164,4 +167,28 @@ pub fn generate_icon_rgba(size: u32) -> Vec<u8> {
     }
 
     rgba
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jimpee_dark_style_stays_active_when_system_reports_light_theme() {
+        let ctx = egui::Context::default();
+        apply_jimpee_theme(&ctx);
+
+        let raw = egui::RawInput {
+            system_theme: Some(egui::Theme::Light),
+            ..Default::default()
+        };
+        let mut frame_style = None;
+        let _ = ctx.run(raw, |ctx| frame_style = Some(ctx.style()));
+        let style = frame_style.expect("frame should have run");
+
+        assert!(style.visuals.dark_mode);
+        assert_eq!(style.visuals.panel_fill, BG_ROOT);
+        assert_eq!(style.visuals.extreme_bg_color, BG_WELL);
+        assert_eq!(style.spacing.button_padding, egui::vec2(10.0, 5.0));
+    }
 }
