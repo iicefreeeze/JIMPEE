@@ -58,19 +58,45 @@ fn size(mode: (u32, u32), place: (i32, i32, i32, i32)) -> (u32, u32) {
 mod win {
     use super::{size, MonitorId, Screen};
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Foundation::{BOOL, LPARAM, POINT, RECT};
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
     use windows::Win32::Graphics::Gdi::{
-        EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint, DEVMODEW, ENUM_CURRENT_SETTINGS,
-        HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY,
+        EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint, DEVMODEW,
+        ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+        MONITOR_DEFAULTTOPRIMARY,
     };
 
     pub fn primary() -> MonitorId {
         unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }.0 as MonitorId
     }
 
+    /// Whether this screen is still there. `GetMonitorInfoW` can't tell: it may answer with
+    /// another screen for the handle of one that is gone.
+    fn is_connected(monitor: HMONITOR) -> bool {
+        unsafe extern "system" fn look(
+            monitor: HMONITOR,
+            _: HDC,
+            _: *mut RECT,
+            search: LPARAM,
+        ) -> BOOL {
+            // SAFETY: `search` is the tuple below, which outlives the enumeration.
+            let (wanted, found) = &mut *(search.0 as *mut (HMONITOR, bool));
+            *found |= monitor == *wanted;
+            true.into()
+        }
+        let mut search = (monitor, false);
+        unsafe {
+            let search = LPARAM(&mut search as *mut (HMONITOR, bool) as isize);
+            let _ = EnumDisplayMonitors(None, None, Some(look), search);
+        }
+        search.1
+    }
+
     pub fn describe(monitor: MonitorId) -> Option<Screen> {
         let handle = HMONITOR(monitor as *mut _);
+        if !is_connected(handle) {
+            return None;
+        }
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
         let mut mode = DEVMODEW {
