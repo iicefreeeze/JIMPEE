@@ -1,3 +1,4 @@
+use crate::shortcut_field::shortcut_field;
 use crate::theme::*;
 use crate::widgets::*;
 use audio_core::{
@@ -31,7 +32,6 @@ pub struct UpdaterUiState {
     pub error_text: String,
     pub available: Option<UpdateInfo>,
     pub start_with_windows: bool,
-    pub hotkeys_dirty: bool,
 }
 
 impl Default for UpdaterUiState {
@@ -45,7 +45,6 @@ impl Default for UpdaterUiState {
             error_text: String::new(),
             available: None,
             start_with_windows: false,
-            hotkeys_dirty: false,
         }
     }
 }
@@ -518,7 +517,6 @@ pub fn render_settings_modal(
                         });
                     });
                     ui.add_space(6.0);
-                    let mut enter_apply = false;
                     egui::Grid::new("hotkeys_grid")
                         .num_columns(2)
                         .spacing([14.0, 6.0])
@@ -535,43 +533,21 @@ pub fn render_settings_modal(
                             ];
                             for (label, field) in rows {
                                 ui.label(RichText::new(label).size(11.5).color(TEXT_SECONDARY));
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(field).desired_width(170.0),
-                                );
-                                if resp.changed() {
-                                    updater.hotkeys_dirty = true;
-                                }
-                                if resp.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                {
-                                    enter_apply = true;
+                                if shortcut_field(ui, label, field, 170.0) {
+                                    actions.push(SettingsAction::HotkeysChanged);
                                 }
                                 ui.end_row();
                             }
                         });
 
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        let apply_btn = if updater.hotkeys_dirty {
-                            egui::Button::new(
-                                RichText::new("Apply Shortcuts").color(Color32::WHITE),
-                            )
-                            .fill(ACCENT_BLUE)
-                        } else {
-                            egui::Button::new("Apply Shortcuts")
-                        };
-                        if ui.add(apply_btn).clicked() || enter_apply {
-                            updater.hotkeys_dirty = false;
-                            actions.push(SettingsAction::HotkeysChanged);
-                        }
-                        if updater.hotkeys_dirty {
-                            ui.label(
-                                RichText::new("Unsaved shortcut changes")
-                                    .size(10.8)
-                                    .color(ACCENT_AMBER),
-                            );
-                        }
-                    });
+                    ui.label(
+                        RichText::new(
+                            "Click a shortcut, then press the keys you want. Esc cancels, Backspace removes it.",
+                        )
+                        .size(10.8)
+                        .color(TEXT_MUTED),
+                    );
                 });
 
                 ui.add_space(10.0);

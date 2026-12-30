@@ -17,6 +17,100 @@ pub enum HotkeyAction {
     PlaySoundClip(String),
 }
 
+pub(crate) const ALT: u32 = 1;
+pub(crate) const CTRL: u32 = 2;
+pub(crate) const SHIFT: u32 = 4;
+pub(crate) const WIN: u32 = 8;
+
+/// The modifiers held, the way they start a shortcut: `"Ctrl+Alt+"`.
+pub(crate) fn modifiers_name(mods: u32) -> String {
+    [
+        (CTRL, "Ctrl+"),
+        (ALT, "Alt+"),
+        (SHIFT, "Shift+"),
+        (WIN, "Win+"),
+    ]
+    .iter()
+    .filter(|(modifier, _)| mods & modifier != 0)
+    .map(|(_, name)| *name)
+    .collect()
+}
+
+/// The name of a shortcut, the way [`parse_hotkey`] reads it back. `None` for a key that no
+/// shortcut can use.
+#[cfg(windows)]
+pub fn hotkey_name(mods: u32, vk: u32) -> Option<String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MapVirtualKeyW, MAPVK_VK_TO_CHAR, MOD_NOREPEAT, VK_ADD, VK_BACK, VK_DECIMAL, VK_DELETE,
+        VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_MULTIPLY, VK_NEXT,
+        VK_OEM_MINUS, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_SUBTRACT,
+        VK_TAB, VK_UP,
+    };
+
+    const NAMES: [(u16, &str); 23] = [
+        (VK_LEFT.0, "Left"),
+        (VK_RIGHT.0, "Right"),
+        (VK_UP.0, "Up"),
+        (VK_DOWN.0, "Down"),
+        (VK_SPACE.0, "Space"),
+        (VK_TAB.0, "Tab"),
+        (VK_RETURN.0, "Enter"),
+        (VK_ESCAPE.0, "Esc"),
+        (VK_BACK.0, "Backspace"),
+        (VK_INSERT.0, "Insert"),
+        (VK_DELETE.0, "Delete"),
+        (VK_HOME.0, "Home"),
+        (VK_END.0, "End"),
+        (VK_PRIOR.0, "PageUp"),
+        (VK_NEXT.0, "PageDown"),
+        (VK_PAUSE.0, "Pause"),
+        (VK_OEM_MINUS.0, "-"),
+        (VK_OEM_PLUS.0, "="),
+        (VK_MULTIPLY.0, "Numpad*"),
+        (VK_SUBTRACT.0, "Numpad-"),
+        (VK_DIVIDE.0, "Numpad/"),
+        (VK_DECIMAL.0, "Numpad."),
+        (VK_ADD.0, "NumpadAdd"),
+    ];
+
+    let key = match vk {
+        0x30..=0x39 | 0x41..=0x5A => char::from(vk as u8).to_string(),
+        0x60..=0x69 => format!("Numpad{}", vk - 0x60),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        _ => match NAMES.iter().find(|(named, _)| *named as u32 == vk) {
+            Some((_, name)) => name.to_string(),
+            // What it types on this keyboard. The top bit marks a dead key.
+            None => {
+                let typed = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) } & 0x7FFF_FFFF;
+                char::from_u32(typed)
+                    .filter(|c| !c.is_control())?
+                    .to_string()
+            }
+        },
+    };
+    let mods = (mods & (ALT | CTRL | SHIFT | WIN)) | MOD_NOREPEAT.0;
+    let name = modifiers_name(mods) + &key;
+    (parse_hotkey(&name) == Some((mods, vk))).then_some(name)
+}
+
+#[cfg(not(windows))]
+pub fn hotkey_name(_mods: u32, _vk: u32) -> Option<String> {
+    None
+}
+
+/// The key that types this character on this keyboard, with no modifier.
+#[cfg(windows)]
+fn key_typing(text: &str) -> Option<u32> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW;
+    let mut units = text.encode_utf16();
+    let (Some(unit), None) = (units.next(), units.next()) else {
+        return None;
+    };
+    // The key in the low byte, the modifiers it needs in the high one; -1 when there is none
+    let scan = unsafe { VkKeyScanW(unit) };
+    (0..=0xFF).contains(&scan).then_some(scan as u32)
+}
+
 /// Parses a hotkey string such as `"Ctrl+Alt+S"`, `"F13"`, `"Ctrl+-"`, or `"Numpad1"` into
 /// Windows `(modifiers, virtual_key)` values.
 #[cfg(windows)]
@@ -77,11 +171,8 @@ pub fn parse_hotkey(spec: &str) -> Option<(u32, u32)> {
                     }
                 }
             }
-            s if s.len() == 1 => {
-                let ch = s.as_bytes()[0];
-                if ch.is_ascii_alphanumeric() {
-                    vk = Some(ch as u32);
-                }
+            s if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() => {
+                vk = Some(s.as_bytes()[0] as u32);
             }
             s if s.starts_with('F') => {
                 if let Ok(n) = s[1..].parse::<u32>() {
@@ -90,7 +181,7 @@ pub fn parse_hotkey(spec: &str) -> Option<(u32, u32)> {
                     }
                 }
             }
-            _ => return None,
+            _ => vk = Some(key_typing(raw.trim())?),
         }
     }
 
@@ -404,6 +495,47 @@ impl Drop for GlobalHotkeyManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn hotkey_names_are_the_ones_the_settings_show() {
+        let clean = |spec: &str| parse_hotkey(spec).and_then(|(mods, vk)| hotkey_name(mods, vk));
+        let hk = HotkeyConfig::default();
+        let clips = ClipsConfig::default();
+        for spec in [
+            hk.chatmix_game.as_str(),
+            &hk.chatmix_chat,
+            &hk.mic_mute,
+            &hk.master_mute,
+            &hk.streamer_mode,
+            &SoundboardConfig::default().stop_hotkey,
+            &clips.save_hotkey,
+            &clips.bookmark_hotkey,
+            "F13",
+            "Numpad1",
+            "NumpadAdd",
+            "Numpad-",
+            "Ctrl+-",
+            "Win+PageUp",
+        ] {
+            assert_eq!(clean(spec).as_deref(), Some(spec));
+        }
+        assert_eq!(clean("crtl+g").as_deref(), Some("Ctrl+G"));
+        assert_eq!(
+            clean("shift + alt+pgdn").as_deref(),
+            Some("Alt+Shift+PageDown")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn symbol_keys_of_this_keyboard_can_be_used() {
+        const COMMA: u32 = 0xBC;
+        assert_eq!(hotkey_name(CTRL, COMMA).as_deref(), Some("Ctrl+,"));
+        assert_eq!(parse_hotkey("Ctrl+,").map(|(_, vk)| vk), Some(COMMA));
+        const CAPS_LOCK: u32 = 0x14;
+        assert_eq!(hotkey_name(CTRL, CAPS_LOCK), None);
+    }
 
     #[test]
     fn clip_bookmark_hotkey_registers_even_when_mixer_hotkeys_disabled() {

@@ -1,3 +1,4 @@
+use crate::shortcut_field::shortcut_field;
 use crate::theme::*;
 use crate::widgets::*;
 use audio_core::{
@@ -193,7 +194,7 @@ impl SetupUiState {
             true
         } else {
             self.clips_hotkey_error = format!(
-                "Invalid hotkey '{}' — use '+' between modifier and key (e.g. Ctrl+G).",
+                "Invalid hotkey '{}' — click it, then press the keys you want.",
                 trimmed
             );
             false
@@ -1196,12 +1197,7 @@ fn render_step_clips(
                         .color(TEXT_SECONDARY),
                 );
                 ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut state.clips_save_hotkey)
-                            .desired_width(145.0)
-                            .hint_text("Ctrl+G"),
-                    );
-                    if resp.changed() {
+                    if shortcut_field(ui, "setup_save_clip", &mut state.clips_save_hotkey, 170.0) {
                         state.validate_clips_hotkey();
                     }
                     if state.clips_hotkey_error.is_empty() {

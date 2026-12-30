@@ -9,6 +9,7 @@ mod mixer_view;
 mod routing_worker;
 mod settings_modal;
 mod setup_view;
+mod shortcut_field;
 mod soundboard_view;
 mod studio_view;
 mod theme;
@@ -54,6 +55,7 @@ use parking_lot::Mutex;
 use routing_worker::{release_app, release_apps_on_quit, DeviceRefresh, RoutingWorker};
 use settings_modal::{render_settings_modal, SettingsAction, UpdateUiStatus, UpdaterUiState};
 use setup_view::{render_setup_view, SetupEvent, SetupStep, SetupUiState, SetupViewContext};
+use shortcut_field::{is_listening, tidy_shortcuts};
 use soundboard_view::{render_soundboard_view, SoundboardEvent, SoundboardUiState};
 use std::collections::HashMap;
 use std::path::Path;
@@ -365,6 +367,8 @@ struct JimpeeApp {
     clip_seek_slot: Arc<Mutex<Option<(String, f32, u64)>>>,
     clip_seek_tx: Option<mpsc::SyncSender<()>>,
     hotkeys: Option<GlobalHotkeyManager>,
+    /// Windows keeps the shortcuts of `hotkeys` for them: let go while the user picks one
+    hotkeys_paused: bool,
     tray: TrayController,
 
     active_category: AppCategory,
@@ -435,7 +439,8 @@ impl JimpeeApp {
         apply_jimpee_theme(&cc.egui_ctx);
 
         log::info!("[startup] 2. loading config");
-        let initial_config = load_config();
+        let mut initial_config = load_config();
+        tidy_shortcuts(&mut initial_config);
         log::info!("[startup] 3. starting audio engine");
         let mut engine = AudioEngine::new(initial_config.clone());
         if !preview_mode {
@@ -813,6 +818,7 @@ impl JimpeeApp {
             clip_seek_slot: Arc::new(Mutex::new(None)),
             clip_seek_tx: None,
             hotkeys,
+            hotkeys_paused: false,
             tray,
             active_category: AppCategory::Audio,
             active_tab: ActiveTab::Mixer,
@@ -1564,7 +1570,7 @@ impl JimpeeApp {
             cfg.clips.separate_audio_tracks = self.setup_ui.clips_separate_tracks;
             cfg.clips.replay_mode = self.setup_ui.clips_replay_mode;
             let trimmed_hk = self.setup_ui.clips_save_hotkey.trim();
-            if !trimmed_hk.is_empty() && parse_hotkey(trimmed_hk).is_some() {
+            if trimmed_hk.is_empty() || parse_hotkey(trimmed_hk).is_some() {
                 cfg.clips.save_hotkey = trimmed_hk.to_string();
             }
 
@@ -2008,6 +2014,16 @@ impl eframe::App for JimpeeApp {
             } else {
                 self.quit_immediately();
             }
+        }
+
+        let in_front = is_focused && !is_minimized && !self.window_hidden.load(Ordering::Acquire);
+        if is_listening(in_front) {
+            if let Some(mut hotkeys) = self.hotkeys.take() {
+                hotkeys.stop();
+                self.hotkeys_paused = true;
+            }
+        } else if std::mem::take(&mut self.hotkeys_paused) && self.hotkeys.is_none() {
+            self.reload_hotkeys(ctx);
         }
 
         // Never spin OpenGL SwapBuffers when hidden in tray or minimized in taskbar (true 0% idle GPU)
@@ -3070,35 +3086,10 @@ impl eframe::App for JimpeeApp {
                                 ctx.request_repaint();
                             }
                             ClipsEvent::HotkeyChanged => {
-                                let (save_hk, bookmark_hk) = {
-                                    let c = self.config.lock();
-                                    (
-                                        c.clips.save_hotkey.trim().to_string(),
-                                        c.clips.bookmark_hotkey.trim().to_string(),
-                                    )
-                                };
-                                let invalid_spec = if !save_hk.is_empty()
-                                    && parse_hotkey(&save_hk).is_none()
-                                {
-                                    Some(("Save Clip", save_hk))
-                                } else if !bookmark_hk.is_empty()
-                                    && parse_hotkey(&bookmark_hk).is_none()
-                                {
-                                    Some(("Drop Bookmark", bookmark_hk))
-                                } else {
-                                    None
-                                };
-                                if let Some((field, bad)) = invalid_spec {
-                                    self.clips_ui.status_msg.clear();
-                                    self.clips_ui.error_msg = format!(
-                                        "Invalid {field} hotkey '{bad}' — use '+' between modifiers and key (e.g. Ctrl+G or Ctrl+Alt+F9)."
-                                    );
-                                } else {
-                                    self.clips_ui.error_msg.clear();
-                                    self.last_save_request = Some(Instant::now());
-                                    self.reload_hotkeys(ctx);
-                                    self.clips_ui.status_msg = "Clips hotkeys updated!".into();
-                                }
+                                self.sync_clip_recorder(false);
+                                self.reload_hotkeys(ctx);
+                                self.clips_ui.error_msg.clear();
+                                self.clips_ui.status_msg = "Clips hotkeys updated!".into();
                             }
                             ClipsEvent::SaveReplayNow => {
                                 self.clips_ui.busy = true;
@@ -3913,6 +3904,7 @@ impl eframe::App for JimpeeApp {
                 }
                 SettingsAction::HotkeysChanged => {
                     self.sync_audio(ctx, false);
+                    self.sync_clip_recorder(false);
                     self.reload_hotkeys(ctx);
                 }
                 SettingsAction::InstallDrivers => self.run_install_virtual_drivers(ctx),

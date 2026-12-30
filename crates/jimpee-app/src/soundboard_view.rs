@@ -1,3 +1,4 @@
+use crate::shortcut_field::shortcut_field;
 use crate::theme::*;
 use crate::widgets::*;
 use audio_core::{MicApoStatus, SoundClip, SoundboardConfig};
@@ -21,7 +22,6 @@ pub enum SoundboardEvent {
 pub struct SoundboardUiState {
     pub search_query: String,
     pub editing_clip_id: Option<String>,
-    pub editing_hotkey_dirty: bool,
 }
 
 const PAD_PALETTE: [Color32; 6] = [
@@ -322,21 +322,9 @@ pub fn render_soundboard_view(
                     ui.label(RichText::new("Hotkey").size(11.5).color(TEXT_SECONDARY));
                     help_tip(
                         ui,
-                        "Global shortcut that triggers this sound even while playing a full-screen game. Examples: F9, Numpad1, Ctrl+Alt+1, Ctrl+Shift+2.",
+                        "Global shortcut that triggers this sound even while playing a full-screen game. Click the box, then press the keys you want (e.g. F9, Numpad 1 or Ctrl+Alt+1).",
                     );
-                    let hk_resp = ui.add(
-                        egui::TextEdit::singleline(&mut clip.hotkey)
-                            .hint_text("e.g. Numpad1 or F9")
-                            .desired_width(120.0),
-                    );
-                    if hk_resp.changed() {
-                        ui_state.editing_hotkey_dirty = true;
-                    }
-                    if ui_state.editing_hotkey_dirty
-                        && (hk_resp.lost_focus()
-                            || ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                    {
-                        ui_state.editing_hotkey_dirty = false;
+                    if shortcut_field(ui, "sound", &mut clip.hotkey, 150.0) {
                         events.push(SoundboardEvent::HotkeysChanged);
                     }
 
@@ -371,21 +359,12 @@ pub fn render_soundboard_view(
             if remove_this {
                 let removed = cfg.clips.remove(idx);
                 ui_state.editing_clip_id = None;
-                ui_state.editing_hotkey_dirty = false;
                 events.push(SoundboardEvent::RemoveClip(removed.path));
             } else if close_editor {
-                if ui_state.editing_hotkey_dirty {
-                    ui_state.editing_hotkey_dirty = false;
-                    events.push(SoundboardEvent::HotkeysChanged);
-                }
                 ui_state.editing_clip_id = None;
             }
             ui.add_space(10.0);
         } else {
-            if ui_state.editing_hotkey_dirty {
-                ui_state.editing_hotkey_dirty = false;
-                events.push(SoundboardEvent::HotkeysChanged);
-            }
             ui_state.editing_clip_id = None;
         }
     }
@@ -640,10 +619,6 @@ pub fn render_soundboard_view(
                         if resp.clicked() {
                             if let Some(pos) = resp.interact_pointer_pos() {
                                 if edit_rect.contains(pos) {
-                                    if ui_state.editing_hotkey_dirty {
-                                        ui_state.editing_hotkey_dirty = false;
-                                        events.push(SoundboardEvent::HotkeysChanged);
-                                    }
                                     if is_editing {
                                         ui_state.editing_clip_id = None;
                                     } else {

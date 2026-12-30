@@ -14,6 +14,7 @@ pub mod hotkeys;
 pub mod policy;
 pub mod routing;
 pub mod sessions;
+pub mod shortcut_recorder;
 pub mod soundboard;
 pub mod studio;
 pub mod updater;
@@ -49,7 +50,7 @@ pub use driver_setup::{
 };
 pub use engine::{AudioEngine, DeviceChangeCounter};
 pub use file_drag::{copy_file_to_clipboard, start_native_file_drag};
-pub use hotkeys::{parse_hotkey, ClipHotkeyGate, GlobalHotkeyManager, HotkeyAction};
+pub use hotkeys::{hotkey_name, parse_hotkey, ClipHotkeyGate, GlobalHotkeyManager, HotkeyAction};
 pub use policy::{
     clear_process_audio_endpoint, set_default_audio_endpoint, set_process_audio_endpoint,
 };
@@ -60,6 +61,7 @@ pub use routing::{
 pub use sessions::{
     list_audio_sessions, sync_new_session_volumes, sync_session_volumes, KnownSessions,
 };
+pub use shortcut_recorder::{record_key, RecordedShortcut, RefusedKey, ShortcutRecorder};
 pub use soundboard::{
     decode_audio_to_48k_mono, normalize_clip_loudness, pick_sound_files, SoundboardPlayer,
     SoundboardRuntimeState,

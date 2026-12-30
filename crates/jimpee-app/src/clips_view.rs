@@ -1,3 +1,4 @@
+use crate::shortcut_field::shortcut_field;
 use crate::theme::*;
 use crate::widgets::*;
 use audio_core::{
@@ -2718,7 +2719,7 @@ fn show_clips_settings_page(
                 );
                 ui.label(
                     RichText::new(
-                        "Use '+' between modifiers and key (e.g. Ctrl+G, Ctrl+Alt+F9, F13). Leave empty to disable.",
+                        "Click a shortcut, then press the keys you want. Esc cancels, Backspace removes it.",
                     )
                     .size(11.0)
                     .color(TEXT_MUTED),
@@ -2734,27 +2735,9 @@ fn show_clips_settings_page(
                                 .size(11.8)
                                 .color(TEXT_SECONDARY),
                         );
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut cfg.save_hotkey)
-                                    .hint_text("e.g. Ctrl+G")
-                                    .desired_width(148.0),
-                            );
-                            let enter =
-                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if enter
-                                || ui
-                                    .add(
-                                        egui::Button::new(RichText::new("Set").size(11.0))
-                                            .corner_radius(CornerRadius::same(6))
-                                            .min_size(vec2(46.0, 24.0)),
-                                    )
-                                    .clicked()
-                            {
-                                events.push(ClipsEvent::HotkeyChanged);
-                            }
-                        });
+                        if shortcut_field(ui, "clips_save_hotkey", &mut cfg.save_hotkey, 170.0) {
+                            events.push(ClipsEvent::HotkeyChanged);
+                        }
                         ui.end_row();
 
                         ui.label(
@@ -2762,27 +2745,9 @@ fn show_clips_settings_page(
                                 .size(11.8)
                                 .color(TEXT_SECONDARY),
                         );
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut cfg.bookmark_hotkey)
-                                    .hint_text("e.g. Ctrl+Alt+F9")
-                                    .desired_width(148.0),
-                            );
-                            let enter =
-                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if enter
-                                || ui
-                                    .add(
-                                        egui::Button::new(RichText::new("Set").size(11.0))
-                                            .corner_radius(CornerRadius::same(6))
-                                            .min_size(vec2(46.0, 24.0)),
-                                    )
-                                    .clicked()
-                            {
-                                events.push(ClipsEvent::HotkeyChanged);
-                            }
-                        });
+                        if shortcut_field(ui, "clips_bookmark_hotkey", &mut cfg.bookmark_hotkey, 170.0) {
+                            events.push(ClipsEvent::HotkeyChanged);
+                        }
                         ui.end_row();
 
                         ui.label(
