@@ -168,9 +168,10 @@ impl ShortcutRecorder {
 
 impl Drop for ShortcutRecorder {
     fn drop(&mut self) {
-        LISTENER.set(None);
         #[cfg(windows)]
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::UnhookWindowsHookEx(self.hook) };
+        // Already gone when the whole thread ends
+        let _ = LISTENER.try_with(|listener| listener.take());
     }
 }
 
@@ -290,5 +291,25 @@ mod tests {
         assert!(keys.key(K_ALT, true));
         assert!(!keys.key(K_F4, true));
         assert_eq!(keys.state(), listening("Alt+", None));
+    }
+}
+
+#[cfg(test)]
+mod lifetime_tests {
+    use super::*;
+
+    thread_local! {
+        static KEPT: RefCell<Option<ShortcutRecorder>> = const { RefCell::new(None) };
+    }
+
+    /// JIMPEE closing while a box listens. The recorder outlives what it writes to, and a panic
+    /// there would abort the program.
+    #[test]
+    fn a_thread_can_end_while_it_listens() {
+        let listened = std::thread::spawn(|| {
+            KEPT.with_borrow_mut(|kept| *kept = ShortcutRecorder::start(|| {}));
+            record_key(0x11, true)
+        });
+        assert!(listened.join().unwrap());
     }
 }
