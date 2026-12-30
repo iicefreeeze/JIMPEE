@@ -4,19 +4,24 @@
 use super::*;
 use crate::clips_game_watch::{GameProbe, GameProcessState};
 use crate::clips_overlay::{ActiveGameInfo, DetectedGame};
+use crate::clips_screen::MonitorId;
 use audio_core::ReplayStorage;
 
 #[derive(Default)]
 struct Desktop {
     front: Option<(u32, &'static str)>,
+    /// Where the window in front is
+    monitor: MonitorId,
     closed: Vec<u32>,
+    popups: Vec<(String, String)>,
 }
 
 struct FakeProbe(Arc<Mutex<Desktop>>);
 
 impl GameProbe for FakeProbe {
     fn foreground_game(&mut self, _cfg: &ClipsConfig) -> Option<DetectedGame> {
-        let (pid, name) = self.0.lock().front?;
+        let desktop = self.0.lock();
+        let (pid, name) = desktop.front?;
         Some(DetectedGame {
             pid,
             info: ActiveGameInfo {
@@ -24,6 +29,7 @@ impl GameProbe for FakeProbe {
                 display_name: name.to_string(),
                 safe_prefix: name.to_string(),
                 is_fullscreen: true,
+                monitor: desktop.monitor,
             },
         })
     }
@@ -87,7 +93,18 @@ impl Rig {
             None,
             RecorderParts {
                 probe: Box::new(FakeProbe(desktop.clone())),
-                video_source: Some("testsrc2=s=320x180:r=30,realtime".into()),
+                // A picture of its own for each screen
+                video_source: Some(Box::new(|monitor| {
+                    let width = if monitor == 2 { 480 } else { 320 };
+                    format!("testsrc2=s={width}x180:r=30,realtime")
+                })),
+                show_popup: Box::new({
+                    let desktop = desktop.clone();
+                    move |title, text| {
+                        let popup = (title.to_string(), text.to_string());
+                        desktop.lock().popups.push(popup);
+                    }
+                }),
                 ffmpeg: Some(ffmpeg.clone()),
                 buffer_dir: dir.join("clips_buffer"),
                 poll: Duration::from_millis(100),
@@ -262,6 +279,102 @@ fn replay_survives_alt_tab_and_an_ffmpeg_restart() {
     // The moment marked is still where it was, whatever the restart took
     let at = clip.bookmarks[0].time_sec;
     assert!((2.5..=4.0).contains(&at), "bookmark at {at} s of {length}");
+}
+
+#[test]
+fn replay_films_the_screen_the_game_is_on() {
+    let Some(rig) = Rig::new("screen", |_, _| {}) else {
+        return;
+    };
+    let width = |clip: &SavedClipInfo| {
+        let out = Command::new(&rig.ffmpeg)
+            .args(["-hide_banner", "-i", &clip.path])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr).into_owned();
+        ["320x180", "480x180"]
+            .into_iter()
+            .find(|size| log.contains(size))
+            .unwrap_or_else(|| panic!("{log}"))
+    };
+    rig.desktop.lock().monitor = 2;
+    rig.open_game(7, "Valorant");
+    rig.wait_until("2 s held", |rt| rt.buffered_seconds >= 2.0);
+    assert_eq!(width(&rig.recorder.save_replay().unwrap()), "480x180");
+
+    // Moved to the other screen, then left there while the first one is used
+    let before = rig.recorder.active_ffmpeg_pid.load(Ordering::Acquire);
+    rig.desktop.lock().monitor = 1;
+    rig.wait_until("filming the other screen", |rt| {
+        let pid = rig.recorder.active_ffmpeg_pid.load(Ordering::Acquire);
+        rt.running && pid != 0 && pid != before
+    });
+    let held = rig.recorder.runtime_state().buffered_seconds;
+    assert!(held >= 2.0, "the first screen's part is lost: {held} s");
+    {
+        let mut desktop = rig.desktop.lock();
+        desktop.front = None;
+        desktop.monitor = 2;
+    }
+    let moved = rig.recorder.active_ffmpeg_pid.load(Ordering::Acquire);
+    rig.wait_until("2 s more", |rt| rt.buffered_seconds >= held + 2.0);
+    assert_eq!(width(&rig.recorder.save_replay().unwrap()), "320x180");
+    let now = rig.recorder.active_ffmpeg_pid.load(Ordering::Acquire);
+    assert_eq!(now, moved, "restarted for nothing");
+    assert_eq!(rig.recorder.runtime_state().last_error, "");
+}
+
+#[test]
+fn a_popup_says_when_a_game_starts_being_recorded() {
+    let Some(rig) = Rig::new("popup", |cfg, _| cfg.buffer_seconds = 60) else {
+        return;
+    };
+    let popups = || rig.desktop.lock().popups.clone();
+    rig.wait_until("waiting for a game", |rt| rt.waiting_for_game);
+    assert!(popups().is_empty());
+
+    rig.open_game(7, "Valorant");
+    rig.wait_until("said", |_| !popups().is_empty());
+    assert!(rig.recorder.runtime_state().can_save, "said too early");
+    let said = |name: &str| {
+        (
+            format!("Enregistrement · {name}"),
+            "Ctrl+G pour garder la dernière minute".to_string(),
+        )
+    };
+    assert_eq!(popups(), [said("Valorant")]);
+
+    // Alt+Tab, an FFmpeg restart and another screen are the same recording
+    rig.desktop.lock().front = None;
+    let killed = kill_ffmpeg(&rig.recorder);
+    rig.wait_until("restarted", |rt| {
+        let pid = rig.recorder.active_ffmpeg_pid.load(Ordering::Acquire);
+        rt.running && pid != 0 && pid != killed
+    });
+    rig.desktop.lock().monitor = 2;
+    rig.open_game(7, "Valorant");
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(popups().len(), 1);
+
+    // Played again later
+    rig.close_game(7);
+    rig.wait_until("closed", |rt| rt.waiting_for_game);
+    rig.open_game(8, "Valorant");
+    rig.wait_until("said again", |_| popups().len() == 2);
+
+    // Turned off
+    let quiet = ClipsConfig {
+        show_ready_overlay: false,
+        ..rig.cfg.clone()
+    };
+    rig.recorder.update_config(&quiet, None, None, false);
+    rig.close_game(8);
+    rig.wait_until("closed", |rt| rt.waiting_for_game);
+    rig.open_game(9, "Minecraft");
+    rig.wait_until("ready", |rt| rt.can_save && rt.running);
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(popups().len(), 2);
 }
 
 #[test]

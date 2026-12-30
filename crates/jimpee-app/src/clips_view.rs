@@ -2648,6 +2648,17 @@ fn show_clips_settings_page(
                                 restart_recorder: false,
                             });
                         }
+                        if ui
+                            .checkbox(&mut cfg.show_ready_overlay, "Recording Started Toast")
+                            .on_hover_text(
+                                "Shows a small corner pop-up when you open a game and Instant Replay starts.",
+                            )
+                            .changed()
+                        {
+                            events.push(ClipsEvent::ConfigChanged {
+                                restart_recorder: false,
+                            });
+                        }
                         if ui.checkbox(&mut cfg.save_sound, "Save Chime").changed() {
                             events.push(ClipsEvent::ConfigChanged {
                                 restart_recorder: false,

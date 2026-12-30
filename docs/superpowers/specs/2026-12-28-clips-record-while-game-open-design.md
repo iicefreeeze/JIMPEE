@@ -49,6 +49,11 @@ save; only the place where the pieces are kept differs.
 - **Ready:** within about 2 s of the game's window coming to the front, until the game has quit.
 - **Alt+Tab, minimised, second screen in use:** it stays ready. The screen is what is captured, so the
   desktop is part of the last minute during that time.
+- **Which screen:** the one the game's window is on, followed if the game moves to another one. While
+  another window is in front, the game's last screen stays the one filmed. With no game open (always
+  mode), the main screen.
+- **Pop-up:** a small one over the game says when recording starts and which shortcut saves it. Once
+  per game until it is closed; it can be turned off in Clips Settings.
 - **Shortcut:** `Ctrl+G`, or whatever the person has chosen. Pressing it writes the last minute to the
   clips folder. Nothing is written otherwise.
 - **Length:** one minute by default. The other lengths (15, 30, 120 s) stay available.

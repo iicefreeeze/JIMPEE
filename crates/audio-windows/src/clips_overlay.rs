@@ -9,6 +9,7 @@
 //!   WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) with smooth alpha
 //!   fade-in, hold, and fade-out animations.
 
+use crate::clips_screen::MonitorId;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -18,6 +19,8 @@ pub struct ActiveGameInfo {
     pub display_name: String,
     pub safe_prefix: String,
     pub is_fullscreen: bool,
+    /// The screen its window was on when it was last in front
+    pub monitor: MonitorId,
 }
 
 /// A game found in front, with the process that owns its window.
@@ -770,6 +773,7 @@ pub fn classify_game_candidate(
                 safe_prefix: sanitize_clip_prefix(&display_name),
                 display_name,
                 is_fullscreen,
+                monitor: 0,
             });
         }
         return None;
@@ -788,6 +792,7 @@ pub fn classify_game_candidate(
             safe_prefix: sanitize_clip_prefix(&display_name),
             display_name,
             is_fullscreen,
+            monitor: 0,
         });
     }
 
@@ -798,6 +803,7 @@ pub fn classify_game_candidate(
             safe_prefix: sanitize_clip_prefix(&lib_name),
             display_name: lib_name,
             is_fullscreen,
+            monitor: 0,
         });
     }
 
@@ -817,6 +823,7 @@ pub fn classify_game_candidate(
             safe_prefix: sanitize_clip_prefix(&display_name),
             display_name,
             is_fullscreen: true,
+            monitor: 0,
         });
     }
 
@@ -885,7 +892,7 @@ pub fn detect_active_game() -> Option<DetectedGame> {
     }
 }
 
-/// Displays a non-intrusive on-screen toast overlay when a clip or bookmark is saved.
+/// Displays a non-intrusive on-screen toast overlay on the screen in use.
 pub fn show_clip_toast(title: &str, subtitle: &str) {
     #[cfg(windows)]
     {
@@ -1080,7 +1087,8 @@ mod win {
             let window_title = read_window_title(hwnd);
             let is_fullscreen = is_window_fullscreen(hwnd);
 
-            let info = classify_game_candidate(&exe_path, &window_title, is_fullscreen)?;
+            let mut info = classify_game_candidate(&exe_path, &window_title, is_fullscreen)?;
+            info.monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize;
             Some(DetectedGame { pid, info })
         }
     }

@@ -3,6 +3,7 @@ pub mod clips_buffer;
 pub mod clips_game_watch;
 pub mod clips_nle;
 pub mod clips_overlay;
+pub mod clips_screen;
 pub mod com;
 pub mod devices;
 pub mod diagnostics;

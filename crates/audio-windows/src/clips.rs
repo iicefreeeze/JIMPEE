@@ -1,6 +1,7 @@
 use crate::clips_buffer::{FragmentParser, ReplayBuffer, ReplaySnapshot};
 use crate::clips_game_watch::{GameFollower, GameProbe, SystemGameProbe};
 use crate::clips_overlay::ActiveGameInfo;
+use crate::clips_screen::{primary_monitor, MonitorId, Screen};
 use crate::com::ComGuard;
 use crate::hotkeys::ClipHotkeyGate;
 use crate::studio::{
@@ -240,29 +241,6 @@ pub fn detected_gpu_adapter_name() -> String {
             String::new()
         })
         .clone()
-}
-
-/// Queries the DPI-independent physical resolution of the primary monitor via `EnumDisplaySettingsW`.
-fn primary_monitor_physical_size() -> (u32, u32) {
-    #[cfg(windows)]
-    {
-        use windows::Win32::Graphics::Gdi::{
-            EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS,
-        };
-        unsafe {
-            let mut dm = DEVMODEW {
-                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-                ..Default::default()
-            };
-            if EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm).as_bool()
-                && dm.dmPelsWidth >= 320
-                && dm.dmPelsHeight >= 240
-            {
-                return (dm.dmPelsWidth, dm.dmPelsHeight);
-            }
-        }
-    }
-    (1920, 1080)
 }
 
 /// Computes exact aspect-preserving even `(out_w, out_h)` for downscaling from `(mon_w, mon_h)` to
@@ -987,15 +965,30 @@ pub(crate) fn build_replay_capture_args(
     mode: CapturePipelineMode,
     fps: u32,
     max_height: u32,
-    mon_w: u32,
-    mon_h: u32,
+    screen: &Screen,
 ) -> ReplayCaptureArgs {
-    let scaled = compute_scaled_dimensions(mon_w, mon_h, max_height);
-    let ddagrab = format!("ddagrab=framerate={fps}:draw_mouse=1:output_fmt=8bit:allow_fallback=1");
-    let gfxcapture = |(w, h): (u32, u32)| {
+    let scaled = compute_scaled_dimensions(screen.width, screen.height, max_height);
+    let gfxcapture = |size: Option<(u32, u32)>| {
+        let which = match screen.monitor {
+            0 => "monitor_idx=0".to_string(),
+            // Windows only uses the low 32 bits of these
+            monitor => format!("hmonitor={}", monitor as u32),
+        };
+        let size = size.map_or(String::new(), |(w, h)| format!(":width={w}:height={h}"));
         format!(
-            "gfxcapture=monitor_idx=0:max_framerate={fps}:width={w}:height={h}:resize_mode=scale_aspect:scale_mode=bilinear:capture_cursor=1:display_border=0"
+            "gfxcapture={which}:max_framerate={fps}{size}:resize_mode=scale_aspect:scale_mode=bilinear:capture_cursor=1:display_border=0"
         )
+    };
+    let native = match screen.output {
+        Some(n) => format!(
+            "ddagrab=output_idx={n}:framerate={fps}:draw_mouse=1:output_fmt=8bit:allow_fallback=1"
+        ),
+        None => gfxcapture(None),
+    };
+    let resized = if scaled.is_some() {
+        gfxcapture(scaled)
+    } else {
+        native.clone()
     };
     let sw_vf = || match max_height {
         720 => "hwdownload,format=bgra,scale=-2:'min(720,ih)':flags=fast_bilinear".to_string(),
@@ -1031,36 +1024,29 @@ pub(crate) fn build_replay_capture_args(
             } else {
                 "hwmap=derive_device=amf,vpp_amf=format=nv12:color_profile=bt709".to_string()
             };
-            (threads, ddagrab, Some(vf))
+            (threads, native, Some(vf))
         }
         ("h264_amf" | "hevc_amf" | "av1_amf", CapturePipelineMode::ZeroCopyAlt) => {
-            let input = scaled.map(gfxcapture).unwrap_or(ddagrab);
-            (threads, input, None)
+            (threads, resized, None)
         }
         (
             "h264_nvenc" | "hevc_nvenc" | "av1_nvenc",
             CapturePipelineMode::ZeroCopyPrimary | CapturePipelineMode::ZeroCopyAlt,
-        ) => {
-            let input = scaled.map(gfxcapture).unwrap_or(ddagrab);
-            (threads, input, None)
-        }
+        ) => (threads, resized, None),
         ("h264_qsv" | "hevc_qsv" | "av1_qsv", CapturePipelineMode::ZeroCopyPrimary) => {
             let vf = if let Some((w, h)) = scaled {
                 format!("hwmap=derive_device=qsv,scale_qsv=w={w}:h={h}:format=nv12")
             } else {
                 "hwmap=derive_device=qsv,scale_qsv=format=nv12".to_string()
             };
-            (threads, ddagrab, Some(vf))
+            (threads, native, Some(vf))
         }
-        ("h264_qsv" | "hevc_qsv" | "av1_qsv", CapturePipelineMode::ZeroCopyAlt) => {
-            let input = scaled.map(gfxcapture).unwrap_or(ddagrab);
-            (
-                threads,
-                input,
-                Some("hwmap=derive_device=qsv,scale_qsv=format=nv12".to_string()),
-            )
-        }
-        _ => (threads, ddagrab, Some(sw_vf())),
+        ("h264_qsv" | "hevc_qsv" | "av1_qsv", CapturePipelineMode::ZeroCopyAlt) => (
+            threads,
+            resized,
+            Some("hwmap=derive_device=qsv,scale_qsv=format=nv12".to_string()),
+        ),
+        _ => (threads, native, Some(sw_vf())),
     }
 }
 
@@ -1412,11 +1398,15 @@ impl RecorderShared {
     }
 }
 
+type ShowPopup = Box<dyn Fn(&str, &str) + Send>;
+
 /// What the recorder is built on.
 pub(crate) struct RecorderParts {
     pub probe: Box<dyn GameProbe>,
-    /// Recorded instead of the screen (an FFmpeg `lavfi` input)
-    pub video_source: Option<String>,
+    /// Recorded instead of a screen (gives an FFmpeg `lavfi` input for each)
+    pub video_source: Option<Box<dyn Fn(MonitorId) -> String + Send>>,
+    /// Shows a title and a line of text over the game
+    pub show_popup: ShowPopup,
     /// Used instead of the installed one
     pub ffmpeg: Option<PathBuf>,
     pub buffer_dir: PathBuf,
@@ -1430,6 +1420,7 @@ impl Default for RecorderParts {
         Self {
             probe: Box::new(SystemGameProbe::default()),
             video_source: None,
+            show_popup: Box::new(crate::clips_overlay::show_clip_toast),
             ffmpeg: None,
             buffer_dir: clips_buffer_dir(),
             poll: GAME_POLL_INTERVAL,
@@ -2442,6 +2433,8 @@ fn run_replay_supervisor(
     let mut fresh = true;
     // Capture cannot work for now: leave it alone until the next game or a settings change
     let mut gave_up = false;
+    // The games a pop-up already spoke about since the last time none was open
+    let mut told = Vec::new();
 
     while !stop_flag.load(Ordering::Acquire) {
         let mut just_redetected = false;
@@ -2474,6 +2467,7 @@ fn run_replay_supervisor(
 
         if !want_active.load(Ordering::Acquire) {
             follower.clear(&mut *probe);
+            told.clear();
             fresh = true;
             gave_up = false;
             tries = CaptureTries::new(CapturePipelineMode::initial_for(&detected_enc));
@@ -2520,10 +2514,11 @@ fn run_replay_supervisor(
         }
 
         let cfg = shared.lock().config.clone();
-        let game = follow_game(&mut follower, &mut *probe, &cfg);
+        let game = follower.poll(Instant::now(), &mut *probe, &cfg);
         let waiting = cfg.replay_mode == ReplayMode::WhileGameOpen && game.is_none();
         if waiting {
             // Whatever comes next is a new game: a new buffer and a new chance for the GPU
+            told.clear();
             fresh = true;
             gave_up = false;
             tries = CaptureTries::new(CapturePipelineMode::initial_for(&detected_enc));
@@ -2597,19 +2592,21 @@ fn run_replay_supervisor(
         let separate_tracks_active = is_separate_tracks_mode(&cfg);
         publish_pipeline_summary(&active_enc, tries.mode);
 
-        let (mon_w, mon_h) = primary_monitor_physical_size();
-        let needs_scale = compute_scaled_dimensions(mon_w, mon_h, cfg.max_height).is_some();
+        let filmed = monitor_to_film(game.as_ref());
+        let screen = Screen::find(filmed);
+        let needs_scale =
+            compute_scaled_dimensions(screen.width, screen.height, cfg.max_height).is_some();
         let capture = match &parts.video_source {
-            Some(source) => (Vec::new(), source.clone(), None),
+            Some(source) => (Vec::new(), source(filmed), None),
             None => build_replay_capture_args(
                 &active_enc,
                 tries.mode,
                 if cfg.fps <= 30 { 30 } else { 60 },
                 cfg.max_height,
-                mon_w,
-                mon_h,
+                &screen,
             ),
         };
+        log::info!("Instant Replay films {screen:?} with {}", capture.1);
         let ffmpeg_args = build_replay_ffmpeg_args(&active_enc, tries.mode, &cfg, capture);
 
         // Open WASAPI audio capture BEFORE spawning FFmpeg so audio starts aligned with video capture
@@ -2739,7 +2736,7 @@ fn run_replay_supervisor(
             }
 
             // Read Copy config scalars only — zero String heap clones on the hot audio tick!
-            let (desk_vol, mic_vol, use_desk, use_mic) = {
+            let (desk_vol, mic_vol, use_desk, use_mic, popup) = {
                 let sh = shared.lock();
                 if !sh.hotkeys.is_active() && buffer.lock().buffered_seconds() > 0.0 {
                     sh.hotkeys.set_active(true);
@@ -2749,14 +2746,23 @@ fn run_replay_supervisor(
                     sh.config.mic_volume.clamp(0.0, 1.5),
                     sh.config.capture_desktop_audio,
                     sh.config.capture_mic_audio,
+                    recording_popup(&sh, &mut told),
                 )
             };
+            if let Some((title, text)) = popup {
+                (parts.show_popup)(&title, &text);
+            }
 
             if last_game_poll.elapsed() >= parts.poll {
                 last_game_poll = Instant::now();
                 let cfg = shared.lock().config.clone();
-                let game = follow_game(&mut follower, &mut *probe, &cfg);
+                let game = follower.poll(Instant::now(), &mut *probe, &cfg);
                 if cfg.replay_mode == ReplayMode::WhileGameOpen && game.is_none() {
+                    break;
+                }
+                if monitor_to_film(game.as_ref()) != filmed {
+                    // Carries on in the same buffer. What worked on a screen may not on another.
+                    tries = CaptureTries::new(CapturePipelineMode::initial_for(&detected_enc));
                     break;
                 }
                 let back = tries.mode_works && tries.failures > 0 && captured();
@@ -2954,18 +2960,38 @@ fn run_replay_supervisor(
     free_replay(&shared, &buffer);
 }
 
-/// The open game, when these settings have any use for it.
-fn follow_game(
-    follower: &mut GameFollower,
-    probe: &mut dyn GameProbe,
-    cfg: &ClipsConfig,
-) -> Option<ActiveGameInfo> {
-    if cfg.replay_mode == ReplayMode::WhileGameOpen || cfg.auto_detect_game {
-        follower.poll(Instant::now(), probe, cfg)
-    } else {
-        follower.clear(probe);
-        None
+/// The game's screen, or the main one when no game is open.
+fn monitor_to_film(game: Option<&ActiveGameInfo>) -> MonitorId {
+    game.map(|g| g.monitor)
+        .filter(|monitor| *monitor != 0)
+        .unwrap_or_else(primary_monitor)
+}
+
+/// What to say, once, when a game starts being recorded: a title and a line of text.
+fn recording_popup(sh: &RecorderShared, told: &mut Vec<String>) -> Option<(String, String)> {
+    let game = sh.clip_game.as_ref()?;
+    if sh.config.replay_mode != ReplayMode::WhileGameOpen
+        || !sh.hotkeys.is_active()
+        || told.contains(&game.exe_name)
+    {
+        return None;
     }
+    told.push(game.exe_name.clone());
+    if !sh.config.show_ready_overlay {
+        return None;
+    }
+    let keys = sh.config.save_hotkey.trim();
+    let text = if keys.is_empty() || sh.hotkeys.taken().iter().any(|taken| taken == keys) {
+        "Sauvegarde tes clips depuis JIMPEE".to_string()
+    } else {
+        let kept = match sh.config.buffer_seconds {
+            60 => "la dernière minute".to_string(),
+            seconds if seconds % 60 == 0 => format!("les {} dernières minutes", seconds / 60),
+            seconds => format!("les {seconds} dernières secondes"),
+        };
+        format!("{keys} pour garder {kept}")
+    };
+    Some((format!("Enregistrement · {}", game.display_name), text))
 }
 
 // ============================================================================
@@ -4610,8 +4636,7 @@ mod tests {
             CapturePipelineMode::ZeroCopyPrimary,
             60,
             1080,
-            2560,
-            1440,
+            &screen(Some(0)),
         );
         assert_eq!(t1, vec!["-threads", "2", "-filter_threads", "1"]);
         assert!(in1.starts_with("ddagrab="));
@@ -4621,8 +4646,13 @@ mod tests {
             Some("hwmap=derive_device=amf,vpp_amf=w=1920:h=1080:format=nv12:scale_type=bilinear:color_profile=bt709")
         );
 
-        let (_, in2, vf2) =
-            build_replay_capture_args(&amf, CapturePipelineMode::ZeroCopyAlt, 60, 1080, 2560, 1440);
+        let (_, in2, vf2) = build_replay_capture_args(
+            &amf,
+            CapturePipelineMode::ZeroCopyAlt,
+            60,
+            1080,
+            &screen(Some(0)),
+        );
         assert!(in2.starts_with("gfxcapture="));
         assert!(in2.contains("width=1920:height=1080"));
         assert!(vf2.is_none());
@@ -4638,8 +4668,7 @@ mod tests {
             CapturePipelineMode::ZeroCopyPrimary,
             60,
             0,
-            2560,
-            1440,
+            &screen(Some(0)),
         );
         assert!(nv_in_nat.starts_with("ddagrab="));
         assert!(nv_vf_nat.is_none());
@@ -4650,8 +4679,7 @@ mod tests {
             CapturePipelineMode::ZeroCopyPrimary,
             60,
             720,
-            2560,
-            1440,
+            &screen(Some(0)),
         );
         assert!(nv_in_sc.starts_with("gfxcapture="));
         assert!(nv_in_sc.contains("width=1280:height=720"));
@@ -4668,8 +4696,7 @@ mod tests {
             CapturePipelineMode::ZeroCopyPrimary,
             60,
             1080,
-            2560,
-            1440,
+            &screen(Some(0)),
         );
         assert!(qsv_in.starts_with("ddagrab="));
         assert_eq!(
@@ -4678,11 +4705,62 @@ mod tests {
         );
 
         // GpuCompat uses fast_bilinear hwdownload fallback
-        let (tc, inc, vfc) =
-            build_replay_capture_args(&amf, CapturePipelineMode::GpuCompat, 60, 1080, 2560, 1440);
+        let (tc, inc, vfc) = build_replay_capture_args(
+            &amf,
+            CapturePipelineMode::GpuCompat,
+            60,
+            1080,
+            &screen(Some(0)),
+        );
         assert_eq!(tc, vec!["-threads", "2", "-filter_threads", "2"]);
         assert!(inc.starts_with("ddagrab="));
         assert!(vfc.as_deref().unwrap().contains("fast_bilinear"));
+    }
+
+    /// A 1440p screen, by its number on the main graphics card.
+    fn screen(output: Option<u32>) -> Screen {
+        Screen {
+            monitor: 0x1_0003,
+            width: 2560,
+            height: 1440,
+            output,
+        }
+    }
+
+    #[test]
+    fn every_way_to_capture_films_the_chosen_screen() {
+        let encoder = |codec: &str| GpuEncoderInfo {
+            codec: codec.into(),
+            label: codec.into(),
+            is_hardware: true,
+        };
+        for codec in ["h264_amf", "h264_nvenc", "h264_qsv", "libx264"] {
+            for mode in [
+                CapturePipelineMode::ZeroCopyPrimary,
+                CapturePipelineMode::ZeroCopyAlt,
+                CapturePipelineMode::GpuCompat,
+                CapturePipelineMode::CpuFallback,
+            ] {
+                for max_height in [0, 1080] {
+                    let source = |output| {
+                        let enc = encoder(codec);
+                        build_replay_capture_args(&enc, mode, 60, max_height, &screen(output)).1
+                    };
+                    let second = source(Some(1));
+                    assert!(
+                        second.starts_with("ddagrab=output_idx=1:")
+                            || second.starts_with("gfxcapture=hmonitor=65539:"),
+                        "{codec} {mode:?}: {second}"
+                    );
+                    // Out of reach for ddagrab, which only sees the main graphics card
+                    let elsewhere = source(None);
+                    assert!(
+                        elsewhere.starts_with("gfxcapture=hmonitor=65539:"),
+                        "{codec} {mode:?}: {elsewhere}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -4945,7 +5023,8 @@ mod tests {
 
         let screen_args = |enc: &GpuEncoderInfo, cfg: &ClipsConfig| {
             let mode = CapturePipelineMode::ZeroCopyPrimary;
-            let capture = build_replay_capture_args(enc, mode, cfg.fps, cfg.max_height, 2560, 1440);
+            let capture =
+                build_replay_capture_args(enc, mode, cfg.fps, cfg.max_height, &screen(Some(0)));
             build_replay_ffmpeg_args(enc, mode, cfg, capture)
         };
         let one_stream = |args: &[String]| {

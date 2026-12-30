@@ -276,6 +276,8 @@ pub struct ClipsConfig {
     /// Show a non-intrusive toast overlay when saving a clip or bookmark
     #[serde(default = "default_true_bool")]
     pub show_save_overlay: bool,
+    /// Show a pop-up when a game opens and Instant Replay starts
+    pub show_ready_overlay: bool,
     /// Global hotkey to drop a highlight bookmark in the replay buffer (default: "Ctrl+Alt+F9")
     #[serde(default = "default_bookmark_hotkey")]
     pub bookmark_hotkey: String,
@@ -312,6 +314,7 @@ impl Default for ClipsConfig {
             separate_audio_tracks: true,
             auto_detect_game: true,
             show_save_overlay: true,
+            show_ready_overlay: true,
             bookmark_hotkey: default_bookmark_hotkey(),
             capture_desktop_audio: true,
             capture_mic_audio: true,

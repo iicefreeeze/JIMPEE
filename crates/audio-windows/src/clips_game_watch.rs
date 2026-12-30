@@ -215,12 +215,14 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clips_screen::MonitorId;
     use std::collections::HashMap;
 
     /// Windows as the test wants it: what is in front, and how each process is doing.
     #[derive(Default)]
     struct ScriptedProbe {
         front: Option<(u32, &'static str)>,
+        monitor: MonitorId,
         states: HashMap<u32, GameProcessState>,
         forgotten: Vec<u32>,
     }
@@ -235,6 +237,7 @@ mod tests {
                     display_name: name.to_string(),
                     safe_prefix: name.to_string(),
                     is_fullscreen: true,
+                    monitor: self.monitor,
                 },
             })
         }
@@ -341,6 +344,25 @@ mod tests {
         assert_eq!(s.poll_at(4), named("Minecraft"));
         s.probe.states.insert(20, GameProcessState::Exited);
         assert_eq!(s.poll_at(5), None);
+    }
+
+    #[test]
+    fn game_moving_to_another_screen_is_noticed() {
+        let mut s = Scene::new();
+        let monitor = |s: &mut Scene, sec| {
+            let now = s.start + Duration::from_secs(sec);
+            let game = s.follower.poll(now, &mut s.probe, &s.cfg);
+            game.map(|g| g.monitor)
+        };
+        s.probe.front = Some((10, "Valorant"));
+        s.probe.monitor = 1;
+        assert_eq!(monitor(&mut s, 0), Some(1));
+        s.probe.monitor = 2;
+        assert_eq!(monitor(&mut s, 1), Some(2));
+        // What is used on another screen meanwhile changes nothing
+        s.probe.front = None;
+        s.probe.monitor = 1;
+        assert_eq!(monitor(&mut s, 2), Some(2));
     }
 
     #[test]
